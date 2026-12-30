@@ -1,0 +1,270 @@
+package com.rsync.shared.protocol
+
+import com.rsync.shared.crypto.KeyEnvelopeDto
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
+
+@Serializable
+data class AuthRequest(
+    val email: String,
+    val password: String,
+    val turnstileToken: String,
+    val deviceId: String,
+    val deviceName: String,
+    val platform: String
+)
+
+@Serializable
+data class UserDto(
+    val id: String,
+    val email: String,
+    val quotaBytes: Long
+)
+
+@Serializable
+data class AuthResponse(
+    val user: UserDto,
+    val sessionId: String,
+    val accessToken: String? = null,
+    val accessExpiresIn: Long = 900,
+    val refreshToken: String? = null
+)
+
+@Serializable
+data class RefreshRequest(
+    val refreshToken: String? = null
+)
+
+@Serializable
+data class RefreshResponse(
+    val sessionId: String,
+    val accessToken: String? = null,
+    val accessExpiresIn: Long = 900,
+    val refreshToken: String? = null
+)
+
+@Serializable
+data class SessionDto(
+    val id: String,
+    val deviceId: String,
+    val deviceName: String,
+    val platform: String,
+    val lastActiveAt: Long,
+    val createdAt: Long,
+    val isCurrent: Boolean
+)
+
+@Serializable
+data class SessionsResponse(val sessions: List<SessionDto>)
+
+@Serializable
+data class VaultDto(
+    val id: String,
+    val name: String,
+    val keyVersion: Int = 1,
+    val usedBytes: Long = 0,
+    val currentBytes: Long = 0,
+    val historyBytes: Long = 0,
+    val reclaimingBytes: Long = 0,
+    val fileCount: Int = 0,
+    val versionCount: Int = 0,
+    val retentionDays: Int = 30,
+    val maxVersions: Int = 30,
+    val lastSyncedAt: Long? = null,
+    val createdAt: Long = 0
+)
+
+@Serializable
+data class DashboardResponse(
+    val totalUsedBytes: Long = 0,
+    val totalCurrentBytes: Long = 0,
+    val totalHistoryBytes: Long = 0,
+    val totalReclaimingBytes: Long = 0,
+    val quotaBytes: Long = 0,
+    val vaults: List<VaultDto> = emptyList()
+)
+
+@Serializable
+data class CreateVaultRequest(
+    val name: String,
+    val retentionDays: Int = 30,
+    val maxVersions: Int = 30,
+    val keyEnvelope: KeyEnvelopeDto
+)
+
+@Serializable
+data class PatchVaultRequest(
+    val name: String? = null,
+    val retentionDays: Int? = null,
+    val maxVersions: Int? = null
+)
+
+@Serializable
+data class KeyEnvelopeResponse(
+    val vaultId: String,
+    val keyEnvelope: KeyEnvelopeDto
+)
+
+@Serializable
+data class SyncTokenResponse(
+    val vaultId: String,
+    val syncToken: String,
+    val expiresIn: Long,
+    val socketAuthSeconds: Long,
+    val wsUrl: String
+)
+
+@Serializable
+data class MissingBlobsRequest(val hashes: List<String>)
+
+@Serializable
+data class MissingBlobsResponse(val missing: List<String>)
+
+@Serializable
+data class BlobSizeResponse(val hash: String, val sizeBytes: Long)
+
+@Serializable
+data class CommitMutation(
+    val op: String,
+    val fileId: String,
+    val baseRevision: Long,
+    val encryptedPath: String? = null,
+    val pathHash: String? = null,
+    val encryptedMeta: String? = null,
+    val ciphertextBytes: Long? = null,
+    val chunks: List<String>? = null
+)
+
+@Serializable
+data class CommitRequest(
+    val deviceId: String,
+    val mutations: List<CommitMutation>
+)
+
+@Serializable
+data class CommitResultItem(
+    val fileId: String,
+    val versionId: String,
+    val revision: Long,
+    val status: String
+)
+
+@Serializable
+data class CommitResponse(
+    val cursor: Long,
+    val results: List<CommitResultItem>
+)
+
+@Serializable
+data class ChangeItem(
+    val cursor: Long,
+    val op: String,
+    val fileId: String,
+    val versionId: String,
+    val revision: Long,
+    val encryptedPath: String,
+    val pathHash: String,
+    val encryptedMeta: String,
+    val ciphertextBytes: Long,
+    val chunks: List<String>,
+    val deletedAt: Long? = null,
+    val updatedAt: Long = 0
+)
+
+@Serializable
+data class ChangesResponse(
+    val latestCursor: Long = 0,
+    val hasMore: Boolean = false,
+    val changes: List<ChangeItem> = emptyList()
+)
+
+@Serializable
+data class VersionItem(
+    val versionId: String,
+    val revision: Long,
+    val encryptedPath: String,
+    val encryptedMeta: String,
+    val ciphertextBytes: Long,
+    val deviceId: String,
+    val isDeleted: Boolean,
+    val isCurrent: Boolean,
+    val createdAt: Long
+)
+
+@Serializable
+data class VersionsResponse(
+    val fileId: String,
+    val currentVersionId: String,
+    val hasMore: Boolean,
+    val versions: List<VersionItem>
+)
+
+@Serializable
+data class DeletedItem(
+    val fileId: String,
+    val lastContentVersionId: String,
+    val currentRevision: Long,
+    val encryptedPath: String,
+    val encryptedMeta: String,
+    val ciphertextBytes: Long,
+    val deletedAt: Long
+)
+
+@Serializable
+data class DeletedResponse(
+    val hasMore: Boolean,
+    val items: List<DeletedItem>
+)
+
+@Serializable
+data class RestoreRequest(
+    val targetVersionId: String,
+    val expectedRevision: Long,
+    val overrideEncryptedPath: String? = null,
+    val overridePathHash: String? = null,
+    val deviceId: String
+)
+
+@Serializable
+data class RestoreResponse(
+    val fileId: String,
+    val restoredFromVersionId: String,
+    val newVersionId: String,
+    val newRevision: Long,
+    val cursor: Long
+)
+
+@Serializable
+data class PurgeRequest(
+    val mode: String,
+    val days: Int? = null,
+    val keepCount: Int? = null,
+    val fileId: String? = null,
+    val versionIds: List<String>? = null,
+    val dryRun: Boolean = true
+)
+
+@Serializable
+data class PurgeResponse(
+    val dryRun: Boolean,
+    val deletedVersions: Long,
+    val reclaimableBytes: Long,
+    val status: String
+)
+
+@Serializable
+data class PurgeStatusResponse(
+    val pendingOrphanBlobs: Long,
+    val reclaimingBytes: Long,
+    val status: String
+)
+
+@Serializable
+data class ErrorEnvelope(val error: ErrorBody)
+
+@Serializable
+data class ErrorBody(
+    val code: String,
+    val message: String = "",
+    val details: JsonObject? = null
+)

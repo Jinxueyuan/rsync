@@ -1,0 +1,15 @@
+package com.rsync.shared.db
+
+import androidx.room.Room
+import androidx.sqlite.driver.bundled.BundledSQLiteDriver
+import kotlinx.coroutines.Dispatchers
+import java.io.File
+
+actual fun openSyncDatabase(path: String): SyncDatabase {
+    val file = File(path)
+    file.parentFile?.mkdirs()
+    return Room.databaseBuilder<SyncDatabase>(name = file.absolutePath)
+        .setDriver(BundledSQLiteDriver())
+        .setQueryCoroutineContext(Dispatchers.IO)
+        .build()
+}
