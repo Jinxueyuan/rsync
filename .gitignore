@@ -13,3 +13,8 @@ local.properties
 
 # OS
 .DS_Store
+
+# Android signing secrets
+key.properties
+*.jks
+*.keystore

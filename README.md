@@ -44,6 +44,27 @@ The build uses Kotlin 2.3.21, Compose Multiplatform 1.10.3 (compatible with AGP 
 ./gradlew :shared:desktopTest                     # crypto / E2EE / merge unit tests
 ```
 
+### Android Release signing
+
+Release APK signing reads credentials from environment variables or a gitignored `key.properties`
+(copy `key.properties.example`):
+
+- `ANDROID_KEYSTORE_PATH` / `storeFile`
+- `ANDROID_KEYSTORE_PASSWORD` / `storePassword`
+- `ANDROID_KEY_ALIAS` / `keyAlias`
+- `ANDROID_KEY_PASSWORD` / `keyPassword`
+
+Create a keystore example:
+
+```bash
+keytool -genkeypair -v -keystore rsync-release.keystore -alias rsync   -keyalg RSA -keysize 2048 -validity 10000 -storepass change-me -keypass change-me
+```
+
+The GitHub Actions workflow accepts repository secrets `ANDROID_KEYSTORE_BASE64` (base64 of the
+keystore file), `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD`.
+When no release keystore is configured, `assembleRelease` falls back to signing with the debug
+keystore so the release APK remains installable.
+
 ### End-to-end sync test (needs local server)
 
 Start `rsync-server` locally (default `http://127.0.0.1:8787`) then run:

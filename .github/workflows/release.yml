@@ -28,8 +28,18 @@ jobs:
       - name: Make Gradle wrapper executable
         run: chmod +x gradlew
 
-      - name: Run unit tests and build Android release APK
-        run: ./gradlew :shared:desktopTest :composeApp:assembleRelease --no-daemon
+      - name: Run unit tests and build signed Android release APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/android-release.keystore"
+            export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/android-release.keystore"
+          fi
+          ./gradlew :shared:desktopTest :composeApp:assembleRelease --no-daemon
 
       - name: Collect Android release artifact
         run: |
@@ -37,6 +47,14 @@ jobs:
           apk=$(find composeApp/build/outputs/apk/release -maxdepth 1 -name "*.apk" | head -n 1)
           if [ -z "$apk" ]; then echo "Release APK not found" >&2; exit 1; fi
           cp "$apk" "dist/rsync-android-${GITHUB_REF_NAME}-release.apk"
+          echo "Release APK: $apk"
+
+      - name: Verify APK signature
+        run: |
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose "dist/rsync-android-${GITHUB_REF_NAME}-release.apk"
+          fi
 
       - name: Upload Android artifact
         uses: actions/upload-artifact@v4
