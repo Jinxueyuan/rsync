@@ -107,6 +107,9 @@ android {
 compose.desktop {
     application {
         mainClass = "com.rsync.app.MainKt"
+        buildTypes.release.proguard {
+            configurationFiles.from(rootProject.file("compose-desktop.pro"))
+        }
         nativeDistributions {
             targetFormats(org.jetbrains.compose.desktop.application.dsl.TargetFormat.Msi)
             packageName = "rsync"

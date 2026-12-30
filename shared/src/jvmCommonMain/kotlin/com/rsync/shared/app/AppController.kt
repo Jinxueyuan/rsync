@@ -16,6 +16,7 @@ import com.rsync.shared.protocol.VaultDto
 import com.rsync.shared.protocol.newDeviceId
 import com.rsync.shared.sync.SyncEngine
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -435,16 +436,32 @@ class RsyncAppController(
         }
     }
 
+    // Actions run on a controller-owned scope so that UI composables leaving the
+    // composition (phase transitions cancel rememberCoroutineScope) cannot abort
+    // long-running work such as engine startup or token persistence.
+    private val actionScope = kotlinx.coroutines.CoroutineScope(
+        kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default
+    )
+
     private suspend fun runBusy(block: suspend () -> Unit) {
         update { it.copy(busy = true, error = null) }
         try {
-            withContext(Dispatchers.IO) { block() }
-        } catch (e: ApiException) {
-            update { it.copy(error = "${e.code}: ${e.message}") }
-        } catch (e: Exception) {
-            update { it.copy(error = e.message ?: e::class.simpleName ?: "unknown error") }
-        } finally {
-            update { it.copy(busy = false) }
+            actionScope.launch {
+                try {
+                    withContext(Dispatchers.IO) { block() }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    // Action-scope cancellation only happens on controller teardown.
+                } catch (e: ApiException) {
+                    update { it.copy(error = "${e.code}: ${e.message}") }
+                } catch (e: Exception) {
+                    update { it.copy(error = e.message ?: e::class.simpleName ?: "unknown error") }
+                } finally {
+                    update { it.copy(busy = false) }
+                }
+            }.join()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // The caller (UI rememberCoroutineScope) died mid-action; the work keeps
+            // running on actionScope, so swallow the join cancellation here.
         }
     }
 }
