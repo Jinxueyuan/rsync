@@ -31,6 +31,7 @@ fun decodeChunks(text: String): List<ChunkRef> =
 @Entity(tableName = "local_sync_state")
 data class LocalSyncState(
     @PrimaryKey val fileId: String,
+    val vaultId: String = "",
     val path: String,
     val revision: Long,
     val versionId: String = "",
@@ -66,14 +67,14 @@ data class VaultCursor(
 
 @Dao
 interface SyncDao {
-    @Query("SELECT * FROM local_sync_state")
-    suspend fun allStates(): List<LocalSyncState>
+    @Query("SELECT * FROM local_sync_state WHERE vaultId = :vaultId")
+    suspend fun statesForVault(vaultId: String): List<LocalSyncState>
 
     @Query("SELECT * FROM local_sync_state WHERE fileId = :fileId")
     suspend fun stateFor(fileId: String): LocalSyncState?
 
-    @Query("SELECT * FROM local_sync_state WHERE path = :path LIMIT 1")
-    suspend fun stateForPath(path: String): LocalSyncState?
+    @Query("SELECT * FROM local_sync_state WHERE vaultId = :vaultId AND path = :path LIMIT 1")
+    suspend fun stateForPath(vaultId: String, path: String): LocalSyncState?
 
     @Upsert
     suspend fun upsertState(state: LocalSyncState)
@@ -81,8 +82,8 @@ interface SyncDao {
     @Query("DELETE FROM local_sync_state WHERE fileId = :fileId")
     suspend fun deleteState(fileId: String)
 
-    @Query("SELECT * FROM pending_transfers ORDER BY createdAt ASC")
-    suspend fun allTransfers(): List<PendingTransfer>
+    @Query("SELECT * FROM pending_transfers WHERE vaultId = :vaultId ORDER BY createdAt ASC")
+    suspend fun transfersFor(vaultId: String): List<PendingTransfer>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertTransfer(transfer: PendingTransfer): Long
@@ -108,7 +109,7 @@ interface SyncDao {
 
 @Database(
     entities = [LocalSyncState::class, PendingTransfer::class, VaultCursor::class],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class SyncDatabase : RoomDatabase() {

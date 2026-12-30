@@ -199,7 +199,7 @@ private fun MainShell(controller: RsyncController, state: AppState) {
     val scope = rememberCoroutineScope()
     val isDesktop = platformName() == "windows"
     var tab by remember { mutableStateOf(0) }
-    val tabs = listOf("同步", "空间", "设备")
+    val tabs = listOf("同步", "Vaults", "设备")
     if (state.phase == AppPhase.VAULTS && tab == 0) {
         // In the vault list phase the first tab shows the vault dashboard.
     }
@@ -423,6 +423,9 @@ private fun VaultCard(
                         color = TextDim, fontSize = 11.sp
                     )
                 }
+                if (vault.id in state.openVaults.map { it.id }) {
+                    Text("● 同步中", color = Accent, fontSize = 11.sp)
+                }
                 if (unlocked) {
                     Text("已保存密钥", color = Accent, fontSize = 11.sp)
                 }
@@ -454,9 +457,17 @@ private fun VaultCard(
                         visualTransformation = PasswordVisualTransformation()
                     )
                     Button(
-                        onClick = { scope.launch { controller.unlockAndOpen(vault, passphrase) } },
+                        onClick = {
+                            scope.launch {
+                                if (vault.id in state.openVaults.map { it.id }) {
+                                    controller.setActiveVault(vault.id)
+                                } else {
+                                    controller.unlockAndOpen(vault, passphrase)
+                                }
+                            }
+                        },
                         enabled = !state.busy
-                    ) { Text("解锁并打开") }
+                    ) { Text(if (vault.id in state.openVaults.map { it.id }) "查看同步" else "解锁并打开") }
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -512,17 +523,43 @@ private fun VaultCard(
 @Composable
 private fun SyncContent(controller: RsyncController, state: AppState) {
     val scope = rememberCoroutineScope()
-    var folder by remember(state.folderPath) { mutableStateOf(state.folderPath) }
+    val activeId = state.activeVaultId ?: state.selectedVault?.id
     val vault = state.selectedVault
+    val activeStatus = activeId?.let { state.syncStatuses[it] } ?: state.syncStatus
+    val vaultFiles = state.files.filter { it.vaultId == activeId }
+    var folder by remember(state.activeVaultId, state.folderPath) { mutableStateOf(state.folderPath) }
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (state.openVaults.size > 1) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                state.openVaults.forEach { open ->
+                    val selected = open.id == activeId
+                    Button(
+                        onClick = { controller.setActiveVault(open.id) },
+                        enabled = true,
+                        colors = if (selected) ButtonDefaults.buttonColors(containerColor = Accent)
+                                 else ButtonDefaults.buttonColors(containerColor = PanelColor),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            open.name + if ((state.syncStatuses[open.id] ?: "") != "stopped") " ●" else "",
+                            color = if (selected) Color(0xFF08121F) else TextDim,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+            }
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(vault?.name ?: "同步", color = TextMain, fontWeight = FontWeight.Bold, fontSize = 20.sp)
-                Text("设备 ${state.deviceId} · ${state.syncStatus}", color = TextDim, fontSize = 12.sp)
+                Text("设备 ${state.deviceId} · $activeStatus", color = TextDim, fontSize = 12.sp)
             }
-            OutlinedButton(onClick = { controller.stopSync() }) { Text("停止") }
+            OutlinedButton(onClick = { activeId?.let { controller.stopVault(it) } }) { Text("停止") }
             Spacer(Modifier.width(8.dp))
-            Button(onClick = { scope.launch { controller.retrySync() } }, enabled = !state.busy) { Text("重新同步") }
+            Button(
+                onClick = { activeId?.let { id -> scope.launch { controller.retryVault(id) } } },
+                enabled = !state.busy && activeId != null
+            ) { Text("重新同步") }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(
@@ -533,8 +570,10 @@ private fun SyncContent(controller: RsyncController, state: AppState) {
                 singleLine = true
             )
             OutlinedButton(
-                onClick = { scope.launch { controller.changeFolder(folder) } },
-                enabled = !state.busy
+                onClick = {
+                    activeId?.let { id -> scope.launch { controller.changeFolder(id, folder) } }
+                },
+                enabled = !state.busy && activeId != null
             ) { Text("切换目录") }
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -545,16 +584,16 @@ private fun SyncContent(controller: RsyncController, state: AppState) {
             ) {
                 Column(Modifier.padding(14.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("已同步文件 (${state.files.count { !it.deleted }})", color = TextMain, fontWeight = FontWeight.Bold)
+                        Text("已同步文件 (${vaultFiles.count { !it.deleted }})", color = TextMain, fontWeight = FontWeight.Bold)
                         Spacer(Modifier.weight(1f))
-                        Text("回收站 (${state.files.count { it.deleted }})", color = TextDim, fontSize = 11.sp)
+                        Text("回收站 (${vaultFiles.count { it.deleted }})", color = TextDim, fontSize = 11.sp)
                     }
                     Spacer(Modifier.height(8.dp))
-                    if (state.files.isEmpty()) {
+                    if (vaultFiles.isEmpty()) {
                         Text("目录为空，把文件放入同步目录即可自动加密上传。", color = TextDim, fontSize = 12.sp)
                     } else {
                         LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
-                            items(state.files, key = { it.fileId }) { entry ->
+                            items(vaultFiles, key = { it.fileId }) { entry ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically

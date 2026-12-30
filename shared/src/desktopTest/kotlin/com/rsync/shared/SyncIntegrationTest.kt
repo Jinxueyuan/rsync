@@ -69,6 +69,8 @@ class SyncIntegrationTest {
 
         val eventsA = mutableListOf<String>()
         val eventsB = mutableListOf<String>()
+        val vaultIdA = vault.id
+        val vaultIdB = vault.id
         val engineA = SyncEngine(vault.id, vault.name, rootA, deviceIdA, clientA, dbA, vaultKey, onEvent = { eventsA.add(it) })
         val engineB = SyncEngine(vault.id, vault.name, rootB, deviceIdB, clientB, dbB, vaultKeyB, onEvent = { eventsB.add(it) })
         engineA.start()
@@ -81,7 +83,7 @@ class SyncIntegrationTest {
             val helloA = File(docsDir, "hello.txt")
             helloA.writeText("hello realtime sync\n")
             assertTrue(awaitCondition { File(rootB, "docs/hello.txt").exists() && File(rootB, "docs/hello.txt").readText() == "hello realtime sync\n" }, "B receives file created on A; eventsA=$eventsA eventsB=$eventsB")
-            assertTrue(awaitCondition { dbA.syncDao().allStates().any { it.path == "docs/hello.txt" && !it.isDeleted } }, "A persisted sync state")
+            assertTrue(awaitCondition { dbA.syncDao().statesForVault(vaultIdA).any { it.path == "docs/hello.txt" && !it.isDeleted } }, "A persisted sync state")
 
             // 2. Local edit on B -> realtime update on A.
             File(rootB, "docs/hello.txt").writeText("hello edited on B\n")
@@ -109,7 +111,7 @@ class SyncIntegrationTest {
             // 5. Delete on B propagates to A.
             File(rootB, "docs/hello.txt").delete()
             assertTrue(awaitCondition { !File(rootA, "docs/hello.txt").exists() }, "delete propagates from B to A")
-            assertTrue(awaitCondition { dbB.syncDao().stateForPath("docs/hello.txt")?.isDeleted == true }, "B tombstone persisted")
+            assertTrue(awaitCondition { dbB.syncDao().stateForPath(vaultIdB, "docs/hello.txt")?.isDeleted == true }, "B tombstone persisted")
 
             // 6. Dashboard stats are debounced back to D1 (5s).
             assertTrue(awaitCondition(timeoutMs = 12_000) {

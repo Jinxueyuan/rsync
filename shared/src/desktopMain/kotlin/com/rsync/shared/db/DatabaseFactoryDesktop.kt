@@ -10,6 +10,7 @@ actual fun openSyncDatabase(path: String): SyncDatabase {
     file.parentFile?.mkdirs()
     return Room.databaseBuilder<SyncDatabase>(name = file.absolutePath)
         .setDriver(BundledSQLiteDriver())
+        .fallbackToDestructiveMigration(dropAllTables = true)
         .setQueryCoroutineContext(Dispatchers.IO)
         .build()
 }

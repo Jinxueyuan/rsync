@@ -186,7 +186,7 @@ class SyncEngine(
                 onEvent("upload_failed:$path:${e.message}")
             }
         }
-        val states = dao.allStates()
+        val states = dao.statesForVault(vaultId)
         for (state in states) {
             if (!state.isDeleted && state.path !in diskPaths) {
                 try {
@@ -214,7 +214,7 @@ class SyncEngine(
         val target = fileFor(path)
         if (!target.exists() || !target.isFile) return
         val normalized = normalizeOrNull(path) ?: return
-        val existingState = dao.stateForPath(normalized)
+        val existingState = dao.stateForPath(vaultId, normalized)
         val fileId = existingState?.fileId ?: newFileId()
         val bytes = target.readBytes()
         val mtime = target.lastModified()
@@ -349,6 +349,7 @@ class SyncEngine(
         }
         val newState = LocalSyncState(
             fileId = fileId,
+            vaultId = vaultId,
             path = normalized,
             revision = result.revision,
             versionId = result.versionId,
@@ -368,7 +369,7 @@ class SyncEngine(
     }
 
     private suspend fun handleLocalDeleteInternal(path: String) {
-        val state = dao.stateForPath(path) ?: return
+        val state = dao.stateForPath(vaultId, path) ?: return
         if (state.isDeleted) return
         val transferId = dao.insertTransfer(
             PendingTransfer(
@@ -569,7 +570,7 @@ class SyncEngine(
         val normalizedPath = E2eeEngine.decryptPath(pathKey, vaultId, change.fileId, change.encryptedPath)
         val target = fileFor(normalizedPath)
         val existingById = dao.stateFor(change.fileId)
-        val stateAtPath = dao.stateForPath(normalizedPath)
+        val stateAtPath = dao.stateForPath(vaultId, normalizedPath)
 
         if (change.op == "delete" || change.deletedAt != null) {
             val owner = existingById ?: if (stateAtPath?.fileId == change.fileId) stateAtPath else null
@@ -693,6 +694,7 @@ class SyncEngine(
         }
         return LocalSyncState(
             fileId = change.fileId,
+            vaultId = vaultId,
             path = normalizedPath,
             revision = change.revision,
             versionId = change.versionId,

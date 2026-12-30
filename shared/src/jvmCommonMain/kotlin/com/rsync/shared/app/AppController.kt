@@ -35,8 +35,9 @@ class RsyncAppController(
     private val secure = com.rsync.shared.createSecureStore()
     private var api: ApiClient? = null
     private var db: SyncDatabase? = null
-    private var engine: SyncEngine? = null
-    private var currentVaultKey: ByteArray? = null
+    // One engine per concurrently synced vault; keys are kept in memory for retry.
+    private val engines = java.util.concurrent.ConcurrentHashMap<String, SyncEngine>()
+    private val vaultKeys = java.util.concurrent.ConcurrentHashMap<String, ByteArray>()
 
     private fun update(block: (AppState) -> AppState) {
         _state.value = block(_state.value)
@@ -247,9 +248,8 @@ class RsyncAppController(
     }
 
     private suspend fun openVaultInternal(vault: VaultDto, vaultKey: ByteArray) {
-        engine?.stop()
-        engine = null
-        currentVaultKey = vaultKey
+        engines.remove(vault.id)?.stop()
+        vaultKeys[vault.id] = vaultKey
         val home = System.getProperty("user.home") ?: "."
         val savedRoot = secure.get("vault_root_${vault.id}")
         val defaultRoot = File(home, "RsyncVaults/${vault.id}").absolutePath
@@ -266,11 +266,21 @@ class RsyncAppController(
             db = database,
             vaultKey = vaultKey,
             onEvent = { event ->
-                update { it.copy(syncStatus = event, events = (listOf(event) + it.events).take(50)) }
+                val tagged = "[" + vault.name + "] " + event
+                update { s ->
+                    s.copy(
+                        syncStatus = if (s.activeVaultId == vault.id) event else s.syncStatus,
+                        syncStatuses = s.syncStatuses + (vault.id to event),
+                        events = (listOf(tagged) + s.events).take(50)
+                    )
+                }
                 kotlinx.coroutines.runBlocking {
                     try {
-                        val states = database.syncDao().allStates()
-                        update { s -> s.copy(files = states.map { it.toEntry() }.sortedBy { it.path }) }
+                        val states = database.syncDao().statesForVault(vault.id)
+                        update { st ->
+                            st.copy(files = st.files.filterNot { it.vaultId == vault.id } +
+                                states.map { it.toEntry() }.sortedBy { it.path })
+                        }
                     } catch (_: Exception) {
                     }
                 }
@@ -279,26 +289,34 @@ class RsyncAppController(
                 kotlinx.coroutines.runBlocking { logoutInternal() }
             }
         )
-        engine = newEngine
+        engines[vault.id] = newEngine
         update {
+            val openVaults = (it.openVaults.filterNot { v -> v.id == vault.id } + vault)
             it.copy(
                 phase = AppPhase.SYNC,
                 selectedVault = vault,
+                activeVaultId = vault.id,
+                openVaults = openVaults,
                 folderPath = root.absolutePath,
-                files = emptyList(),
-                events = emptyList(),
+                folderPaths = it.folderPaths + (vault.id to root.absolutePath),
+                files = it.files.filterNot { f -> f.vaultId == vault.id },
                 syncStatus = "preparing",
+                syncStatuses = it.syncStatuses + (vault.id to "preparing"),
                 error = null
             )
         }
         newEngine.start()
-        val states = database.syncDao().allStates()
-        update { s -> s.copy(files = states.map { it.toEntry() }.sortedBy { it.path }) }
+        val states = database.syncDao().statesForVault(vault.id)
+        update { s ->
+            s.copy(files = s.files.filterNot { f -> f.vaultId == vault.id } +
+                states.map { it.toEntry() }.sortedBy { it.path })
+        }
         log("已开始同步: ${vault.name} -> ${root.absolutePath}")
     }
 
     private fun LocalSyncState.toEntry() = SyncFileEntry(
         fileId = fileId,
+        vaultId = vaultId,
         path = path,
         revision = revision,
         deleted = isDeleted,
@@ -306,29 +324,55 @@ class RsyncAppController(
         updatedAt = updatedAt
     )
 
-    override suspend fun changeFolder(newPath: String) {
-        val vault = _state.value.selectedVault ?: return
-        val key = currentVaultKey ?: return
+    override suspend fun changeFolder(vaultId: String, newPath: String) {
+        val vault = _state.value.vaults.firstOrNull { it.id == vaultId } ?: return
+        val key = vaultKeys[vaultId] ?: return
         val path = newPath.trim()
         if (path.isEmpty()) return
         runBusy {
-            secure.put("vault_root_${vault.id}", path)
-            update { it.copy(folderPath = path) }
+            secure.put("vault_root_" + vaultId, path)
+            update { it.copy(folderPaths = it.folderPaths + (vaultId to path)) }
             openVaultInternal(vault, key)
         }
     }
 
-    override fun stopSync() {
-        engine?.stop()
-        engine = null
-        update { it.copy(syncStatus = "stopped") }
+    override fun stopVault(vaultId: String) {
+        engines.remove(vaultId)?.stop()
+        vaultKeys.remove(vaultId)
+        update { s ->
+            val open = s.openVaults.filterNot { it.id == vaultId }
+            val nextActive = if (s.activeVaultId != vaultId) s.activeVaultId
+                             else open.firstOrNull()?.id
+            val nextVault = nextActive?.let { id -> open.firstOrNull { it.id == id } }
+            s.copy(
+                openVaults = open,
+                activeVaultId = nextActive,
+                selectedVault = nextVault,
+                folderPath = nextActive?.let { id -> s.folderPaths[id] } ?: s.folderPath,
+                syncStatus = nextActive?.let { id -> s.syncStatuses[id] } ?: "stopped",
+                phase = if (open.isEmpty()) AppPhase.VAULTS else s.phase
+            )
+        }
+        log("已停止同步: " + vaultId)
+    }
+
+    override fun setActiveVault(vaultId: String) {
+        update { s ->
+            if (s.activeVaultId == vaultId) return@update s
+            val vault = s.openVaults.firstOrNull { it.id == vaultId } ?: return@update s
+            s.copy(
+                activeVaultId = vaultId,
+                selectedVault = vault,
+                folderPath = s.folderPaths[vaultId] ?: s.folderPath,
+                syncStatus = s.syncStatuses[vaultId] ?: ""
+            )
+        }
     }
 
     override fun backToVaults() {
-        engine?.stop()
-        engine = null
-        currentVaultKey = null
-        update { it.copy(phase = AppPhase.VAULTS, selectedVault = null, events = emptyList(), files = emptyList()) }
+        // Engines keep running in the background; the vault list shows which ones
+        // are syncing so the user can return to any of them.
+        update { it.copy(phase = AppPhase.VAULTS, selectedVault = null) }
     }
 
     suspend fun regenerateRecoveryKey() {
@@ -374,7 +418,9 @@ class RsyncAppController(
         runBusy {
             val client = api ?: throw IllegalStateException("未登录")
             client.deleteVault(vault.id)
-            secure.remove("vault_key_${vault.id}")
+            engines.remove(vault.id)?.stop()
+            vaultKeys.remove(vault.id)
+            secure.remove("vault_key_" + vault.id)
             secure.remove("vault_root_${vault.id}")
             saveUnlockedVaultIds(loadUnlockedVaultIds() - vault.id)
             refreshVaultsInternal(client)
@@ -399,9 +445,9 @@ class RsyncAppController(
         }
     }
 
-    override suspend fun retrySync() {
-        val vault = _state.value.selectedVault ?: return
-        val key = currentVaultKey ?: return
+    override suspend fun retryVault(vaultId: String) {
+        val vault = _state.value.vaults.firstOrNull { it.id == vaultId } ?: return
+        val key = vaultKeys[vaultId] ?: loadVaultKey(vaultId) ?: return
         runBusy { openVaultInternal(vault, key) }
     }
 
@@ -410,9 +456,9 @@ class RsyncAppController(
     }
 
     private suspend fun logoutInternal() {
-        engine?.stop()
-        engine = null
-        currentVaultKey = null
+        engines.values.forEach { it.stop() }
+        engines.clear()
+        vaultKeys.clear()
         val client = api
         if (client != null) {
             try {
@@ -426,10 +472,14 @@ class RsyncAppController(
                 phase = AppPhase.AUTH,
                 vaults = emptyList(),
                 selectedVault = null,
+                openVaults = emptyList(),
+                activeVaultId = null,
                 folderPath = "",
+                folderPaths = emptyMap(),
                 files = emptyList(),
                 sessions = emptyList(),
                 syncStatus = "",
+                syncStatuses = emptyMap(),
                 events = emptyList(),
                 unlockedVaultIds = emptySet()
             )

@@ -13,6 +13,7 @@ actual fun openSyncDatabase(path: String): SyncDatabase {
         ?: error("initAndroidPlatform(context) must be called before opening the database")
     return Room.databaseBuilder<SyncDatabase>(context, SyncDatabase::class.java, file.absolutePath)
         .setDriver(BundledSQLiteDriver())
+        .fallbackToDestructiveMigration(dropAllTables = true)
         .setQueryCoroutineContext(Dispatchers.IO)
         .build()
 }

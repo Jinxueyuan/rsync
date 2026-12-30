@@ -8,6 +8,7 @@ enum class AppPhase { LOADING, AUTH, VAULTS, SYNC }
 
 data class SyncFileEntry(
     val fileId: String,
+    val vaultId: String = "",
     val path: String,
     val revision: Long,
     val deleted: Boolean,
@@ -24,8 +25,12 @@ data class AppState(
     val totalUsedBytes: Long = 0,
     val quotaBytes: Long = 0,
     val selectedVault: VaultDto? = null,
+    val openVaults: List<VaultDto> = emptyList(),
+    val activeVaultId: String? = null,
     val folderPath: String = "",
+    val folderPaths: Map<String, String> = emptyMap(),
     val syncStatus: String = "",
+    val syncStatuses: Map<String, String> = emptyMap(),
     val events: List<String> = emptyList(),
     val files: List<SyncFileEntry> = emptyList(),
     val sessions: List<SessionDto> = emptyList(),
@@ -47,8 +52,9 @@ interface RsyncController {
     suspend fun createVault(name: String, passphrase: String)
     suspend fun unlockAndOpen(vault: VaultDto, passphrase: String)
     suspend fun openWithStoredKey(vault: VaultDto)
-    suspend fun changeFolder(newPath: String)
-    fun stopSync()
+    suspend fun changeFolder(vaultId: String, newPath: String)
+    fun stopVault(vaultId: String)
+    fun setActiveVault(vaultId: String)
     fun backToVaults()
     fun dismissRecoveryKey()
     fun clearError()
@@ -57,7 +63,7 @@ interface RsyncController {
     suspend fun deleteVault(vault: VaultDto)
     suspend fun loadSessions()
     suspend fun revokeSession(sessionId: String)
-    suspend fun retrySync()
+    suspend fun retryVault(vaultId: String)
     suspend fun logout()
 }
 
