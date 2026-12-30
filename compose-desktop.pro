@@ -15,3 +15,8 @@
 -keep class io.ktor.** { *; }
 -keep class kotlinx.serialization.** { *; }
 -dontwarn io.ktor.**
+
+# BundledSQLiteDriver calls JNI methods whose names are registered by the native
+# library; obfuscating them causes NoSuchMethodError when the engine opens a DB.
+-keep class androidx.sqlite.** { *; }
+-dontwarn androidx.sqlite.**
