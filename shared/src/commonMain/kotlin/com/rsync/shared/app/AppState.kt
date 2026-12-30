@@ -38,7 +38,8 @@ data class AppState(
     val error: String? = null,
     val busy: Boolean = false,
     val recoveryKey: String? = null,
-    val unlockedVaultIds: Set<String> = emptySet()
+    val unlockedVaultIds: Set<String> = emptySet(),
+    val language: String = "zh"
 )
 
 /** UI-facing controller contract shared between common Compose UI and platform implementations. */
@@ -65,6 +66,8 @@ interface RsyncController {
     suspend fun revokeSession(sessionId: String)
     suspend fun retryVault(vaultId: String)
     suspend fun logout()
+    fun setLanguage(lang: String)
+    suspend fun renameVault(vault: VaultDto, newName: String)
 }
 
 expect fun createAppController(): RsyncController

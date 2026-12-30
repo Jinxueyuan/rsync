@@ -14,6 +14,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -56,10 +58,12 @@ fun App() {
         )
     ) {
         Surface(modifier = Modifier.fillMaxSize(), color = BgColor) {
-            when (state.phase) {
-                AppPhase.LOADING -> LoadingScreen()
-                AppPhase.AUTH -> AuthScreen(controller, state)
-                AppPhase.VAULTS, AppPhase.SYNC -> MainShell(controller, state)
+            CompositionLocalProvider(LocalLang provides state.language) {
+                when (state.phase) {
+                    AppPhase.LOADING -> LoadingScreen()
+                    AppPhase.AUTH -> AuthScreen(controller, state)
+                    AppPhase.VAULTS, AppPhase.SYNC -> MainShell(controller, state)
+                }
             }
         }
     }
@@ -74,7 +78,7 @@ private fun LoadingScreen() {
     ) {
         CircularProgressIndicator(color = Accent)
         Spacer(Modifier.height(16.dp))
-        Text("正在初始化 rsync…", color = TextDim)
+        Text(t("initializing"), color = TextDim)
     }
 }
 
@@ -89,7 +93,7 @@ private fun ErrorBanner(state: AppState, controller: RsyncController) {
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(error, color = Color(0xFFFF8A8A), modifier = Modifier.weight(1f), fontSize = 13.sp)
-        TextButton(onClick = { controller.clearError() }) { Text("关闭") }
+        TextButton(onClick = { controller.clearError() }) { Text(t("cancel")) }
     }
 }
 
@@ -109,7 +113,11 @@ private fun AuthScreen(controller: RsyncController, state: AppState) {
     ) {
         Spacer(Modifier.height(40.dp))
         Text("rsync", fontSize = 42.sp, fontWeight = FontWeight.Bold, color = Accent)
-        Text("零知识端到端加密 · 跨设备实时文件同步", color = TextDim, fontSize = 14.sp)
+        Text(t("subtitle"), color = TextDim, fontSize = 14.sp)
+        Spacer(Modifier.height(10.dp))
+        TextButton(
+            onClick = { controller.setLanguage(if (state.language == "zh") "en" else "zh") }
+        ) { Text(if (state.language == "zh") "EN" else "中文", color = TextDim) }
         Spacer(Modifier.height(28.dp))
         Card(
             modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth(),
@@ -117,7 +125,7 @@ private fun AuthScreen(controller: RsyncController, state: AppState) {
             shape = RoundedCornerShape(16.dp)
         ) {
             Column(Modifier.padding(24.dp)) {
-                Text("服务端地址", color = TextDim, fontSize = 12.sp)
+                Text(t("server_addr"), color = TextDim, fontSize = 12.sp)
                 OutlinedTextField(
                     value = state.baseUrl,
                     onValueChange = { controller.setBaseUrl(it) },
@@ -126,7 +134,7 @@ private fun AuthScreen(controller: RsyncController, state: AppState) {
                     enabled = !state.busy
                 )
                 Spacer(Modifier.height(12.dp))
-                Text("邮箱", color = TextDim, fontSize = 12.sp)
+                Text(t("email"), color = TextDim, fontSize = 12.sp)
                 OutlinedTextField(
                     value = email,
                     onValueChange = { email = it },
@@ -135,7 +143,7 @@ private fun AuthScreen(controller: RsyncController, state: AppState) {
                     enabled = !state.busy
                 )
                 Spacer(Modifier.height(12.dp))
-                Text("登录密码（至少 12 位）", color = TextDim, fontSize = 12.sp)
+                Text(t("password"), color = TextDim, fontSize = 12.sp)
                 OutlinedTextField(
                     value = password,
                     onValueChange = { password = it },
@@ -146,7 +154,7 @@ private fun AuthScreen(controller: RsyncController, state: AppState) {
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)
                 )
                 Spacer(Modifier.height(12.dp))
-                Text("设备名称", color = TextDim, fontSize = 12.sp)
+                Text(t("device_name"), color = TextDim, fontSize = 12.sp)
                 OutlinedTextField(
                     value = deviceName,
                     onValueChange = { deviceName = it },
@@ -155,7 +163,7 @@ private fun AuthScreen(controller: RsyncController, state: AppState) {
                     enabled = !state.busy
                 )
                 Spacer(Modifier.height(12.dp))
-                Text("Turnstile Token（本地开发可留空）", color = TextDim, fontSize = 12.sp)
+                Text(t("turnstile"), color = TextDim, fontSize = 12.sp)
                 OutlinedTextField(
                     value = turnstile,
                     onValueChange = { turnstile = it },
@@ -173,22 +181,19 @@ private fun AuthScreen(controller: RsyncController, state: AppState) {
                         onClick = { scope.launch { controller.login(email, password, turnstile, deviceName) } },
                         enabled = !state.busy,
                         modifier = Modifier.weight(1f)
-                    ) { Text("登录") }
+                    ) { Text(t("login")) }
                     OutlinedButton(
                         onClick = { scope.launch { controller.register(email, password, turnstile, deviceName) } },
                         enabled = !state.busy,
                         modifier = Modifier.weight(1f)
-                    ) { Text("注册") }
+                    ) { Text(t("register")) }
                 }
                 if (state.busy) {
                     Spacer(Modifier.height(12.dp))
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = Accent)
                 }
                 Spacer(Modifier.height(12.dp))
-                Text(
-                    "账号密码仅用于服务端认证；文件内容、路径与密钥始终在本机加密后上传。",
-                    color = TextDim, fontSize = 11.sp
-                )
+                Text(t("auth_note"), color = TextDim, fontSize = 11.sp)
             }
         }
     }
@@ -198,16 +203,15 @@ private fun AuthScreen(controller: RsyncController, state: AppState) {
 private fun MainShell(controller: RsyncController, state: AppState) {
     val scope = rememberCoroutineScope()
     val isDesktop = platformName() == "windows"
-    var tab by remember { mutableStateOf(0) }
-    val tabs = listOf("同步", "Vaults", "设备")
-    if (state.phase == AppPhase.VAULTS && tab == 0) {
-        // In the vault list phase the first tab shows the vault dashboard.
-    }
+    // Default to the Sync tab while a vault is open, otherwise show Spaces.
+    var tab by remember(state.phase) { mutableStateOf(if (state.phase == AppPhase.SYNC) 0 else 1) }
+    val tabs = listOf(t("nav_sync"), t("nav_spaces"), t("nav_devices"), t("nav_settings"))
     val content: @Composable () -> Unit = {
         when (tab) {
-            0 -> if (state.phase == AppPhase.SYNC) SyncContent(controller, state) else VaultsContent(controller, state)
+            0 -> SyncContent(controller, state)
             1 -> VaultsContent(controller, state)
-            else -> SessionsContent(controller, state)
+            2 -> SessionsContent(controller, state)
+            else -> SettingsContent(controller, state)
         }
     }
     if (isDesktop) {
@@ -235,7 +239,6 @@ private fun MainShell(controller: RsyncController, state: AppState) {
                     ) { Text(label) }
                 }
                 Spacer(Modifier.weight(1f))
-                TextButton(onClick = { scope.launch { controller.logout() } }) { Text("退出登录", color = Danger) }
             }
             Column(Modifier.weight(1f).fillMaxHeight().padding(18.dp)) {
                 ErrorBanner(state, controller)
@@ -258,7 +261,6 @@ private fun MainShell(controller: RsyncController, state: AppState) {
                         Text(label, color = if (selected) Accent else TextDim, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal)
                     }
                 }
-                TextButton(onClick = { scope.launch { controller.logout() } }) { Text("退出", color = Danger) }
             }
         }
     }
@@ -279,7 +281,7 @@ private fun formatBytes(bytes: Long): String {
 @Composable
 private fun VaultsContent(controller: RsyncController, state: AppState) {
     val scope = rememberCoroutineScope()
-    var newName by remember { mutableStateOf("个人笔记") }
+    var newName by remember { mutableStateOf("") }
     var newPassphrase by remember { mutableStateOf("") }
     var passphrases by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     LaunchedEffect(Unit) { controller.refreshVaults() }
@@ -294,16 +296,24 @@ private fun VaultsContent(controller: RsyncController, state: AppState) {
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         state.recoveryKey?.let { recovery ->
+            val clipboard = LocalClipboardManager.current
+            var copied by remember { mutableStateOf(false) }
             Card(
                 colors = CardDefaults.cardColors(containerColor = Color(0xFF3A3018)),
                 shape = RoundedCornerShape(12.dp)
             ) {
                 Column(Modifier.padding(16.dp)) {
-                    Text("恢复密钥（请离线妥善备份，服务端无法找回）", color = Warn, fontWeight = FontWeight.Bold)
+                    Text(t("recovery_title"), color = Warn, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(6.dp))
                     Text(recovery, color = TextMain, fontFamily = FontFamily.Monospace, fontSize = 15.sp)
                     Spacer(Modifier.height(8.dp))
-                    TextButton(onClick = { controller.dismissRecoveryKey() }) { Text("我已备份") }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(onClick = {
+                            clipboard.setText(AnnotatedString(recovery))
+                            copied = true
+                        }) { Text(if (copied) t("copied") else t("copy"), color = Accent) }
+                        TextButton(onClick = { controller.dismissRecoveryKey() }) { Text(t("ive_backed_up")) }
+                    }
                 }
             }
         }
@@ -311,7 +321,7 @@ private fun VaultsContent(controller: RsyncController, state: AppState) {
         Card(colors = CardDefaults.cardColors(containerColor = PanelColor), shape = RoundedCornerShape(14.dp)) {
             Column(Modifier.padding(18.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("总容量水位", color = TextMain, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    Text(t("total_capacity"), color = TextMain, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                     Spacer(Modifier.weight(1f))
                     Text("${formatBytes(state.totalUsedBytes)} / ${formatBytes(state.quotaBytes)}", color = TextDim, fontSize = 12.sp)
                 }
@@ -324,33 +334,33 @@ private fun VaultsContent(controller: RsyncController, state: AppState) {
                 )
                 Spacer(Modifier.height(8.dp))
                 Row {
-                    Text("当前 ${formatBytes(state.vaults.sumOf { it.currentBytes })}", color = TextDim, fontSize = 11.sp)
+                    Text(t("current") + " " + formatBytes(state.vaults.sumOf { it.currentBytes }), color = TextDim, fontSize = 11.sp)
                     Spacer(Modifier.width(14.dp))
-                    Text("历史 ${formatBytes(state.vaults.sumOf { it.historyBytes })}", color = TextDim, fontSize = 11.sp)
+                    Text(t("history") + " " + formatBytes(state.vaults.sumOf { it.historyBytes }), color = TextDim, fontSize = 11.sp)
                     Spacer(Modifier.width(14.dp))
-                    Text("回收中 ${formatBytes(state.vaults.sumOf { it.reclaimingBytes })}", color = TextDim, fontSize = 11.sp)
+                    Text(t("reclaiming") + " " + formatBytes(state.vaults.sumOf { it.reclaimingBytes }), color = TextDim, fontSize = 11.sp)
                 }
             }
         }
 
         Card(colors = CardDefaults.cardColors(containerColor = PanelColor), shape = RoundedCornerShape(14.dp)) {
             Column(Modifier.padding(18.dp)) {
-                Text("新建加密 Vault", color = TextMain, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Text(t("create_new"), color = TextMain, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 Spacer(Modifier.height(4.dp))
-                Text("VaultKey 与密钥信封在本地生成，服务端只保存密文信封。", color = TextDim, fontSize = 12.sp)
+                Text(t("envelope_note"), color = TextDim, fontSize = 12.sp)
                 Spacer(Modifier.height(12.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(
                         value = newName,
                         onValueChange = { newName = it },
-                        label = { Text("Vault 名称") },
+                        label = { Text(t("space_name")) },
                         modifier = Modifier.weight(1f),
                         singleLine = true
                     )
                     OutlinedTextField(
                         value = newPassphrase,
                         onValueChange = { newPassphrase = it },
-                        label = { Text("E2EE 主口令") },
+                        label = { Text(t("e2ee_passphrase")) },
                         modifier = Modifier.weight(1f),
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation()
@@ -363,19 +373,19 @@ private fun VaultsContent(controller: RsyncController, state: AppState) {
                             }
                         },
                         enabled = !state.busy
-                    ) { Text("创建 Vault") }
+                    ) { Text(t("create_space")) }
                 }
             }
         }
 
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("我的 Vault", color = TextMain, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            Text(t("my_spaces"), color = TextMain, fontWeight = FontWeight.Bold, fontSize = 16.sp)
             Spacer(Modifier.weight(1f))
-            TextButton(onClick = { scope.launch { controller.refreshVaults() } }) { Text("刷新") }
+            TextButton(onClick = { scope.launch { controller.refreshVaults() } }) { Text(t("refresh")) }
         }
 
         if (state.vaults.isEmpty()) {
-            Text("还没有 Vault，请在 KMP 终端创建首个加密 Vault。", color = TextDim, fontSize = 13.sp)
+            Text(t("no_spaces"), color = TextDim, fontSize = 13.sp)
         }
         state.vaults.forEach { vault ->
             VaultCard(
@@ -390,7 +400,7 @@ private fun VaultsContent(controller: RsyncController, state: AppState) {
         if (state.audit.isNotEmpty()) {
             Card(colors = CardDefaults.cardColors(containerColor = PanelColor), shape = RoundedCornerShape(14.dp)) {
                 Column(Modifier.padding(14.dp)) {
-                    Text("操作记录", color = TextDim, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    Text(t("audit"), color = TextDim, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                     Spacer(Modifier.height(6.dp))
                     state.audit.take(8).forEach { line ->
                         Text("• $line", color = TextDim, fontSize = 11.sp)
@@ -413,45 +423,72 @@ private fun VaultCard(
     var retention by remember(vault.id, vault.retentionDays) { mutableStateOf(vault.retentionDays.toString()) }
     var maxVersions by remember(vault.id, vault.maxVersions) { mutableStateOf(vault.maxVersions.toString()) }
     val unlocked = vault.id in state.unlockedVaultIds
+    val syncing = vault.id in state.openVaults.map { it.id }
+    var renaming by remember(vault.id) { mutableStateOf(false) }
+    var nameDraft by remember(vault.id) { mutableStateOf(vault.name) }
     Card(colors = CardDefaults.cardColors(containerColor = PanelColor), shape = RoundedCornerShape(14.dp)) {
         Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(vault.name, color = TextMain, fontWeight = FontWeight.Bold, fontSize = 17.sp)
-                    Text(
-                        "${vault.id} · key v${vault.keyVersion} · ${vault.fileCount} 文件 / ${vault.versionCount} 版本",
-                        color = TextDim, fontSize = 11.sp
+                if (renaming) {
+                    OutlinedTextField(
+                        value = nameDraft,
+                        onValueChange = { nameDraft = it },
+                        label = { Text(t("new_name")) },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true
                     )
-                }
-                if (vault.id in state.openVaults.map { it.id }) {
-                    Text("● 同步中", color = Accent, fontSize = 11.sp)
-                }
-                if (unlocked) {
-                    Text("已保存密钥", color = Accent, fontSize = 11.sp)
+                    TextButton(onClick = { renaming = false; nameDraft = vault.name }) { Text(t("cancel")) }
+                    Button(
+                        onClick = {
+                            renaming = false
+                            scope.launch { controller.renameVault(vault, nameDraft) }
+                        },
+                        enabled = !state.busy && nameDraft.isNotBlank()
+                    ) { Text(t("save")) }
+                } else {
+                    Column(Modifier.weight(1f)) {
+                        Text(vault.name, color = TextMain, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                        Text(
+                            t("vault_meta", vault.id, vault.keyVersion, vault.fileCount, vault.versionCount),
+                            color = TextDim, fontSize = 11.sp
+                        )
+                    }
+                    if (syncing) {
+                        Text(t("syncing_badge"), color = Accent, fontSize = 11.sp)
+                    }
+                    if (unlocked) {
+                        Text(t("key_saved"), color = Accent, fontSize = 11.sp)
+                    }
+                    TextButton(onClick = { renaming = true; nameDraft = vault.name }) { Text(t("rename"), fontSize = 11.sp) }
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                Text("当前 ${formatBytes(vault.currentBytes)}", color = TextDim, fontSize = 12.sp)
-                Text("历史 ${formatBytes(vault.historyBytes)}", color = TextDim, fontSize = 12.sp)
-                Text("回收中 ${formatBytes(vault.reclaimingBytes)}", color = TextDim, fontSize = 12.sp)
-                Text("总计 ${formatBytes(vault.usedBytes)}", color = TextMain, fontSize = 12.sp)
+                Text(t("current") + " " + formatBytes(vault.currentBytes), color = TextDim, fontSize = 12.sp)
+                Text(t("history") + " " + formatBytes(vault.historyBytes), color = TextDim, fontSize = 12.sp)
+                Text(t("reclaiming") + " " + formatBytes(vault.reclaimingBytes), color = TextDim, fontSize = 12.sp)
+                Text(t("total") + " " + formatBytes(vault.usedBytes), color = TextMain, fontSize = 12.sp)
             }
             Text(
-                "保留 ${vault.retentionDays} 天 · 最多 ${vault.maxVersions} 个历史版本" +
-                    (vault.lastSyncedAt?.let { " · 最近同步 $it" } ?: " · 尚未同步"),
+                t("retention_line", vault.retentionDays, vault.maxVersions) + " · " +
+                    (vault.lastSyncedAt?.let { t("last_synced", it) } ?: t("not_synced_yet")),
                 color = TextDim, fontSize = 11.sp
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (unlocked) {
+                if (unlocked || syncing) {
                     Button(
-                        onClick = { scope.launch { controller.openWithStoredKey(vault) } },
+                        onClick = {
+                            scope.launch {
+                                if (syncing) controller.setActiveVault(vault.id)
+                                else controller.openWithStoredKey(vault)
+                            }
+                        },
                         enabled = !state.busy
-                    ) { Text("打开同步") }
+                    ) { Text(if (syncing) t("view_sync") else t("open_sync")) }
                 } else {
                     OutlinedTextField(
                         value = passphrase,
                         onValueChange = onPassphraseChange,
-                        label = { Text("E2EE 主口令") },
+                        label = { Text(t("e2ee_passphrase")) },
                         modifier = Modifier.weight(1f),
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation()
@@ -459,30 +496,27 @@ private fun VaultCard(
                     Button(
                         onClick = {
                             scope.launch {
-                                if (vault.id in state.openVaults.map { it.id }) {
-                                    controller.setActiveVault(vault.id)
-                                } else {
-                                    controller.unlockAndOpen(vault, passphrase)
-                                }
+                                if (syncing) controller.setActiveVault(vault.id)
+                                else controller.unlockAndOpen(vault, passphrase)
                             }
                         },
                         enabled = !state.busy
-                    ) { Text(if (vault.id in state.openVaults.map { it.id }) "查看同步" else "解锁并打开") }
+                    ) { Text(if (syncing) t("view_sync") else t("unlock_open")) }
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("策略", color = TextDim, fontSize = 11.sp)
+                Text(t("policy"), color = TextDim, fontSize = 11.sp)
                 OutlinedTextField(
                     value = retention,
                     onValueChange = { retention = it.filter { c -> c.isDigit() } },
-                    label = { Text("保留天数") },
+                    label = { Text(t("retention_days")) },
                     modifier = Modifier.width(110.dp),
                     singleLine = true
                 )
                 OutlinedTextField(
                     value = maxVersions,
                     onValueChange = { maxVersions = it.filter { c -> c.isDigit() } },
-                    label = { Text("最大版本") },
+                    label = { Text(t("max_versions")) },
                     modifier = Modifier.width(110.dp),
                     singleLine = true
                 )
@@ -495,26 +529,26 @@ private fun VaultCard(
                         }
                     },
                     enabled = !state.busy
-                ) { Text("保存策略") }
+                ) { Text(t("save_policy")) }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
                     onClick = { scope.launch { controller.purgeHistory(vault, "all_history", dryRun = true) } },
                     enabled = !state.busy
-                ) { Text("预估清理历史") }
+                ) { Text(t("estimate_purge")) }
                 OutlinedButton(
                     onClick = { scope.launch { controller.purgeHistory(vault, "all_history", dryRun = false) } },
                     enabled = !state.busy
-                ) { Text("清理历史") }
+                ) { Text(t("purge_history")) }
                 OutlinedButton(
                     onClick = { scope.launch { controller.purgeHistory(vault, "deleted_only", dryRun = false) } },
                     enabled = !state.busy
-                ) { Text("清空回收站") }
+                ) { Text(t("purge_history")) }
                 Spacer(Modifier.weight(1f))
                 TextButton(
                     onClick = { scope.launch { controller.deleteVault(vault) } },
                     enabled = !state.busy
-                ) { Text("删除 Vault", color = Danger) }
+                ) { Text(t("delete_space"), color = Danger) }
             }
         }
     }
@@ -528,53 +562,105 @@ private fun SyncContent(controller: RsyncController, state: AppState) {
     val activeStatus = activeId?.let { state.syncStatuses[it] } ?: state.syncStatus
     val vaultFiles = state.files.filter { it.vaultId == activeId }
     var folder by remember(state.activeVaultId, state.folderPath) { mutableStateOf(state.folderPath) }
-    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        if (state.openVaults.size > 1) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        // Storage usage meter.
+        val fraction = if (state.quotaBytes > 0) (state.totalUsedBytes.toFloat() / state.quotaBytes.toFloat()).coerceIn(0f, 1f) else 0f
+        val usageColor = when {
+            fraction >= 0.95f -> Danger
+            fraction >= 0.80f -> Warn
+            else -> Accent
+        }
+        Card(colors = CardDefaults.cardColors(containerColor = PanelColor), shape = RoundedCornerShape(14.dp)) {
+            Column(Modifier.padding(16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(t("total_capacity"), color = TextMain, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Spacer(Modifier.weight(1f))
+                    Text("${formatBytes(state.totalUsedBytes)} / ${formatBytes(state.quotaBytes)}", color = TextDim, fontSize = 12.sp)
+                }
+                Spacer(Modifier.height(8.dp))
+                LinearProgressIndicator(
+                    progress = { fraction },
+                    modifier = Modifier.fillMaxWidth().height(8.dp),
+                    color = usageColor,
+                    trackColor = PanelAlt
+                )
+                Spacer(Modifier.height(6.dp))
+                Row {
+                    Text(t("current") + " " + formatBytes(state.vaults.sumOf { it.currentBytes }), color = TextDim, fontSize = 11.sp)
+                    Spacer(Modifier.width(12.dp))
+                    Text(t("history") + " " + formatBytes(state.vaults.sumOf { it.historyBytes }), color = TextDim, fontSize = 11.sp)
+                    Spacer(Modifier.width(12.dp))
+                    Text(t("reclaiming") + " " + formatBytes(state.vaults.sumOf { it.reclaimingBytes }), color = TextDim, fontSize = 11.sp)
+                }
+            }
+        }
+
+        // Open spaces with a sync on/off switch.
+        Card(colors = CardDefaults.cardColors(containerColor = PanelColor), shape = RoundedCornerShape(14.dp)) {
+            Column(Modifier.padding(16.dp)) {
+                Text(t("syncing_spaces"), color = TextMain, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Spacer(Modifier.height(8.dp))
+                if (state.openVaults.isEmpty()) {
+                    Text(t("no_syncing"), color = TextDim, fontSize = 12.sp)
+                }
                 state.openVaults.forEach { open ->
-                    val selected = open.id == activeId
-                    Button(
-                        onClick = { controller.setActiveVault(open.id) },
-                        enabled = true,
-                        colors = if (selected) ButtonDefaults.buttonColors(containerColor = Accent)
-                                 else ButtonDefaults.buttonColors(containerColor = PanelColor),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                    val status = state.syncStatuses[open.id] ?: ""
+                    val stopped = status == "stopped"
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            open.name + if ((state.syncStatuses[open.id] ?: "") != "stopped") " ●" else "",
-                            color = if (selected) Color(0xFF08121F) else TextDim,
-                            fontSize = 12.sp
+                        Column(Modifier.weight(1f)) {
+                            Text(open.name, color = TextMain, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                            Text(
+                                if (stopped) t("sync_off") else status.ifEmpty { t("sync_on") },
+                                color = if (stopped) TextDim else Accent,
+                                fontSize = 11.sp
+                            )
+                        }
+                        Switch(
+                            checked = !stopped,
+                            onCheckedChange = { checked ->
+                                if (checked) scope.launch { controller.retryVault(open.id) }
+                                else controller.stopVault(open.id)
+                            },
+                            enabled = !state.busy,
+                            colors = SwitchDefaults.colors(
+                                checkedTrackColor = Accent,
+                                uncheckedTrackColor = PanelAlt
+                            )
                         )
                     }
                 }
             }
         }
+
+        // Active vault detail.
+        if (activeId != null && vault != null) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text(vault?.name ?: "同步", color = TextMain, fontWeight = FontWeight.Bold, fontSize = 20.sp)
-                Text("设备 ${state.deviceId} · $activeStatus", color = TextDim, fontSize = 12.sp)
+                Text(vault.name, color = TextMain, fontWeight = FontWeight.Bold, fontSize = 20.sp)
+                Text(t("device_status", state.deviceId, activeStatus), color = TextDim, fontSize = 12.sp)
             }
-            OutlinedButton(onClick = { activeId?.let { controller.stopVault(it) } }) { Text("停止") }
+            OutlinedButton(onClick = { controller.stopVault(activeId) }) { Text(t("stop")) }
             Spacer(Modifier.width(8.dp))
             Button(
-                onClick = { activeId?.let { id -> scope.launch { controller.retryVault(id) } } },
-                enabled = !state.busy && activeId != null
-            ) { Text("重新同步") }
+                onClick = { scope.launch { controller.retryVault(activeId) } },
+                enabled = !state.busy
+            ) { Text(t("resync")) }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(
                 value = folder,
                 onValueChange = { folder = it },
-                label = { Text("本地同步根目录") },
+                label = { Text(t("sync_root")) },
                 modifier = Modifier.weight(1f),
                 singleLine = true
             )
             OutlinedButton(
-                onClick = {
-                    activeId?.let { id -> scope.launch { controller.changeFolder(id, folder) } }
-                },
-                enabled = !state.busy && activeId != null
-            ) { Text("切换目录") }
+                onClick = { scope.launch { controller.changeFolder(activeId, folder) } },
+                enabled = !state.busy
+            ) { Text(t("change_dir")) }
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Card(
@@ -584,13 +670,13 @@ private fun SyncContent(controller: RsyncController, state: AppState) {
             ) {
                 Column(Modifier.padding(14.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("已同步文件 (${vaultFiles.count { !it.deleted }})", color = TextMain, fontWeight = FontWeight.Bold)
+                        Text(t("files_n", vaultFiles.count { !it.deleted }), color = TextMain, fontWeight = FontWeight.Bold)
                         Spacer(Modifier.weight(1f))
-                        Text("回收站 (${vaultFiles.count { it.deleted }})", color = TextDim, fontSize = 11.sp)
+                        Text(t("trash_n", vaultFiles.count { it.deleted }), color = TextDim, fontSize = 11.sp)
                     }
                     Spacer(Modifier.height(8.dp))
                     if (vaultFiles.isEmpty()) {
-                        Text("目录为空，把文件放入同步目录即可自动加密上传。", color = TextDim, fontSize = 12.sp)
+                        Text(t("empty_dir"), color = TextDim, fontSize = 12.sp)
                     } else {
                         LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
                             items(vaultFiles, key = { it.fileId }) { entry ->
@@ -610,9 +696,9 @@ private fun SyncContent(controller: RsyncController, state: AppState) {
                                         )
                                     }
                                     if (entry.deleted) {
-                                        Text("已删除", color = Danger, fontSize = 11.sp)
+                                        Text(t("deleted"), color = Danger, fontSize = 11.sp)
                                     } else {
-                                        Text("已加密同步", color = Accent, fontSize = 11.sp)
+                                        Text(t("synced"), color = Accent, fontSize = 11.sp)
                                     }
                                 }
                                 Divider(color = PanelAlt)
@@ -627,10 +713,10 @@ private fun SyncContent(controller: RsyncController, state: AppState) {
                 shape = RoundedCornerShape(14.dp)
             ) {
                 Column(Modifier.padding(14.dp)) {
-                    Text("实时事件", color = TextMain, fontWeight = FontWeight.Bold)
+                    Text(t("live_events"), color = TextMain, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(8.dp))
                     if (state.events.isEmpty()) {
-                        Text("等待文件变更…", color = TextDim, fontSize = 12.sp)
+                        Text(t("waiting_events"), color = TextDim, fontSize = 12.sp)
                     } else {
                         Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
                             state.events.take(30).forEach { event ->
@@ -641,6 +727,52 @@ private fun SyncContent(controller: RsyncController, state: AppState) {
                 }
             }
         }
+        }
+    }
+}
+
+@Composable
+private fun SettingsContent(controller: RsyncController, state: AppState) {
+    val scope = rememberCoroutineScope()
+    Column(
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Text(t("settings_title"), color = TextMain, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+
+        Card(colors = CardDefaults.cardColors(containerColor = PanelColor), shape = RoundedCornerShape(14.dp)) {
+            Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(t("language"), color = TextMain, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(
+                        onClick = { controller.setLanguage("zh") },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (state.language == "zh") Accent else PanelAlt,
+                            contentColor = if (state.language == "zh") Color.Black else TextMain
+                        )
+                    ) { Text(t("lang_zh")) }
+                    Button(
+                        onClick = { controller.setLanguage("en") },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (state.language == "en") Accent else PanelAlt,
+                            contentColor = if (state.language == "en") Color.Black else TextMain
+                        )
+                    ) { Text(t("lang_en")) }
+                }
+            }
+        }
+
+        Card(colors = CardDefaults.cardColors(containerColor = PanelColor), shape = RoundedCornerShape(14.dp)) {
+            Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(t("settings_info"), color = TextMain, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Text(t("current_account", state.email), color = TextDim, fontSize = 12.sp)
+                Text(t("settings_device", state.deviceId), color = TextDim, fontSize = 12.sp)
+                Text(t("settings_server", state.baseUrl), color = TextDim, fontSize = 12.sp)
+                Text(t("settings_version"), color = TextDim, fontSize = 12.sp)
+            }
+        }
+
+        TextButton(onClick = { scope.launch { controller.logout() } }) { Text(t("logout"), color = Danger) }
     }
 }
 
@@ -650,13 +782,13 @@ private fun SessionsContent(controller: RsyncController, state: AppState) {
     LaunchedEffect(Unit) { controller.loadSessions() }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("设备会话", color = TextMain, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+            Text(t("sessions_title"), color = TextMain, fontWeight = FontWeight.Bold, fontSize = 18.sp)
             Spacer(Modifier.weight(1f))
-            TextButton(onClick = { scope.launch { controller.loadSessions() } }) { Text("刷新") }
+            TextButton(onClick = { scope.launch { controller.loadSessions() } }) { Text(t("refresh")) }
         }
-        Text("当前账号：${state.email}", color = TextDim, fontSize = 12.sp)
+        Text(t("current_account", state.email), color = TextDim, fontSize = 12.sp)
         if (state.sessions.isEmpty()) {
-            Text("暂无其他活跃会话。", color = TextDim, fontSize = 12.sp)
+            Text(t("no_sessions"), color = TextDim, fontSize = 12.sp)
         }
         state.sessions.forEach { session -> SessionRow(session, controller, state) }
     }
@@ -677,7 +809,7 @@ private fun SessionRow(session: SessionDto, controller: RsyncController, state: 
                     Text(session.platform, color = Accent, fontSize = 11.sp)
                     if (session.isCurrent) {
                         Spacer(Modifier.width(8.dp))
-                        Text("当前设备", color = Color(0xFF8AB4F8), fontSize = 11.sp)
+                        Text(t("current_device"), color = Color(0xFF8AB4F8), fontSize = 11.sp)
                     }
                 }
                 Text(
@@ -689,7 +821,7 @@ private fun SessionRow(session: SessionDto, controller: RsyncController, state: 
                 OutlinedButton(
                     onClick = { scope.launch { controller.revokeSession(session.id) } },
                     enabled = !state.busy
-                ) { Text("吊销会话", color = Danger) }
+                ) { Text(t("revoke"), color = Danger) }
             }
         }
     }

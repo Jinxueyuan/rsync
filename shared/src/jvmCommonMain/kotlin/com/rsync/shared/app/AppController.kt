@@ -73,6 +73,7 @@ class RsyncAppController(
                                 baseUrl = baseUrl,
                                 deviceId = deviceId,
                                 email = secureGetSync("email") ?: "",
+                                language = secureGetSync("language") ?: "zh",
                                 vaults = dash.vaults,
                                 totalUsedBytes = dash.totalUsedBytes,
                                 quotaBytes = dash.quotaBytes,
@@ -483,6 +484,33 @@ class RsyncAppController(
                 events = emptyList(),
                 unlockedVaultIds = emptySet()
             )
+        }
+    }
+
+    override fun setLanguage(lang: String) {
+        update { it.copy(language = lang) }
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+            try {
+                secure.put("language", lang)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    override suspend fun renameVault(vault: VaultDto, newName: String) {
+        val name = newName.trim()
+        if (name.isEmpty() || name == vault.name) return
+        runBusy {
+            val client = api ?: throw IllegalStateException("未登录")
+            client.patchVault(vault.id, PatchVaultRequest(name = name))
+            refreshVaultsInternal(client)
+            log("已重命名空间: " + vault.name + " -> " + name)
+            // Restart the engine so events and the open list use the new name.
+            if (engines.containsKey(vault.id)) {
+                val key = vaultKeys[vault.id] ?: loadVaultKey(vault.id) ?: return@runBusy
+                val updated = _state.value.vaults.firstOrNull { it.id == vault.id } ?: return@runBusy
+                openVaultInternal(updated, key)
+            }
         }
     }
 
