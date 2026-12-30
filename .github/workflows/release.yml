@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   test-and-android:
-    name: Test shared code and build Android APK
+    name: Test shared code and build Android release APK
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -28,20 +28,21 @@ jobs:
       - name: Make Gradle wrapper executable
         run: chmod +x gradlew
 
-      - name: Run unit tests and build Android debug APK
-        run: ./gradlew :shared:desktopTest :composeApp:assembleDebug --no-daemon
+      - name: Run unit tests and build Android release APK
+        run: ./gradlew :shared:desktopTest :composeApp:assembleRelease --no-daemon
 
-      - name: Collect Android artifact
+      - name: Collect Android release artifact
         run: |
           mkdir -p dist
-          cp composeApp/build/outputs/apk/debug/composeApp-debug.apk \
-            "dist/rsync-android-${GITHUB_REF_NAME}.apk"
+          apk=$(find composeApp/build/outputs/apk/release -maxdepth 1 -name "*.apk" | head -n 1)
+          if [ -z "$apk" ]; then echo "Release APK not found" >&2; exit 1; fi
+          cp "$apk" "dist/rsync-android-${GITHUB_REF_NAME}-release.apk"
 
       - name: Upload Android artifact
         uses: actions/upload-artifact@v4
         with:
           name: android-apk
-          path: dist/rsync-android-${{ github.ref_name }}.apk
+          path: dist/rsync-android-${{ github.ref_name }}-release.apk
           if-no-files-found: error
 
   windows-desktop:
@@ -60,27 +61,26 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build Windows desktop distributable
+      - name: Build Windows release desktop distributable
         shell: pwsh
-        run: .\gradlew.bat :composeApp:createDistributable --no-daemon
+        run: .\gradlew.bat :composeApp:createReleaseDistributable --no-daemon
 
-      - name: Archive desktop distributable
+      - name: Archive release desktop distributable
         shell: pwsh
         run: |
-          $appDir = "composeApp/build/compose/binaries/main/app/rsync"
-          if (-not (Test-Path $appDir)) {
-            $appDir = Get-ChildItem "composeApp/build/compose/binaries/main/app" -Directory |
-              Select-Object -First 1 -ExpandProperty FullName
-          }
-          if (-not $appDir) { throw "Compose desktop app output not found" }
+          $appRoot = "composeApp/build/compose/binaries"
+          $appDir = Get-ChildItem -Path $appRoot -Recurse -Directory |
+            Where-Object { $_.Name -eq "rsync" } |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $appDir) { throw "Compose desktop release app output not found" }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Compress-Archive -Path $appDir -DestinationPath "dist/rsync-windows-$env:GITHUB_REF_NAME.zip" -Force
+          Compress-Archive -Path $appDir -DestinationPath "dist/rsync-windows-$env:GITHUB_REF_NAME-release.zip" -Force
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: windows-desktop
-          path: dist/rsync-windows-${{ github.ref_name }}.zip
+          path: dist/rsync-windows-${{ github.ref_name }}-release.zip
           if-no-files-found: error
 
   release:
