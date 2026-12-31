@@ -1,34 +1,52 @@
-// Repository order is a deliberate trade-off, not an oversight:
-// the Aliyun mirrors come first because the maintainer's local network
-// cannot reliably reach the official repositories, and reordering to
-// official-first would break/slow local builds there. The cost is
-// supply-chain surface: artifacts are trusted from the mirror first.
-// Official repositories remain as fallbacks. If the build environment
-// changes (e.g. CI-only or a network that reaches Maven Central/Google
-// directly), prefer google()/mavenCentral()/gradlePluginPortal() first
-// and consider Gradle dependency verification metadata either way.
+// Repository order depends on where the build runs:
+// - Locally the Aliyun mirrors come first because the maintainer's network
+//   cannot reliably reach the official repositories.
+// - In CI (GitHub-hosted runners) the official repositories come first:
+//   resolving hundreds of artifacts through a cross-Pacific mirror first
+//   (with inevitable 404 fall-through between mirror repositories) is slow
+//   and fragile there, and a transport error against the first repository
+//   can fail resolution instead of falling through.
+// The other set remains as fallback in both cases. Consider Gradle
+// dependency verification metadata either way.
 pluginManagement {
     repositories {
+        if (System.getenv("CI")?.equals("true", ignoreCase = true) == true) {
+            google()
+            mavenCentral()
+            gradlePluginPortal()
+        }
         maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }
         maven { url = uri("https://maven.aliyun.com/repository/google") }
         maven { url = uri("https://maven.aliyun.com/repository/public") }
-        google()
-        mavenCentral()
-        gradlePluginPortal()
+        if (System.getenv("CI")?.equals("true", ignoreCase = true) != true) {
+            google()
+            mavenCentral()
+            gradlePluginPortal()
+        }
     }
 }
 
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
     repositories {
-        maven {
-            url = uri("https://repo1.maven.org/maven2/")
-            content { includeGroupByRegex("io[.]ktor.*") }
+        if (System.getenv("CI")?.equals("true", ignoreCase = true) == true) {
+            google()
+            mavenCentral()
+        } else {
+            // Locally Ktor is fetched straight from Maven Central's repo1
+            // host; in CI mavenCentral() above already covers it, and a
+            // direct repo1 entry only adds shared-IP rate-limit exposure.
+            maven {
+                url = uri("https://repo1.maven.org/maven2/")
+                content { includeGroupByRegex("io[.]ktor.*") }
+            }
         }
         maven { url = uri("https://maven.aliyun.com/repository/google") }
         maven { url = uri("https://maven.aliyun.com/repository/public") }
-        google()
-        mavenCentral()
+        if (System.getenv("CI")?.equals("true", ignoreCase = true) != true) {
+            google()
+            mavenCentral()
+        }
     }
 }
 
