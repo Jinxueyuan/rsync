@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -132,6 +133,19 @@ fun SettingsScreen(controller: RsyncController, state: AppState) {
                     style = MaterialTheme.typography.bodySmall,
                     color = AppTheme.colors.textDim,
                     modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        AppCard(contentPadding = PaddingValues(AppTheme.spacing.lg)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(t("require_passphrase_start"), style = MaterialTheme.typography.titleSmall, color = AppTheme.colors.textMain)
+                    Text(t("require_passphrase_start_note"), style = MaterialTheme.typography.bodySmall, color = AppTheme.colors.textDim)
+                }
+                Switch(
+                    checked = state.requirePassphraseOnStart,
+                    onCheckedChange = { controller.setRequirePassphraseOnStart(it) }
                 )
             }
         }

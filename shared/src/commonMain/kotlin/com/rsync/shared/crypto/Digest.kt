@@ -170,6 +170,28 @@ object Digest {
         }
     }
 
+    /** HKDF-Extract(SHA-256), RFC 5869 section 2.2. */
+    fun hkdfExtract(salt: ByteArray, ikm: ByteArray): ByteArray {
+        // RFC 5869: an absent salt is HashLen zeros.
+        val effectiveSalt = if (salt.isEmpty()) ByteArray(32) else salt
+        return hmacSha256(effectiveSalt, ikm)
+    }
+
+    /**
+     * Full HKDF-SHA256 (Extract + Expand), RFC 5869. New derivations must
+     * use this; [hkdfExpand] alone (IKM used directly as PRK) only remains
+     * for the pre-existing vault subkey derivation, whose wire format is
+     * already deployed.
+     */
+    fun hkdf(ikm: ByteArray, salt: ByteArray, info: ByteArray, length: Int): ByteArray {
+        val prk = hkdfExtract(salt, ikm)
+        try {
+            return hkdfExpand(prk, info, length)
+        } finally {
+            prk.fill(0)
+        }
+    }
+
     fun sha256Hex(data: ByteArray): String = hexLower(sha256(data))
 
     fun hmacSha256Hex(key: ByteArray, data: ByteArray): String = hexLower(hmacSha256(key, data))

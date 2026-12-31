@@ -25,14 +25,28 @@ data class KeyEnvelopeDto(
     @SerialName("kdf_params") val kdfParams: KdfParamsDto = KdfParamsDto(),
     @SerialName("wrapped_vault_key") val wrappedVaultKey: String,
     @SerialName("wrap_nonce") val wrapNonce: String,
-    @SerialName("key_version") val keyVersion: Int = 1
+    @SerialName("key_version") val keyVersion: Int = 1,
+    /**
+     * VaultKey additionally wrapped with the recovery key (48B ciphertext /
+     * 24B nonce, base64url). Optional on the wire; both fields or neither.
+     * CAUTION: the server's PUT key-envelope replaces the whole envelope —
+     * omitting these fields CLEARS the stored recovery envelope. Every
+     * rotation must either fresh-wrap them or carry the current values
+     * over verbatim (see docs/key-envelope-v2.md).
+     */
+    @SerialName("recovery_wrapped_vault_key") val recoveryWrappedVaultKey: String? = null,
+    @SerialName("recovery_wrap_nonce") val recoveryWrapNonce: String? = null
 ) {
+    val hasRecoveryEnvelope: Boolean
+        get() = recoveryWrappedVaultKey != null && recoveryWrapNonce != null
+
     // wrappedVaultKey/kdfSalt are not plaintext secrets, but keep them out
     // of logs anyway: together with a weak passphrase they are offline-
     // guessing material.
     override fun toString(): String =
         "KeyEnvelopeDto(kdfAlgorithm=$kdfAlgorithm, kdfSalt=***, kdfParams=$kdfParams, " +
-            "wrappedVaultKey=***, wrapNonce=***, keyVersion=$keyVersion)"
+            "wrappedVaultKey=***, wrapNonce=***, keyVersion=$keyVersion, " +
+            "hasRecoveryEnvelope=$hasRecoveryEnvelope)"
 }
 
 @Serializable
@@ -90,9 +104,18 @@ object E2eeEngine {
     const val MIN_KDF_PARALLELISM = 1
     const val MAX_KDF_PARALLELISM = 16
 
-    /** key_version 1: empty AAD (legacy). 2: AAD binds vaultId + KDF params. */
+    /**
+     * key_version 1: empty AAD (legacy, and the transient state of a
+     * just-created vault before its first CAS rotation — the server assigns
+     * vault_id, so AAD binding is impossible in the create request itself).
+     * key_version >= 2: wrap AAD binds vault_id + user_id + key_version
+     * exactly as protocol section 1.3 specifies. Every rotation increments
+     * key_version by 1 (server-enforced CAS), so versions above 2 are
+     * normal after a passphrase change / recovery enrollment.
+     */
     const val LEGACY_KEY_VERSION = 1
     const val AAD_KEY_VERSION = 2
+    const val MAX_KEY_VERSION = 1000
 
     // Bounds for server-supplied encrypted fields, checked before decoding
     // so a hostile response cannot force a huge allocation. Generous vs.
@@ -147,60 +170,244 @@ object E2eeEngine {
     fun generateVaultKey(): ByteArray = randomBytes(32)
 
     /**
-     * Creates a key envelope. The passphrase is NFC-normalized first, so
-     * the same passphrase typed in composed or decomposed form derives the
-     * same master key on every platform.
-     *
-     * With [vaultId] the envelope is key_version 2 and the wrap AAD binds
-     * the vaultId (plus KDF algorithm/params/salt), so an envelope cannot
-     * be transplanted to another vault. Without it the legacy v1 format
-     * (empty AAD) is produced: the server assigns the vaultId at creation
-     * time and currently has no endpoint to replace an envelope, so new
-     * vaults must stay v1 until the server supports rewrap-on-unlock
-     * (see unlockVaultKey). Do not switch the default before then, and
-     * note older clients cannot unlock v2 envelopes.
+     * Protocol section 1.3 wrap AAD:
+     * `UTF8(prefix) || UTF8(vault_id) || 0x00 || UTF8(user_id) || 0x00 ||
+     * uint64_be(key_version)`. Mandatory for key_version >= 2.
      */
-    fun createKeyEnvelope(passphrase: String, vaultKey: ByteArray, vaultId: String? = null): KeyEnvelopeDto {
-        require(vaultKey.size == 32) { "VaultKey must be 32 bytes" }
-        require(vaultId == null || vaultId.isNotEmpty()) { "vaultId must not be empty" }
-        val params = KdfParamsDto()
-        val salt = randomBytes(32)
-        val nonce = randomBytes(NONCE_BYTES)
-        val keyVersion = if (vaultId != null) AAD_KEY_VERSION else LEGACY_KEY_VERSION
-        val aad = if (vaultId != null) {
-            keyEnvelopeAad(vaultId, "argon2id", params, salt, keyVersion)
-        } else {
-            ByteArray(0)
+    internal fun vaultKeyWrapAad(vaultId: String, userId: String, keyVersion: Int): ByteArray =
+        wrapAad("sync.v1.vault-key-wrap:", vaultId, userId, keyVersion)
+
+    internal fun recoveryKeyWrapAad(vaultId: String, userId: String, keyVersion: Int): ByteArray =
+        wrapAad("sync.v1.recovery-key-wrap:", vaultId, userId, keyVersion)
+
+    private fun wrapAad(prefix: String, vaultId: String, userId: String, keyVersion: Int): ByteArray {
+        require(vaultId.isNotEmpty() && userId.isNotEmpty()) { "vaultId/userId must not be empty" }
+        require(keyVersion >= AAD_KEY_VERSION) { "AAD wrap requires key_version >= 2" }
+        val head = prefix.encodeToByteArray() + vaultId.encodeToByteArray() +
+            byteArrayOf(0) + userId.encodeToByteArray() + byteArrayOf(0)
+        val out = ByteArray(head.size + 8)
+        head.copyInto(out, 0)
+        var v = keyVersion.toLong()
+        for (i in 7 downTo 0) {
+            out[head.size + i] = (v and 0xff).toByte()
+            v = v ushr 8
         }
-        val masterKey = deriveMasterKey(normalizeNfc(passphrase), salt, params)
-        try {
-            val wrapped = xchachaEncrypt(vaultKey, aad, nonce, masterKey)
-            return KeyEnvelopeDto(
-                kdfSalt = Base64Url.encode(salt),
-                kdfParams = params,
-                wrappedVaultKey = Base64Url.encode(wrapped),
-                wrapNonce = Base64Url.encode(nonce),
-                keyVersion = keyVersion
-            )
-        } finally {
-            masterKey.fill(0)
-        }
+        return out
     }
 
     /**
-     * Unlocks [envelope]. [vaultId] is required for key_version 2
-     * envelopes (AAD check) and ignored for legacy v1 envelopes, so
-     * callers should always pass the vault they asked the server for.
+     * Builds a complete key envelope at [keyVersion].
+     *
+     * The passphrase wrap is always fresh (new salt + nonce). The recovery
+     * wrap is fresh when [recoveryRawKey] is given; otherwise it is carried
+     * over verbatim from [carryRecoveryFrom] (which may be null / have no
+     * recovery fields). Carry-over is forced by the server's whole-envelope
+     * PUT semantics: a passphrase change does not know the recovery key, and
+     * omitting the fields would delete the recovery envelope. A carried wrap
+     * keeps the AAD of the key_version it was created at; unwrap therefore
+     * tries descending versions (see [unlockVaultKeyDetailed]).
+     *
+     * key_version 1 wraps use empty AAD (legacy / pre-rotation creation
+     * state); key_version >= 2 requires [vaultId] and [userId] for the AAD.
+     * The passphrase is NFC-normalized before Argon2id.
+     */
+    fun buildKeyEnvelope(
+        passphrase: String,
+        vaultKey: ByteArray,
+        keyVersion: Int,
+        vaultId: String? = null,
+        userId: String? = null,
+        recoveryRawKey: ByteArray? = null,
+        carryRecoveryFrom: KeyEnvelopeDto? = null
+    ): KeyEnvelopeDto {
+        require(vaultKey.size == 32) { "VaultKey must be 32 bytes" }
+        require(keyVersion in LEGACY_KEY_VERSION..MAX_KEY_VERSION) {
+            "key_version out of range: $keyVersion"
+        }
+        val aad = if (keyVersion == LEGACY_KEY_VERSION) {
+            ByteArray(0)
+        } else {
+            vaultKeyWrapAad(
+                vaultId?.takeIf { it.isNotEmpty() }
+                    ?: throw CryptoException("key_version >= 2 envelope requires vaultId"),
+                userId?.takeIf { it.isNotEmpty() }
+                    ?: throw CryptoException("key_version >= 2 envelope requires userId"),
+                keyVersion
+            )
+        }
+        val params = KdfParamsDto()
+        val salt = randomBytes(32)
+        val nonce = randomBytes(NONCE_BYTES)
+        val masterKey = deriveMasterKey(normalizeNfc(passphrase), salt, params)
+        val wrapped = try {
+            xchachaEncrypt(vaultKey, aad, nonce, masterKey)
+        } finally {
+            masterKey.fill(0)
+        }
+        val recovery = when {
+            recoveryRawKey != null -> wrapVaultKeyWithRecoveryKey(
+                recoveryRawKey, vaultKey, keyVersion, vaultId, userId
+            )
+            carryRecoveryFrom?.hasRecoveryEnvelope == true ->
+                carryRecoveryFrom.recoveryWrappedVaultKey!! to carryRecoveryFrom.recoveryWrapNonce!!
+            else -> null
+        }
+        return KeyEnvelopeDto(
+            kdfSalt = Base64Url.encode(salt),
+            kdfParams = params,
+            wrappedVaultKey = Base64Url.encode(wrapped),
+            wrapNonce = Base64Url.encode(nonce),
+            keyVersion = keyVersion,
+            recoveryWrappedVaultKey = recovery?.first,
+            recoveryWrapNonce = recovery?.second
+        )
+    }
+
+    /**
+     * Creates an envelope for a brand-new vault. Without [vaultId]/[userId]
+     * this is the legacy v1 form (empty AAD) — that is what the create
+     * request must use, because the server assigns vault_id; the caller
+     * immediately rotates to v2 via PUT key-envelope CAS once the id is
+     * known. With both ids, a v2 AAD-bound envelope is produced directly.
+     */
+    fun createKeyEnvelope(
+        passphrase: String,
+        vaultKey: ByteArray,
+        vaultId: String? = null,
+        userId: String? = null,
+        recoveryRawKey: ByteArray? = null
+    ): KeyEnvelopeDto {
+        require((vaultId == null) == (userId == null)) {
+            "vaultId and userId must be provided together"
+        }
+        return buildKeyEnvelope(
+            passphrase = passphrase,
+            vaultKey = vaultKey,
+            keyVersion = if (vaultId != null) AAD_KEY_VERSION else LEGACY_KEY_VERSION,
+            vaultId = vaultId,
+            userId = userId,
+            recoveryRawKey = recoveryRawKey
+        )
+    }
+
+    /**
+     * Wraps [vaultKey] under the recovery KEK (see [RecoveryKey.deriveKek]).
+     * Returns (recovery_wrapped_vault_key, recovery_wrap_nonce), base64url.
+     * AAD follows the same rule as the passphrase wrap: empty at
+     * key_version 1, protocol recovery AAD at >= 2.
+     */
+    fun wrapVaultKeyWithRecoveryKey(
+        recoveryRawKey: ByteArray,
+        vaultKey: ByteArray,
+        keyVersion: Int,
+        vaultId: String? = null,
+        userId: String? = null
+    ): Pair<String, String> {
+        require(vaultKey.size == 32) { "VaultKey must be 32 bytes" }
+        val aad = if (keyVersion == LEGACY_KEY_VERSION) {
+            ByteArray(0)
+        } else {
+            recoveryKeyWrapAad(
+                vaultId?.takeIf { it.isNotEmpty() }
+                    ?: throw CryptoException("key_version >= 2 envelope requires vaultId"),
+                userId?.takeIf { it.isNotEmpty() }
+                    ?: throw CryptoException("key_version >= 2 envelope requires userId"),
+                keyVersion
+            )
+        }
+        val nonce = randomBytes(NONCE_BYTES)
+        val kek = RecoveryKey.deriveKek(recoveryRawKey)
+        val wrapped = try {
+            xchachaEncrypt(vaultKey, aad, nonce, kek)
+        } finally {
+            kek.fill(0)
+        }
+        return Base64Url.encode(wrapped) to Base64Url.encode(nonce)
+    }
+
+    /** Result of a successful unwrap, including which AAD actually matched. */
+    class UnwrapResult(
+        val vaultKey: ByteArray,
+        /**
+         * key_version whose AAD matched, or null when the wrap used empty
+         * (v1-style) AAD. When this differs from the envelope's key_version
+         * the wrap was carried over from an older rotation and should be
+         * fresh-wrapped at the next opportunity ([needsRewrap]).
+         */
+        val matchedKeyVersion: Int?,
+        val envelopeKeyVersion: Int
+    ) {
+        val needsRewrap: Boolean get() = matchedKeyVersion != envelopeKeyVersion
+        override fun toString(): String =
+            "UnwrapResult(vaultKey=***, matchedKeyVersion=$matchedKeyVersion, " +
+                "envelopeKeyVersion=$envelopeKeyVersion)"
+    }
+
+    /**
+     * AAD candidates for unwrapping, most specific first: the envelope's
+     * own key_version, then descending versions down to 2, then empty AAD.
+     *
+     * Why not exact-version only: every server rotation bumps key_version,
+     * but a rotation can only fresh-wrap the side whose secret it holds
+     * (passphrase change cannot re-wrap the recovery envelope; recovery
+     * enrollment without the passphrase cannot re-wrap the passphrase
+     * envelope). The other side is carried verbatim, so its AAD still names
+     * the older version. Trying descending versions keeps those envelopes
+     * openable while the AAD still binds vault_id + user_id, so transplant
+     * across vaults/accounts is detected. Version rollback *within* the
+     * same vault is countered by the client's local key_version pin (see
+     * KeyEnvelopeService), and a fallback match triggers a self-healing
+     * rewrap on passphrase unlock. Each candidate is an AEAD verification;
+     * key_version is capped at [MAX_KEY_VERSION], so the loop is bounded.
+     */
+    private fun aadCandidates(
+        envelope: KeyEnvelopeDto,
+        vaultId: String?,
+        userId: String?,
+        recovery: Boolean
+    ): List<Pair<Int?, ByteArray>> {
+        if (envelope.keyVersion == LEGACY_KEY_VERSION) {
+            return listOf(null to ByteArray(0))
+        }
+        val vid = vaultId?.takeIf { it.isNotEmpty() }
+            ?: throw CryptoException("key_version >= 2 envelope requires vaultId to unlock")
+        val uid = userId?.takeIf { it.isNotEmpty() }
+            ?: throw CryptoException("key_version >= 2 envelope requires userId to unlock")
+        val out = ArrayList<Pair<Int?, ByteArray>>(envelope.keyVersion)
+        for (v in envelope.keyVersion downTo AAD_KEY_VERSION) {
+            out += v to if (recovery) recoveryKeyWrapAad(vid, uid, v)
+                        else vaultKeyWrapAad(vid, uid, v)
+        }
+        // Empty-AAD fallback only on the recovery side: a v1 recovery wrap
+        // carried into a v2 envelope (auto-upgrade / passphrase change) must
+        // stay openable, and its per-vault random KEK makes cross-vault
+        // transplant useless. The passphrase side must NOT fall back to
+        // empty AAD at key_version >= 2, or a v1 wrap transplanted from
+        // another vault sharing the passphrase would open. Consequently
+        // recovery enrollment on a still-v1 envelope requires the
+        // passphrase so the passphrase wrap can be fresh-wrapped at v2.
+        if (recovery) out += null to ByteArray(0)
+        return out
+    }
+
+    /**
+     * Unlocks [envelope] with the master passphrase. [vaultId]/[userId] are
+     * required for key_version >= 2 (AAD check) and ignored for v1, so
+     * callers should always pass them when known.
      *
      * Passphrase compatibility: new envelopes are created from the
      * NFC-normalized passphrase. Legacy envelopes were created from the
      * passphrase exactly as typed, which may have been decomposed (NFD)
      * on some platforms. So try NFC first, then the raw input, then the
-     * NFD form (covers typing NFC against a legacy envelope that was
-     * created from NFD input). Extra Argon2 runs only happen when the
-     * earlier candidates fail and the forms actually differ.
+     * NFD form. Extra Argon2 runs only happen when the earlier candidates
+     * fail and the forms actually differ.
      */
-    fun unlockVaultKey(passphrase: String, envelope: KeyEnvelopeDto, vaultId: String? = null): ByteArray {
+    fun unlockVaultKeyDetailed(
+        passphrase: String,
+        envelope: KeyEnvelopeDto,
+        vaultId: String? = null,
+        userId: String? = null
+    ): UnwrapResult {
         validateKeyEnvelope(envelope)
         val salt = decodeEnvelopeField(envelope.kdfSalt, "kdf_salt")
         if (salt.size != 32) throw CryptoException("invalid kdf_salt length")
@@ -208,35 +415,84 @@ object E2eeEngine {
         if (nonce.size != NONCE_BYTES) throw CryptoException("invalid wrap_nonce length")
         val wrapped = decodeEnvelopeField(envelope.wrappedVaultKey, "wrapped_vault_key")
         if (wrapped.size != 32 + TAG_BYTES) throw CryptoException("invalid wrapped_vault_key length")
-        val aad = when (envelope.keyVersion) {
-            LEGACY_KEY_VERSION -> ByteArray(0)
-            AAD_KEY_VERSION -> {
-                val id = vaultId?.takeIf { it.isNotEmpty() }
-                    ?: throw CryptoException("key_version 2 envelope requires vaultId to unlock")
-                keyEnvelopeAad(id, envelope.kdfAlgorithm, envelope.kdfParams, salt, envelope.keyVersion)
-            }
-            else -> throw CryptoException("unsupported key_version: ${envelope.keyVersion}")
-        }
-        val candidates = listOf(normalizeNfc(passphrase), passphrase, normalizeNfd(passphrase)).distinct()
+        val candidates = aadCandidates(envelope, vaultId, userId, recovery = false)
+        val passphrases = listOf(normalizeNfc(passphrase), passphrase, normalizeNfd(passphrase)).distinct()
         var lastFailure: Exception? = null
-        for (candidate in candidates) {
+        for (candidate in passphrases) {
             val masterKey = deriveMasterKey(candidate, salt, envelope.kdfParams)
             try {
-                val key = xchachaDecrypt(wrapped, aad, nonce, masterKey)
-                if (key.size != 32) {
-                    key.fill(0)
-                    throw CryptoException("invalid vault key length")
+                for ((matchedVersion, aad) in candidates) {
+                    try {
+                        val key = xchachaDecrypt(wrapped, aad, nonce, masterKey)
+                        if (key.size != 32) {
+                            key.fill(0)
+                            throw CryptoException("invalid vault key length")
+                        }
+                        return UnwrapResult(key, matchedVersion, envelope.keyVersion)
+                    } catch (e: CryptoException) {
+                        throw e
+                    } catch (e: Exception) {
+                        lastFailure = e
+                    }
                 }
-                return key
-            } catch (e: CryptoException) {
-                throw e
-            } catch (e: Exception) {
-                lastFailure = e
             } finally {
                 masterKey.fill(0)
             }
         }
         throw CryptoException("incorrect passphrase or corrupted key envelope", lastFailure)
+    }
+
+    fun unlockVaultKey(
+        passphrase: String,
+        envelope: KeyEnvelopeDto,
+        vaultId: String? = null,
+        userId: String? = null
+    ): ByteArray = unlockVaultKeyDetailed(passphrase, envelope, vaultId, userId).vaultKey
+
+    /**
+     * Unlocks [envelope] with the raw recovery key (32 bytes, from
+     * [RecoveryKey.decode]). Throws [CryptoException] when the envelope has
+     * no recovery wrap or the key does not open it.
+     */
+    fun unlockVaultKeyWithRecoveryKey(
+        recoveryRawKey: ByteArray,
+        envelope: KeyEnvelopeDto,
+        vaultId: String? = null,
+        userId: String? = null
+    ): UnwrapResult {
+        validateKeyEnvelope(envelope)
+        val wrappedB64 = envelope.recoveryWrappedVaultKey
+            ?: throw CryptoException("vault has no recovery envelope")
+        val nonceB64 = envelope.recoveryWrapNonce
+            ?: throw CryptoException("vault has no recovery envelope")
+        val nonce = decodeEnvelopeField(nonceB64, "recovery_wrap_nonce")
+        if (nonce.size != NONCE_BYTES) throw CryptoException("invalid recovery_wrap_nonce length")
+        val wrapped = decodeEnvelopeField(wrappedB64, "recovery_wrapped_vault_key")
+        if (wrapped.size != 32 + TAG_BYTES) {
+            throw CryptoException("invalid recovery_wrapped_vault_key length")
+        }
+        val candidates = aadCandidates(envelope, vaultId, userId, recovery = true)
+        val kek = RecoveryKey.deriveKek(recoveryRawKey)
+        var lastFailure: Exception? = null
+        try {
+            for ((matchedVersion, aad) in candidates) {
+                try {
+                    val key = xchachaDecrypt(wrapped, aad, nonce, kek)
+                    if (key.size != 32) {
+                        key.fill(0)
+                        throw CryptoException("invalid vault key length")
+                    }
+                    return UnwrapResult(key, matchedVersion, envelope.keyVersion)
+                } catch (e: CryptoException) {
+                    throw e
+                } catch (e: Exception) {
+                    lastFailure = e
+                }
+            }
+        } finally {
+            kek.fill(0)
+        }
+        throw CryptoException("incorrect recovery key or corrupted key envelope", lastFailure)
     }
 
     private fun decodeEnvelopeField(value: String, field: String): ByteArray =
@@ -246,34 +502,16 @@ object E2eeEngine {
             throw CryptoException("invalid $field encoding", e)
         }
 
-    private fun keyEnvelopeAad(
-        vaultId: String,
-        kdfAlgorithm: String,
-        params: KdfParamsDto,
-        salt: ByteArray,
-        keyVersion: Int
-    ): ByteArray {
-        val prefix = "sync.v1.key-envelope:".encodeToByteArray() +
-            vaultId.encodeToByteArray() + byteArrayOf(0) +
-            kdfAlgorithm.encodeToByteArray() + byteArrayOf(0)
-        val out = ByteArray(prefix.size + 16 + salt.size)
-        prefix.copyInto(out, 0)
-        var pos = prefix.size
-        for (value in intArrayOf(keyVersion, params.mKib, params.t, params.p)) {
-            out[pos++] = (value and 0xff).toByte()
-            out[pos++] = ((value ushr 8) and 0xff).toByte()
-            out[pos++] = ((value ushr 16) and 0xff).toByte()
-            out[pos++] = ((value ushr 24) and 0xff).toByte()
-        }
-        salt.copyInto(out, pos)
-        return out
-    }
-
     /** Validates untrusted envelope metadata before any KDF work runs. */
     fun validateKeyEnvelope(envelope: KeyEnvelopeDto) {
         if (envelope.kdfAlgorithm != "argon2id") throw CryptoException("unsupported KDF algorithm")
-        if (envelope.keyVersion != LEGACY_KEY_VERSION && envelope.keyVersion != AAD_KEY_VERSION) {
+        if (envelope.keyVersion !in LEGACY_KEY_VERSION..MAX_KEY_VERSION) {
             throw CryptoException("unsupported key_version: ${envelope.keyVersion}")
+        }
+        if ((envelope.recoveryWrappedVaultKey == null) != (envelope.recoveryWrapNonce == null)) {
+            throw CryptoException(
+                "recovery_wrapped_vault_key and recovery_wrap_nonce must be provided together"
+            )
         }
         validateKdfParams(envelope.kdfParams)
     }

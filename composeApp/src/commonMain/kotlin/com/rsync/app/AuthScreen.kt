@@ -50,6 +50,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.input.ImeAction
@@ -341,6 +342,24 @@ private fun AuthCard(
             t("turnstile_hint"),
             style = MaterialTheme.typography.bodySmall,
             color = AppTheme.colors.textDim
+        )
+        val uriHandler = LocalUriHandler.current
+        var siteKey by remember { mutableStateOf("") }
+        TextButton(onClick = {
+            runCatching { uriHandler.openUri(state.baseUrl.trimEnd('/') + "/login") }
+        }) { Text(t("turnstile_browser")) }
+        Text(
+            t("turnstile_paste_hint"),
+            style = MaterialTheme.typography.bodySmall,
+            color = AppTheme.colors.textDim
+        )
+        Spacer(Modifier.height(AppTheme.spacing.sm))
+        AppTextField(
+            value = siteKey,
+            onValueChange = { siteKey = it },
+            label = t("turnstile_site_key"),
+            modifier = Modifier.fillMaxWidth(),
+            enabled = !state.busy
         )
 
         Spacer(Modifier.height(AppTheme.spacing.lg))

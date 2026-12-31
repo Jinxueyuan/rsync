@@ -2,6 +2,8 @@ package com.rsync.shared.app
 
 import com.rsync.shared.crypto.Base64Url
 import com.rsync.shared.crypto.E2eeEngine
+import com.rsync.shared.crypto.KeyEnvelopeDto
+import com.rsync.shared.crypto.RecoveryKey
 import com.rsync.shared.db.LocalSyncState
 import com.rsync.shared.db.SyncDatabase
 import com.rsync.shared.db.defaultDatabaseFilePath
@@ -95,6 +97,61 @@ class RsyncAppController(
      */
     @Volatile
     private var accountScope: String? = null
+
+    /**
+     * Server user id (`user.id` from the auth response), persisted in the
+     * secure store alongside the tokens and cleared with them. Required to
+     * verify/build key-envelope AAD at key_version >= 2. Sessions stored
+     * by older builds have no saved id; initialize() then falls back to
+     * the access token's JWT `sub` claim (the same id the server binds).
+     */
+    @Volatile
+    private var userId: String? = null
+
+    private fun keyEnvelopeService(client: ApiClient): KeyEnvelopeService =
+        KeyEnvelopeService(
+            api = object : KeyEnvelopeApi {
+                override suspend fun createVault(name: String, envelope: KeyEnvelopeDto) =
+                    client.createVault(
+                        com.rsync.shared.protocol.CreateVaultRequest(
+                            name = name, keyEnvelope = envelope
+                        )
+                    )
+
+                override suspend fun getKeyEnvelope(vaultId: String) =
+                    client.getKeyEnvelope(vaultId).keyEnvelope
+
+                override suspend fun putKeyEnvelope(
+                    vaultId: String,
+                    expectedKeyVersion: Int,
+                    envelope: KeyEnvelopeDto
+                ) = client.putKeyEnvelope(vaultId, expectedKeyVersion, envelope).keyEnvelope
+            },
+            userIdProvider = { userId },
+            pins = object : KeyVersionPinStore {
+                override suspend fun pinnedKeyVersion(vaultId: String): Int? {
+                    val scope = currentAccountScope() ?: return null
+                    return secure.get("key_version_pin:$scope:$vaultId")?.toIntOrNull()
+                }
+
+                override suspend fun pinKeyVersion(vaultId: String, keyVersion: Int) {
+                    val scope = currentAccountScope() ?: return
+                    val current = secure.get("key_version_pin:$scope:$vaultId")?.toIntOrNull()
+                    if (current == null || keyVersion > current) {
+                        secure.put("key_version_pin:$scope:$vaultId", keyVersion.toString())
+                    }
+                }
+            }
+        )
+
+    private fun noteVaultKeyInfo(vaultId: String, keyVersion: Int, hasRecovery: Boolean) {
+        update {
+            it.copy(
+                vaultKeyInfo = it.vaultKeyInfo +
+                    (vaultId to VaultKeyInfo(keyVersion, hasRecovery))
+            )
+        }
+    }
 
     // Coalesced file-list refreshes per vault (see scheduleFileListRefresh).
     private val fileRefreshJobs = ConcurrentHashMap<String, Job>()
@@ -219,6 +276,7 @@ class RsyncAppController(
                 val deviceId = secure.get("device_id") ?: newDeviceId().also {
                     secure.put("device_id", it)
                 }
+                val requirePassphrase = secure.get("require_passphrase_on_start") == "1"
                 val language = secure.get("language")?.takeIf { it == "zh" || it == "en" } ?: "zh"
                 val storedEmail = (secure.get("email") ?: "").trim()
                 // A stored address that is no longer acceptable (e.g. a
@@ -239,6 +297,7 @@ class RsyncAppController(
                             deviceId = deviceId,
                             email = storedEmail,
                             language = language,
+                            requirePassphraseOnStart = requirePassphrase,
                             unlockedVaultIds = emptySet(),
                             offline = false,
                             error = if (e.code == ServerUrlError.HTTPS_REQUIRED)
@@ -275,11 +334,15 @@ class RsyncAppController(
                             clearStoredVaultKeys(scope, loadUnlockedVaultIds(scope))
                         }
                         secure.remove("email")
+                        secure.remove("user_id")
+                        userId = null
                         accountScope = null
                         authEmail = ""
                         authError = "err_server_changed"
                     } else {
                         accountScope = accountScopeFor(storedEmail, validated.origin)
+                        userId = secure.get("user_id")?.takeIf { it.isNotBlank() }
+                            ?: jwtSubject(access)?.also { secure.put("user_id", it) }
                         // Same-account upgrade path: move pre-scoping
                         // vault_ids/vault_key_* under this account so the
                         // no-passphrase restart experience is preserved.
@@ -304,6 +367,7 @@ class RsyncAppController(
                                     deviceId = deviceId,
                                     email = storedEmail,
                                     language = language,
+                                    userId = userId ?: "",
                                     vaults = dash.vaults,
                                     totalUsedBytes = dash.totalUsedBytes,
                                     quotaBytes = dash.quotaBytes,
@@ -325,6 +389,8 @@ class RsyncAppController(
                                     clearStoredVaultKeys(scope, loadUnlockedVaultIds(scope))
                                 }
                                 secure.remove("email")
+                                secure.remove("user_id")
+                                userId = null
                                 accountScope = null
                                 authEmail = ""
                                 authError = "err_session_expired"
@@ -492,6 +558,9 @@ class RsyncAppController(
         ) {
             current?.clearTokens()
             clearPersistedTokens()
+            // The stored user id belongs to the old server's account.
+            secure.remove("user_id")
+            userId = null
         }
         current?.close()
         val client = wireClient(ApiClient(validated.normalizedUrl))
@@ -523,13 +592,15 @@ class RsyncAppController(
             flushTokenPersistence()
             secure.put("base_url", client.baseUrl)
             secure.put("email", resp.user.email)
+            secure.put("user_id", resp.user.id)
+            userId = resp.user.id
             val newScope = accountScopeFor(resp.user.email, client.origin)
             if (previousScope != null && previousScope != newScope) {
                 clearStoredVaultKeys(previousScope, loadUnlockedVaultIds(previousScope))
             }
             accountScope = newScope
             sessionRevokedHandling.set(false)
-            update { it.copy(email = resp.user.email, offline = false) }
+            update { it.copy(email = resp.user.email, userId = resp.user.id, offline = false) }
             refreshVaultsInternal(client)
             update { it.copy(phase = AppPhase.VAULTS, selectedTab = MainTab.SPACES, offline = false) }
         }
@@ -559,13 +630,15 @@ class RsyncAppController(
             flushTokenPersistence()
             secure.put("base_url", client.baseUrl)
             secure.put("email", resp.user.email)
+            secure.put("user_id", resp.user.id)
+            userId = resp.user.id
             val newScope = accountScopeFor(resp.user.email, client.origin)
             if (previousScope != null && previousScope != newScope) {
                 clearStoredVaultKeys(previousScope, loadUnlockedVaultIds(previousScope))
             }
             accountScope = newScope
             sessionRevokedHandling.set(false)
-            update { it.copy(email = resp.user.email, offline = false) }
+            update { it.copy(email = resp.user.email, userId = resp.user.id, offline = false) }
             refreshVaultsInternal(client)
             update { it.copy(phase = AppPhase.VAULTS, selectedTab = MainTab.SPACES, offline = false) }
         }
@@ -599,33 +672,137 @@ class RsyncAppController(
         }
     }
 
-    override suspend fun createVault(name: String, passphrase: String) {
+    override suspend fun createVault(name: String, passphrase: String): CreatedVaultInfo? {
+        var result: CreatedVaultInfo? = null
         runBusy {
             if (passphrase.length < 8) throw AppErrorException("err_passphrase_too_short")
             val client = api ?: throw AppErrorException("err_not_logged_in")
-            E2eeEngine.ensureInitialized()
-            val vaultKey = E2eeEngine.generateVaultKey()
-            val envelope = E2eeEngine.createKeyEnvelope(passphrase, vaultKey)
-            val vault = client.createVault(
-                com.rsync.shared.protocol.CreateVaultRequest(
-                    name = name.trim().ifEmpty { "我的 Vault" },
-                    keyEnvelope = envelope
-                )
+            val created = keyEnvelopeService(client).createVault(
+                name.trim().ifEmpty { "我的 Vault" }, passphrase
             )
-            storeVaultKey(vault.id, vaultKey)
+            try {
+                storeVaultKey(created.vault.id, created.vaultKey)
+            } finally {
+                created.vaultKey.fill(0)
+            }
+            noteVaultKeyInfo(created.vault.id, created.keyVersion, created.recoveryEnrolled)
+            update {
+                it.copy(
+                    pendingRecoveryKey = PendingRecoveryKey(
+                        vaultId = created.vault.id,
+                        displayKey = created.recoveryKeyDisplay,
+                        enrolled = created.recoveryEnrolled,
+                        keyVersion = created.keyVersion,
+                        warningKey = created.warningKey
+                    ),
+                    // Degradation (recovery not enrolled / still v1) must be
+                    // visible even before the UI renders the key dialog.
+                    error = created.warningKey?.let { w -> errorKey(w) } ?: it.error
+                )
+            }
             refreshVaultsInternal(client)
-            log("已创建 Vault: ${vault.name}")
+            log("已创建 Vault: ${created.vault.name} (key_version=${created.keyVersion})")
+            result = CreatedVaultInfo(
+                vault = created.vault,
+                recoveryKeyDisplay = created.recoveryKeyDisplay,
+                recoveryEnrolled = created.recoveryEnrolled,
+                keyVersion = created.keyVersion,
+                warningKey = created.warningKey
+            )
+        }
+        return result
+    }
+
+    override fun acknowledgeRecoveryKey(vaultId: String) {
+        update {
+            if (it.pendingRecoveryKey?.vaultId == vaultId) {
+                it.copy(pendingRecoveryKey = null)
+            } else {
+                it
+            }
         }
     }
 
     override suspend fun unlockAndOpen(vault: VaultDto, passphrase: String) {
         runBusy {
             val client = api ?: throw AppErrorException("err_not_logged_in")
-            E2eeEngine.ensureInitialized()
-            val envelope = client.getKeyEnvelope(vault.id).keyEnvelope
-            val vaultKey = E2eeEngine.unlockVaultKey(passphrase, envelope)
-            storeVaultKey(vault.id, vaultKey)
-            openVaultInternal(vault, vaultKey)
+            // Unlocks and, for v1 / carried-over wraps, best-effort rotates
+            // to a fresh AAD-bound envelope; upgrade failure is a warning,
+            // never a blocked unlock.
+            val outcome = keyEnvelopeService(client).unlockAndUpgrade(vault.id, passphrase)
+            storeVaultKey(vault.id, outcome.vaultKey)
+            noteVaultKeyInfo(vault.id, outcome.keyVersion, outcome.hasRecoveryEnvelope)
+            openVaultInternal(vault, outcome.vaultKey)
+            outcome.upgradeWarningKey?.let { warning ->
+                update { it.copy(error = errorKey(warning)) }
+                log("密钥信封升级未完成，下次解锁重试: ${vault.name}")
+            }
+        }
+    }
+
+    override suspend fun recoverWithRecoveryKey(
+        vaultId: String,
+        recoveryKey: String,
+        newPassphrase: String
+    ) {
+        runBusy {
+            if (newPassphrase.length < 8) throw AppErrorException("err_passphrase_too_short")
+            val client = api ?: throw AppErrorException("err_not_logged_in")
+            val recovered = keyEnvelopeService(client)
+                .recoverWithRecoveryKey(vaultId, recoveryKey, newPassphrase)
+            try {
+                storeVaultKey(vaultId, recovered.vaultKey)
+            } finally {
+                recovered.vaultKey.fill(0)
+            }
+            noteVaultKeyInfo(vaultId, recovered.keyVersion, hasRecovery = true)
+            refreshVaultsInternal(client)
+            log("已用恢复密钥重置主口令: $vaultId")
+        }
+    }
+
+    override suspend fun enrollRecoveryKey(vaultId: String, passphrase: String?) {
+        runBusy {
+            val client = api ?: throw AppErrorException("err_not_logged_in")
+            val key = vaultKeys[vaultId] ?: loadVaultKey(vaultId)
+                ?: throw AppErrorException("err_need_passphrase")
+            val enrolled = keyEnvelopeService(client)
+                .enrollRecoveryKey(vaultId, key, passphrase)
+            noteVaultKeyInfo(vaultId, enrolled.keyVersion, hasRecovery = true)
+            update {
+                it.copy(
+                    pendingRecoveryKey = PendingRecoveryKey(
+                        vaultId = vaultId,
+                        displayKey = enrolled.recoveryKeyDisplay,
+                        enrolled = true,
+                        keyVersion = enrolled.keyVersion
+                    )
+                )
+            }
+            log("已登记恢复密钥: $vaultId")
+        }
+    }
+
+    override suspend fun changePassphrase(
+        vaultId: String,
+        oldPassphrase: String,
+        newPassphrase: String,
+        recoveryKey: String?
+    ) {
+        runBusy {
+            if (newPassphrase.length < 8) throw AppErrorException("err_passphrase_too_short")
+            val client = api ?: throw AppErrorException("err_not_logged_in")
+            val rawRecovery = recoveryKey?.takeIf { it.isNotBlank() }
+                ?.let { RecoveryKey.decode(it) }
+            try {
+                val outcome = keyEnvelopeService(client).changePassphrase(
+                    vaultId, oldPassphrase, newPassphrase, rawRecovery
+                )
+                noteVaultKeyInfo(vaultId, outcome.keyVersion, outcome.hasRecoveryEnvelope)
+            } finally {
+                rawRecovery?.fill(0)
+            }
+            log("已修改主口令: $vaultId")
         }
     }
 
@@ -638,6 +815,7 @@ class RsyncAppController(
     }
 
     private suspend fun storeVaultKey(vaultId: String, key: ByteArray) {
+        if (_state.value.requirePassphraseOnStart) return
         val scope = currentAccountScope()
             ?: throw AppErrorException("err_not_logged_in")
         secure.put("vault_key:$scope:$vaultId", Base64Url.encode(key))
@@ -1075,6 +1253,8 @@ class RsyncAppController(
         clearPersistedTokens()
         clearStoredVaultKeys(currentAccountScope(), loadUnlockedVaultIds())
         secure.remove("email")
+        secure.remove("user_id")
+        userId = null
         accountScope = null
         update {
             it.copy(
@@ -1093,7 +1273,10 @@ class RsyncAppController(
                 syncStatuses = emptyMap(),
                 events = emptyList(),
                 unlockedVaultIds = emptySet(),
-                offline = false
+                offline = false,
+                userId = "",
+                pendingRecoveryKey = null,
+                vaultKeyInfo = emptyMap()
             )
         }
     }
@@ -1125,6 +1308,22 @@ class RsyncAppController(
                 )
             }
             log("已锁定：本机保存的 Vault 密钥已清除，重新打开空间需输入主口令")
+        }
+    }
+
+    override fun setRequirePassphraseOnStart(enabled: Boolean) {
+        update { it.copy(requirePassphraseOnStart = enabled) }
+        languageScope.launch {
+            try {
+                secure.put("require_passphrase_on_start", if (enabled) "1" else "0")
+                if (enabled) {
+                    // Enabling must not leave previously stored keys behind.
+                    clearStoredVaultKeys(currentAccountScope(), loadUnlockedVaultIds())
+                    update { it.copy(unlockedVaultIds = emptySet()) }
+                }
+            } catch (e: Exception) {
+                log("保存启动口令设置失败: ${e::class.simpleName}")
+            }
         }
     }
 
@@ -1233,6 +1432,24 @@ class RsyncAppController(
             // The caller (UI rememberCoroutineScope) died mid-action; the work keeps
             // running on actionScope, so swallow the join cancellation here.
         }
+    }
+
+    /**
+     * Extracts the `sub` (user id) claim from an access JWT without
+     * verifying the signature. Only a fallback for sessions stored before
+     * user_id was persisted; the value is used solely as AAD binding input
+     * (a wrong value fails AEAD verification, it cannot grant access —
+     * the server authenticates the token itself on every request).
+     */
+    private fun jwtSubject(accessToken: String?): String? {
+        val payload = accessToken?.split('.')?.getOrNull(1) ?: return null
+        val json = try {
+            java.util.Base64.getUrlDecoder().decode(payload).decodeToString()
+        } catch (_: Exception) {
+            return null
+        }
+        return Regex("\"sub\"\\s*:\\s*\"([A-Za-z0-9_-]+)\"")
+            .find(json)?.groupValues?.getOrNull(1)
     }
 
     private companion object {

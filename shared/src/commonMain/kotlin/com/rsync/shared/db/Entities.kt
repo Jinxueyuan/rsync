@@ -78,7 +78,10 @@ data class LocalSyncStateSummary(
     val revision: Long = 0,
     val isDeleted: Boolean,
     val localSizeBytes: Long = 0,
-    val updatedAt: Long = 0
+    val updatedAt: Long = 0,
+    // Whole-file plaintext hash, for directory-rename detection
+    // without loading the base-snapshot blob of every missing file.
+    val wholePlainSha256: String = ""
 )
 
 @Dao
@@ -90,7 +93,7 @@ interface SyncDao {
     @Query("SELECT * FROM local_sync_state WHERE vaultId = :vaultId")
     suspend fun statesForVault(vaultId: String): List<LocalSyncState>
 
-    @Query("SELECT fileId, vaultId, path, revision, isDeleted, localSizeBytes, updatedAt FROM local_sync_state WHERE vaultId = :vaultId")
+    @Query("SELECT fileId, vaultId, path, revision, isDeleted, localSizeBytes, updatedAt, wholePlainSha256 FROM local_sync_state WHERE vaultId = :vaultId")
     suspend fun stateSummariesForVault(vaultId: String): List<LocalSyncStateSummary>
 
     /**
@@ -101,7 +104,7 @@ interface SyncDao {
      * are not detected here.
      */
     @Query(
-        "SELECT fileId, vaultId, path, revision, isDeleted, localSizeBytes, updatedAt FROM local_sync_state " +
+        "SELECT fileId, vaultId, path, revision, isDeleted, localSizeBytes, updatedAt, wholePlainSha256 FROM local_sync_state " +
             "WHERE vaultId = :vaultId AND lower(path) = lower(:path) AND path != :path"
     )
     suspend fun caseVariantStates(vaultId: String, path: String): List<LocalSyncStateSummary>

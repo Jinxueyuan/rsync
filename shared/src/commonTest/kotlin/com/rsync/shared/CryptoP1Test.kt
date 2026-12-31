@@ -68,8 +68,10 @@ class CryptoP1Test {
         assertFailsWith<CryptoException> {
             E2eeEngine.unlockVaultKey("pw", envelope(keyVersion = 0))
         }
+        // key_version >= 2 is the AAD format; rotations increment it, so
+        // only out-of-server-range values are rejected up front.
         assertFailsWith<CryptoException> {
-            E2eeEngine.unlockVaultKey("pw", envelope(keyVersion = 3))
+            E2eeEngine.unlockVaultKey("pw", envelope(keyVersion = 1001))
         }
         assertFailsWith<CryptoException> {
             E2eeEngine.unlockVaultKey("pw", envelope(algorithm = "scrypt"))
@@ -235,27 +237,46 @@ class CryptoP1Test {
     }
 
     @Test
-    fun keyEnvelopeV2AadBindsVaultId() = runBlocking<Unit> {
+    fun keyEnvelopeV2AadBindsVaultAndUser() = runBlocking<Unit> {
         E2eeEngine.ensureInitialized()
         val vaultKey = E2eeEngine.generateVaultKey()
-        val envelope = E2eeEngine.createKeyEnvelope("passphrase-123", vaultKey, vaultId = "vlt_aaa")
+        // Protocol section 1.3 AAD: sync.v1.vault-key-wrap: || vault_id ||
+        // 0x00 || user_id || 0x00 || uint64_be(key_version).
+        val envelope = E2eeEngine.createKeyEnvelope(
+            "passphrase-123", vaultKey, vaultId = "vlt_aaa", userId = "usr_111"
+        )
         assertEquals(2, envelope.keyVersion)
         assertContentEquals(
             vaultKey,
-            E2eeEngine.unlockVaultKey("passphrase-123", envelope, vaultId = "vlt_aaa")
+            E2eeEngine.unlockVaultKey(
+                "passphrase-123", envelope, vaultId = "vlt_aaa", userId = "usr_111"
+            )
         )
-        // Transplanted to another vault, or unlocked without a vaultId,
-        // the v2 envelope must not open.
+        // Transplanted to another vault or another user, or unlocked
+        // without the ids, the v2 envelope must not open.
         assertFailsWith<CryptoException> {
-            E2eeEngine.unlockVaultKey("passphrase-123", envelope, vaultId = "vlt_bbb")
+            E2eeEngine.unlockVaultKey(
+                "passphrase-123", envelope, vaultId = "vlt_bbb", userId = "usr_111"
+            )
+        }
+        assertFailsWith<CryptoException> {
+            E2eeEngine.unlockVaultKey(
+                "passphrase-123", envelope, vaultId = "vlt_aaa", userId = "usr_222"
+            )
+        }
+        assertFailsWith<CryptoException> {
+            E2eeEngine.unlockVaultKey("passphrase-123", envelope, vaultId = "vlt_aaa")
         }
         assertFailsWith<CryptoException> {
             E2eeEngine.unlockVaultKey("passphrase-123", envelope)
         }
-        // Tampering with KDF params (within the accepted range) breaks AAD.
+        // Tampering with KDF params (within the accepted range) derives a
+        // different master key and fails AEAD verification.
         val tampered = envelope.copy(kdfParams = envelope.kdfParams.copy(t = 2))
         assertFailsWith<CryptoException> {
-            E2eeEngine.unlockVaultKey("passphrase-123", tampered, vaultId = "vlt_aaa")
+            E2eeEngine.unlockVaultKey(
+                "passphrase-123", tampered, vaultId = "vlt_aaa", userId = "usr_111"
+            )
         }
     }
 }

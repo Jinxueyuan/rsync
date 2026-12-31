@@ -2,6 +2,7 @@ package com.rsync.shared.network
 
 import com.rsync.shared.apiJson
 import com.rsync.shared.createHttpClient
+import com.rsync.shared.crypto.KeyEnvelopeDto
 import com.rsync.shared.nowMillis
 import com.rsync.shared.protocol.*
 import io.ktor.client.HttpClient
@@ -17,6 +18,17 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonObject
+
+/**
+ * True when the server does not implement PUT key-envelope rotation
+ * (older build): the route is missing (404) or the method is not allowed
+ * on it (405). Callers degrade explicitly — e.g. a new vault stays at
+ * key_version 1 and the user is told — instead of failing silently.
+ * Note a 404 can also mean "vault not found" on a current server; the
+ * distinction only matters for messaging, and both are non-retryable
+ * without refetching state.
+ */
+fun ApiException.isKeyEnvelopeRotationUnsupported(): Boolean = status == 404 || status == 405
 
 class ApiException(
     val status: Int,
@@ -868,6 +880,50 @@ class ApiClient(
             throw ApiException(0, "vault_id_mismatch", "服务器返回的密钥信封与请求的空间不匹配")
         }
         return envelope
+    }
+
+    /**
+     * CAS key-envelope rotation: PUT /vaults/{id}/key-envelope with
+     * `expected_key_version`; [envelope] must carry
+     * `keyVersion == expectedKeyVersion + 1`. 409 `conflict` means another
+     * device rotated first — refetch and retry. Older servers without the
+     * endpoint answer 404/405 (see [isKeyEnvelopeRotationUnsupported]).
+     *
+     * The response envelope is verified against what was submitted: a
+     * server that silently drops the recovery fields (unknown-field
+     * tolerance on an old build) must surface as an explicit error, never
+     * as a recovery key the user believes works but does not.
+     */
+    suspend fun putKeyEnvelope(
+        vaultId: String,
+        expectedKeyVersion: Int,
+        envelope: KeyEnvelopeDto
+    ): KeyEnvelopeResponse {
+        require(envelope.keyVersion == expectedKeyVersion + 1) {
+            "key_envelope.key_version must be expected_key_version + 1"
+        }
+        val resp = authorize(
+            HttpMethod.Put, "/vaults/${idSegment("vaultId", vaultId)}/key-envelope",
+            apiJson.encodeToString(UpdateKeyEnvelopeRequest(expectedKeyVersion, envelope)),
+            ContentType.Application.Json
+        )
+        val result: KeyEnvelopeResponse = decode(resp)
+        if (result.vaultId != vaultId) {
+            throw ApiException(0, "vault_id_mismatch", "服务器返回的密钥信封与请求的空间不匹配")
+        }
+        if (result.keyEnvelope.keyVersion != envelope.keyVersion) {
+            throw ApiException(0, "key_version_mismatch", "服务器返回的密钥版本与提交的不匹配")
+        }
+        if (envelope.hasRecoveryEnvelope &&
+            (result.keyEnvelope.recoveryWrappedVaultKey != envelope.recoveryWrappedVaultKey ||
+                result.keyEnvelope.recoveryWrapNonce != envelope.recoveryWrapNonce)
+        ) {
+            throw ApiException(
+                0, "recovery_envelope_dropped",
+                "服务器未保存恢复密钥信封，恢复密钥未生效"
+            )
+        }
+        return result
     }
 
     suspend fun patchVault(vaultId: String, request: PatchVaultRequest): VaultDto {

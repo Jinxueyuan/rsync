@@ -32,11 +32,16 @@ import java.util.concurrent.TimeUnit
  * instead of spawning a thread per batch.
  *
  * Directory semantics: creating/renaming-in a directory reports the
- * files under it; deleting/moving-out a directory reports the
- * directory path itself (the engine enumerates tracked files under it
- * and deletes them individually). Empty directories produce no
- * events and are not synced. Symlinks are never followed or reported:
- * a symlinked directory is not registered/descended and a symlinked
+ * directory path itself plus the files under it; deleting/moving-out
+ * a directory reports the directory path itself (the engine
+ * enumerates tracked files under it and deletes them individually).
+ * A rename within the root therefore arrives as delete-old-directory
+ * + create-new-directory + the files under the new prefix, usually
+ * coalesced into one debounced batch, which is what lets the engine
+ * detect the rename and preserve fileIds instead of delete + create.
+ * Empty directories are reported but not synced (no directory objects
+ * in the protocol). Symlinks are never followed or reported: a
+ * symlinked directory is not registered/descended and a symlinked
  * file is skipped (the engine enforces the same policy).
  */
 class FolderWatcher(
@@ -124,6 +129,10 @@ class FolderWatcher(
                             if (Files.isSymbolicLink(child.toPath())) continue
                             if (child.isDirectory) {
                                 if (kind == StandardWatchEventKinds.ENTRY_CREATE) {
+                                    // Report the directory itself as a
+                                    // prefix hint (rename detection),
+                                    // before the files under it.
+                                    normalizeRel(child)?.let { addPending(it) }
                                     try {
                                         registerRecursive(child.toPath(), service)
                                         // mkdir-then-write race: files may

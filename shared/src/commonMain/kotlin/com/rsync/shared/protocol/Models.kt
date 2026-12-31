@@ -125,6 +125,19 @@ data class KeyEnvelopeResponse(
     val keyEnvelope: KeyEnvelopeDto
 )
 
+/**
+ * PUT /vaults/{id}/key-envelope (CAS rotation). The server requires
+ * `keyEnvelope.keyVersion == expectedKeyVersion + 1`, answers 409
+ * `conflict` when the stored version has moved on, and replaces the whole
+ * envelope — recovery fields omitted here are cleared server-side, so
+ * rotations must carry them over explicitly.
+ */
+@Serializable
+data class UpdateKeyEnvelopeRequest(
+    val expectedKeyVersion: Int,
+    val keyEnvelope: KeyEnvelopeDto
+)
+
 @Serializable
 data class SyncTokenResponse(
     val vaultId: String,

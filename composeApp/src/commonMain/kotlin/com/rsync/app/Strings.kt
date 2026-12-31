@@ -39,7 +39,7 @@ object L10n {
         "total" to "总计",
         "my_spaces" to "我的空间",
         "create_new" to "新建加密空间",
-        "envelope_note" to "VaultKey 与密钥信封在本地生成，服务端只保存密文信封。主口令丢失后无法找回，请妥善备份。",
+        "envelope_note" to "VaultKey 与密钥信封在本地生成，服务端只保存密文信封。创建后会生成恢复密钥，忘记主口令可用它恢复，请离线保存。",
         "passphrase_weak_hint" to "主口令偏弱：建议至少 12 位、不要与账号密码相同，离线猜测会先试常见口令。",
         "space_name" to "空间名称",
         "e2ee_passphrase" to "E2EE 主口令",
@@ -182,6 +182,35 @@ object L10n {
         , "err_network" to "网络连接失败，请检查网络与服务器地址（{0}）"
         , "err_bad_request" to "请求不被服务器接受，请检查填写内容（{0}）"
         , "err_api" to "服务器返回错误（{0}）"
+        , "recovery_key_title" to "保存恢复密钥"
+        , "recovery_key_note" to "这是该空间的恢复密钥。忘记主口令时可用它恢复并重置主口令。请离线保存，任何人拿到它都能解开该空间。"
+        , "recovery_not_enrolled" to "警告：服务器未保存恢复信封（服务端版本不支持），此恢复密钥无效。升级服务端后请在空间页补登恢复密钥。"
+        , "recovery_saved_confirm" to "我已离线保存恢复密钥"
+        , "copy" to "复制"
+        , "copied" to "已复制"
+        , "recover_with_key" to "用恢复密钥恢复"
+        , "recovery_key_input" to "恢复密钥"
+        , "new_passphrase" to "新主口令"
+        , "old_passphrase" to "当前主口令"
+        , "change_passphrase" to "修改主口令"
+        , "enroll_recovery" to "补登/更换恢复密钥"
+        , "key_section" to "密钥与恢复"
+        , "has_recovery" to "已设置恢复密钥"
+        , "no_recovery" to "未设置恢复密钥"
+        , "require_passphrase_start" to "每次启动需输入主口令"
+        , "require_passphrase_start_note" to "开启后不在本机保存 Vault 密钥，每次启动打开空间都要输入主口令；已保存的密钥会被清除。"
+        , "turnstile_browser" to "在浏览器打开服务器登录页完成验证"
+        , "turnstile_paste_hint" to "服务端未下发 Turnstile site key，客户端无法内嵌验证。请在浏览器完成验证后把 Token 粘贴到上方；自托管可填写自己的 site key 备查。"
+        , "turnstile_site_key" to "Turnstile site key（可选，高级）"
+        , "err_recovery_not_supported" to "服务器不支持恢复信封，请升级服务端"
+        , "err_recovery_verify_failed" to "恢复密钥校验失败：密钥不正确或信封已损坏"
+        , "err_key_envelope_upgrade_unsupported" to "服务器不支持密钥信封升级，仍使用旧版信封"
+        , "err_key_envelope_upgrade_failed" to "密钥信封升级失败，下次解锁会自动重试"
+        , "err_recovery_enroll_needs_passphrase" to "该空间仍是旧版信封，补登恢复密钥需先输入主口令解锁升级"
+        , "err_no_recovery_envelope" to "该空间未设置恢复密钥，无法用恢复密钥恢复"
+        , "err_key_envelope_rollback" to "检测到密钥信封回滚，已拒绝；请确认服务器未被篡改"
+        , "err_user_id_missing" to "无法确定账号 ID，请重新登录"
+
     )
 
     private val en = mapOf(
@@ -212,7 +241,7 @@ object L10n {
         "total" to "Total",
         "my_spaces" to "My spaces",
         "create_new" to "New encrypted space",
-        "envelope_note" to "The vault key and envelope are generated locally; the server only stores ciphertext envelopes. If you lose the master passphrase it cannot be recovered, so back it up safely.",
+        "envelope_note" to "The vault key and envelope are generated locally; the server only stores ciphertext envelopes. A recovery key is generated on creation; store it offline to recover if you forget the passphrase.",
         "passphrase_weak_hint" to "Weak master passphrase: use at least 12 characters and do not reuse your account password; offline guessing tries common passphrases first.",
         "space_name" to "Space name",
         "e2ee_passphrase" to "E2EE master passphrase",
@@ -355,6 +384,35 @@ object L10n {
         , "err_network" to "Network connection failed; check network and server address ({0})"
         , "err_bad_request" to "Request rejected by the server; check your input ({0})"
         , "err_api" to "Server returned an error ({0})"
+        , "recovery_key_title" to "Save your recovery key"
+        , "recovery_key_note" to "This is the recovery key for this space. If you forget the master passphrase you can use it to recover and reset it. Store it offline; anyone with it can unlock this space."
+        , "recovery_not_enrolled" to "Warning: the server did not store the recovery envelope (unsupported server version), so this key does not work. Enroll a recovery key from the Spaces tab after upgrading the server."
+        , "recovery_saved_confirm" to "I have stored the recovery key offline"
+        , "copy" to "Copy"
+        , "copied" to "Copied"
+        , "recover_with_key" to "Recover with recovery key"
+        , "recovery_key_input" to "Recovery key"
+        , "new_passphrase" to "New master passphrase"
+        , "old_passphrase" to "Current master passphrase"
+        , "change_passphrase" to "Change master passphrase"
+        , "enroll_recovery" to "Enroll/replace recovery key"
+        , "key_section" to "Keys & recovery"
+        , "has_recovery" to "Recovery key set"
+        , "no_recovery" to "No recovery key"
+        , "require_passphrase_start" to "Require master passphrase on every launch"
+        , "require_passphrase_start_note" to "When on, vault keys are not stored on this device and opening a space after launch requires the master passphrase; stored keys are cleared."
+        , "turnstile_browser" to "Open server sign-in page in browser to verify"
+        , "turnstile_paste_hint" to "The server does not publish a Turnstile site key, so verification cannot be embedded. Complete it in the browser and paste the token above; self-hosters may record their site key below."
+        , "turnstile_site_key" to "Turnstile site key (optional, advanced)"
+        , "err_recovery_not_supported" to "Server does not support recovery envelopes; please upgrade the server"
+        , "err_recovery_verify_failed" to "Recovery key verification failed: wrong key or damaged envelope"
+        , "err_key_envelope_upgrade_unsupported" to "Server does not support key-envelope upgrade; still on the old envelope"
+        , "err_key_envelope_upgrade_failed" to "Key-envelope upgrade failed; it will retry on next unlock"
+        , "err_recovery_enroll_needs_passphrase" to "This space still uses the old envelope; unlock with the master passphrase first to upgrade"
+        , "err_no_recovery_envelope" to "No recovery key is set for this space"
+        , "err_key_envelope_rollback" to "Key-envelope rollback detected and refused; check the server"
+        , "err_user_id_missing" to "Cannot determine account id; please sign in again"
+
     )
 
     private val all = mapOf("zh" to zh, "en" to en)

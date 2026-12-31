@@ -29,6 +29,44 @@ data class SyncFileEntry(
     val updatedAt: Long
 )
 
+/**
+ * Recovery key awaiting user acknowledgement after creation/enrollment.
+ * [displayKey] is a secret: the UI must show it once, let the user save
+ * it, then call [RsyncController.acknowledgeRecoveryKey] so it leaves
+ * state. [enrolled] false means the server did NOT store the recovery
+ * envelope — the key does not work and the UI must say so prominently.
+ */
+data class PendingRecoveryKey(
+    val vaultId: String,
+    val displayKey: String,
+    val enrolled: Boolean,
+    val keyVersion: Int,
+    val warningKey: String? = null
+) {
+    override fun toString(): String =
+        "PendingRecoveryKey(vaultId=$vaultId, displayKey=***, enrolled=$enrolled, " +
+            "keyVersion=$keyVersion, warningKey=$warningKey)"
+}
+
+/** Last known key-envelope facts per vault (updated on fetch/rotation). */
+data class VaultKeyInfo(
+    val keyVersion: Int,
+    val hasRecoveryEnvelope: Boolean
+)
+
+/** Returned by createVault so the UI can present the recovery key. */
+data class CreatedVaultInfo(
+    val vault: VaultDto,
+    val recoveryKeyDisplay: String,
+    val recoveryEnrolled: Boolean,
+    val keyVersion: Int,
+    val warningKey: String? = null
+) {
+    override fun toString(): String =
+        "CreatedVaultInfo(vault=${vault.id}, recoveryKeyDisplay=***, " +
+            "recoveryEnrolled=$recoveryEnrolled, keyVersion=$keyVersion, warningKey=$warningKey)"
+}
+
 data class AppState(
     val phase: AppPhase = AppPhase.LOADING,
     val selectedTab: MainTab = MainTab.SPACES,
@@ -59,7 +97,15 @@ data class AppState(
      * at startup (network error / 5xx). Tokens are retained; the UI offers
      * a retry that re-runs initialize() instead of forcing a fresh login.
      */
-    val offline: Boolean = false
+    val offline: Boolean = false,
+    /** Server user id (auth response `user.id`); binds key-envelope AAD. */
+    val userId: String = "",
+    /** Recovery key to present once; cleared via acknowledgeRecoveryKey. */
+    val pendingRecoveryKey: PendingRecoveryKey? = null,
+    /** Known key_version / recovery-enrollment per vault id. */
+    val vaultKeyInfo: Map<String, VaultKeyInfo> = emptyMap(),
+    /** When true, vault keys are never persisted; passphrase required per launch. */
+    val requirePassphraseOnStart: Boolean = false
 ) {
     val busy: Boolean get() = busyCount > 0
 }
@@ -80,8 +126,39 @@ interface RsyncController {
     suspend fun login(email: String, password: String, turnstileToken: String, deviceName: String)
     suspend fun register(email: String, password: String, turnstileToken: String, deviceName: String)
     suspend fun refreshVaults(silent: Boolean = false)
-    suspend fun createVault(name: String, passphrase: String)
+    /**
+     * Creates a vault plus a recovery key, upgrading it to AAD v2.
+     * Returns the recovery-key presentation data (also in
+     * [AppState.pendingRecoveryKey]), or null when creation failed
+     * (see [AppState.error]). Check `recoveryEnrolled` before telling
+     * the user the key works.
+     */
+    suspend fun createVault(name: String, passphrase: String): CreatedVaultInfo?
+    /** Clears [AppState.pendingRecoveryKey] after the user saved it. */
+    fun acknowledgeRecoveryKey(vaultId: String)
     suspend fun unlockAndOpen(vault: VaultDto, passphrase: String)
+    /**
+     * Recovers [vaultId] with the recovery key and sets [newPassphrase]
+     * as the new master passphrase. On success the vault key is stored
+     * locally (openWithStoredKey works); the vault is not auto-opened.
+     */
+    suspend fun recoverWithRecoveryKey(vaultId: String, recoveryKey: String, newPassphrase: String)
+    /**
+     * Enrolls/replaces the recovery key of an unlocked vault; the new key
+     * appears in [AppState.pendingRecoveryKey]. [passphrase] is optional
+     * at key_version >= 2 and required while the vault is still v1.
+     */
+    suspend fun enrollRecoveryKey(vaultId: String, passphrase: String? = null)
+    /**
+     * Changes the master passphrase (recovery envelope preserved).
+     * [recoveryKey] optionally fresh-wraps the recovery envelope too.
+     */
+    suspend fun changePassphrase(
+        vaultId: String,
+        oldPassphrase: String,
+        newPassphrase: String,
+        recoveryKey: String? = null
+    )
     suspend fun openWithStoredKey(vault: VaultDto)
     suspend fun changeFolder(vaultId: String, newPath: String)
     fun stopVault(vaultId: String)
@@ -98,6 +175,7 @@ interface RsyncController {
     suspend fun retryVault(vaultId: String)
     suspend fun logout()
     fun setLanguage(lang: String)
+    fun setRequirePassphraseOnStart(enabled: Boolean)
     suspend fun renameVault(vault: VaultDto, newName: String)
 }
 

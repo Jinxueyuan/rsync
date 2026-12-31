@@ -39,7 +39,9 @@ import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Workspaces
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -56,6 +58,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.semantics.Role
@@ -112,6 +116,38 @@ fun VaultsScreen(controller: RsyncController, state: AppState) {
             newPassphrase = ""
             passphrases = emptyMap()
         }
+    }
+
+    state.pendingRecoveryKey?.let { pending ->
+        var saved by remember(pending.vaultId, pending.displayKey) { mutableStateOf(false) }
+        val clipboard = LocalClipboardManager.current
+        var copied by remember(pending.vaultId) { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { /* must acknowledge explicitly */ },
+            title = { Text(t("recovery_key_title")) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(AppTheme.spacing.md)) {
+                    Text(t("recovery_key_note"), style = MaterialTheme.typography.bodyMedium)
+                    if (!pending.enrolled) {
+                        Text(t("recovery_not_enrolled"), style = MaterialTheme.typography.bodyMedium, color = AppTheme.colors.danger)
+                    }
+                    Text(pending.displayKey, style = monoStyle(14.sp), color = AppTheme.colors.textMain)
+                    OutlinedButton(onClick = {
+                        clipboard.setText(AnnotatedString(pending.displayKey)); copied = true
+                    }) { Text(if (copied) t("copied") else t("copy")) }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = saved, onCheckedChange = { saved = it })
+                        Text(t("recovery_saved_confirm"), style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { controller.acknowledgeRecoveryKey(pending.vaultId) },
+                    enabled = saved || !pending.enrolled
+                ) { Text(t("confirm")) }
+            }
+        )
     }
 
     // Whole page is one LazyColumn (no nested scrolling): quota, create
@@ -322,6 +358,11 @@ private fun VaultCard(
     var advanced by remember(vault.id) { mutableStateOf(false) }
     var confirmDelete by remember(vault.id) { mutableStateOf(false) }
     var confirmPurge by remember(vault.id) { mutableStateOf(false) }
+    var showRecover by remember(vault.id) { mutableStateOf(false) }
+    var recoveryInput by remember(vault.id) { mutableStateOf("") }
+    var recoverNewPass by remember(vault.id) { mutableStateOf("") }
+    var oldPass by remember(vault.id) { mutableStateOf("") }
+    var newPass by remember(vault.id) { mutableStateOf("") }
     var folder by remember(vault.id, state.folderPaths[vault.id]) {
         mutableStateOf(state.folderPaths[vault.id] ?: "")
     }
@@ -502,6 +543,32 @@ private fun VaultCard(
             }
         }
 
+        if (!unlocked && !syncing) {
+            Spacer(Modifier.height(AppTheme.spacing.sm))
+            TextButton(onClick = { showRecover = !showRecover }) {
+                Text(t("recover_with_key"), style = MaterialTheme.typography.labelMedium, color = AppTheme.colors.accent)
+            }
+            if (showRecover) {
+                Column(verticalArrangement = Arrangement.spacedBy(AppTheme.spacing.sm)) {
+                    AppTextField(value = recoveryInput, onValueChange = { recoveryInput = it },
+                        label = t("recovery_key_input"), modifier = Modifier.fillMaxWidth())
+                    AppTextField(value = recoverNewPass, onValueChange = { recoverNewPass = it },
+                        label = t("new_passphrase"), modifier = Modifier.fillMaxWidth(),
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+                    Button(
+                        onClick = {
+                            val rk = recoveryInput; val np = recoverNewPass
+                            recoveryInput = ""; recoverNewPass = ""; showRecover = false
+                            scope.launch { controller.recoverWithRecoveryKey(vault.id, rk, np) }
+                        },
+                        enabled = !state.busy && recoveryInput.isNotBlank() && recoverNewPass.isNotEmpty(),
+                        shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxWidth().height(44.dp)
+                    ) { Text(t("recover_with_key")) }
+                }
+            }
+        }
+
         if (unlocked || syncing) {
             Spacer(Modifier.height(AppTheme.spacing.md))
             Row(
@@ -626,6 +693,32 @@ private fun VaultCard(
                 ) {
                     Text(t("purge_deleted_only"), style = MaterialTheme.typography.labelMedium, color = AppTheme.colors.textDim)
                 }
+                SectionHeader(title = t("key_section"))
+                Text(
+                    if (state.vaultKeyInfo[vault.id]?.hasRecoveryEnvelope == true) t("has_recovery") else t("no_recovery"),
+                    style = MaterialTheme.typography.bodySmall, color = AppTheme.colors.textDim
+                )
+                OutlinedButton(
+                    onClick = { scope.launch { controller.enrollRecoveryKey(vault.id, passphrase.ifBlank { null }) } },
+                    enabled = !state.busy, shape = MaterialTheme.shapes.small, modifier = Modifier.height(40.dp)
+                ) { Text(t("enroll_recovery"), style = MaterialTheme.typography.labelMedium) }
+                AppTextField(value = oldPass, onValueChange = { oldPass = it }, label = t("old_passphrase"),
+                    modifier = Modifier.fillMaxWidth(), visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+                AppTextField(value = newPass, onValueChange = { newPass = it }, label = t("new_passphrase"),
+                    modifier = Modifier.fillMaxWidth(), visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+                if (newPass.isNotEmpty() && !PassphrasePolicy.assess(newPass).acceptableForNew) {
+                    Text(t("passphrase_weak_hint"), style = MaterialTheme.typography.bodySmall, color = AppTheme.colors.danger)
+                }
+                OutlinedButton(
+                    onClick = {
+                        val o = oldPass; val n = newPass; oldPass = ""; newPass = ""
+                        scope.launch { controller.changePassphrase(vault.id, o, n) }
+                    },
+                    enabled = !state.busy && oldPass.isNotEmpty() && newPass.isNotEmpty(),
+                    shape = MaterialTheme.shapes.small, modifier = Modifier.height(40.dp)
+                ) { Text(t("change_passphrase"), style = MaterialTheme.typography.labelMedium) }
                 TextButton(onClick = { confirmDelete = true }, enabled = !state.busy) {
                     Icon(Icons.Rounded.Delete, contentDescription = null, tint = AppTheme.colors.danger, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(AppTheme.spacing.xs))

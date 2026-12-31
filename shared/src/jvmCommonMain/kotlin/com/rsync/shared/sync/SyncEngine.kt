@@ -106,6 +106,220 @@ internal fun expectedChunkPlainSize(plainSizeBytes: Long, index: Int): Int {
     return remaining.coerceIn(0L, E2eeEngine.CHUNK_SIZE.toLong()).toInt()
 }
 
+/** A tracked file that vanished from disk (rename/delete candidate). */
+internal data class DisappearedFile(
+    val path: String,
+    val fileId: String,
+    val wholeSha256: String,
+    val sizeBytes: Long
+)
+
+/** An untracked file that appeared on disk (rename/create candidate). */
+internal data class AppearedFile(
+    val path: String,
+    val wholeSha256: String,
+    val sizeBytes: Long
+)
+
+/**
+ * One file-level mapping inferred from a directory rename: the tracked
+ * [fileId] at [oldPath] now lives at [newPath] under the renamed prefix
+ * ([oldPrefix] -> [newPrefix]). [contentChanged] files additionally need
+ * a normal content upload after the rename commit.
+ */
+internal data class DirectoryRenamePair(
+    val oldPath: String,
+    val newPath: String,
+    val fileId: String,
+    val contentChanged: Boolean,
+    val oldPrefix: String,
+    val newPrefix: String
+)
+
+/**
+ * Infers directory renames from "old prefix disappeared + new prefix
+ * appeared" evidence, conservatively: a wrong mapping would attribute
+ * one file's history to another, so anything not firmly anchored falls
+ * back to the pre-existing delete + create behaviour.
+ *
+ * A candidate prefix pair (oldPrefix -> newPrefix, both non-empty, so
+ * plain file renames and moves to/from the root are out of scope) is
+ * anchored by files whose relative path under the prefix is identical
+ * on both sides AND whose whole-file hash matches exactly. Candidates
+ * are taken greedily, strongest anchor first (most exact matches, then
+ * most counterparts present, then fewest missing/extra files, then the
+ * topmost prefix). Two equally strong candidates that would pair the
+ * same old or new file differently (e.g. two deleted directories with
+ * identical contents and one created directory) are both rejected as
+ * ambiguous instead of guessing.
+ *
+ * Within an accepted prefix pair:
+ *  - exact-hash counterparts always map (fileId preserved, no upload);
+ *  - a counterpart whose content changed maps only under a strong
+ *    anchor (at least two exact matches and more exact than changed),
+ *    because a single coincidental exact match (a boilerplate LICENSE,
+ *    say) must not pull unrelated changed files onto tracked fileIds;
+ *    a lone changed file with no exact anchor never maps;
+ *  - old files with no counterpart and new files with no counterpart
+ *    are left unmapped: the caller deletes/uploads them individually
+ *    (partial correspondence falls back per file, not per directory).
+ *
+ * Empty directories have no files and therefore never map; they are not
+ * synced at all. A rename onto a path already tracked by another active
+ * file cannot map either: such paths are not "appeared" (the caller
+ * only passes untracked paths), so the old side falls back to delete.
+ */
+internal fun detectDirectoryRenames(
+    disappeared: List<DisappearedFile>,
+    appeared: List<AppearedFile>
+): List<DirectoryRenamePair> {
+    if (disappeared.isEmpty() || appeared.isEmpty()) return emptyList()
+    val disappearedByPath = disappeared.associateBy { it.path }
+    val appearedByPath = appeared.associateBy { it.path }
+
+    class Candidate(val oldPrefix: String, val newPrefix: String) {
+        // oldPath -> newPath for hash-exact counterparts.
+        val exact = linkedMapOf<String, String>()
+        // oldPath -> newPath for counterparts present but content-changed.
+        val changed = linkedMapOf<String, String>()
+        var missingOld = 0
+        var extraNew = 0
+        val score: List<Int>
+            get() = listOf(exact.size, exact.size + changed.size, -(missingOld + extraNew))
+    }
+
+    // Seed candidates from hash-exact pairs sharing a relative-path
+    // suffix. Every suffix length that leaves a non-empty prefix on
+    // both sides yields a candidate (dir -> renamed as well as
+    // dir/sub -> renamed/sub); scoring prefers the pair that explains
+    // the most files, i.e. the actual renamed directory.
+    val appearedByHash = appeared
+        .filter { it.wholeSha256.isNotEmpty() }
+        .groupBy { it.wholeSha256 }
+    val candidates = linkedMapOf<Pair<String, String>, Candidate>()
+    for (old in disappeared) {
+        if (old.wholeSha256.isEmpty()) continue
+        val oldSegments = old.path.split('/')
+        for (new in appearedByHash[old.wholeSha256].orEmpty()) {
+            if (new.sizeBytes != old.sizeBytes || new.path == old.path) continue
+            val newSegments = new.path.split('/')
+            val maxRel = minOf(oldSegments.size, newSegments.size) - 1
+            var rel = 0
+            while (rel < maxRel &&
+                oldSegments[oldSegments.size - 1 - rel] == newSegments[newSegments.size - 1 - rel]
+            ) {
+                rel++
+                val oldPrefix = oldSegments.dropLast(rel).joinToString("/")
+                val newPrefix = newSegments.dropLast(rel).joinToString("/")
+                if (oldPrefix == newPrefix) continue
+                candidates.getOrPut(oldPrefix to newPrefix) { Candidate(oldPrefix, newPrefix) }
+                    .exact[old.path] = new.path
+            }
+        }
+    }
+    if (candidates.isEmpty()) return emptyList()
+
+    // Classify every file under each candidate prefix.
+    for (candidate in candidates.values) {
+        val oldHead = candidate.oldPrefix + "/"
+        val newHead = candidate.newPrefix + "/"
+        for (old in disappeared) {
+            if (!old.path.startsWith(oldHead) || old.path in candidate.exact) continue
+            val counterpart = candidate.newPrefix + old.path.removePrefix(candidate.oldPrefix)
+            if (counterpart in appearedByPath) {
+                candidate.changed[old.path] = counterpart
+            } else {
+                candidate.missingOld++
+            }
+        }
+        for (new in appeared) {
+            if (!new.path.startsWith(newHead)) continue
+            val counterpart = candidate.oldPrefix + new.path.removePrefix(candidate.newPrefix)
+            if (counterpart !in disappearedByPath) candidate.extraNew++
+        }
+    }
+
+    fun conflicts(a: Candidate, b: Candidate): Boolean {
+        // Same pairing via different prefixes (dir vs dir/sub) is not a
+        // conflict; pairing a shared old/new file differently is.
+        for ((oldPath, newPath) in a.exact) {
+            val otherNew = b.exact[oldPath]
+            if (otherNew != null && otherNew != newPath) return true
+        }
+        val bNewToOld = b.exact.entries.associate { (o, n) -> n to o }
+        for ((oldPath, newPath) in a.exact) {
+            val otherOld = bNewToOld[newPath]
+            if (otherOld != null && otherOld != oldPath) return true
+        }
+        return false
+    }
+
+    val sorted = candidates.values.sortedWith(
+        compareByDescending<Candidate> { it.score[0] }
+            .thenByDescending { it.score[1] }
+            .thenByDescending { it.score[2] }
+            .thenBy { it.oldPrefix.count { c -> c == '/' } }
+            .thenBy { it.newPrefix.count { c -> c == '/' } }
+            .thenBy { it.oldPrefix }
+            .thenBy { it.newPrefix }
+    )
+    // Equally strong conflicting candidates are ambiguous: reject both
+    // rather than guess which directory became which.
+    val ambiguous = mutableSetOf<Candidate>()
+    for (i in sorted.indices) {
+        for (j in i + 1 until sorted.size) {
+            if (sorted[i].score != sorted[j].score) break
+            if (conflicts(sorted[i], sorted[j])) {
+                ambiguous.add(sorted[i])
+                ambiguous.add(sorted[j])
+            }
+        }
+    }
+
+    val claimedOld = mutableMapOf<String, String>() // oldPath -> newPath
+    val claimedNew = mutableMapOf<String, String>() // newPath -> oldPath
+    val result = mutableListOf<DirectoryRenamePair>()
+    for (candidate in sorted) {
+        if (candidate in ambiguous) continue
+        // Skip candidates whose exact pairs were already claimed with a
+        // different pairing (a stronger prefix won those files), and
+        // candidates fully subsumed by an accepted one (same pairing).
+        val freshExact = candidate.exact.filter { (oldPath, newPath) ->
+            claimedOld[oldPath] == null && claimedNew[newPath] == null
+        }
+        if (freshExact.isEmpty()) continue
+        if (freshExact.size != candidate.exact.size) continue
+        val includeChanged = candidate.exact.size >= 2 &&
+            candidate.exact.size > candidate.changed.size
+        val pairs = mutableListOf<DirectoryRenamePair>()
+        for ((oldPath, newPath) in candidate.exact) {
+            pairs.add(
+                DirectoryRenamePair(
+                    oldPath, newPath, disappearedByPath.getValue(oldPath).fileId,
+                    contentChanged = false, candidate.oldPrefix, candidate.newPrefix
+                )
+            )
+        }
+        if (includeChanged) {
+            for ((oldPath, newPath) in candidate.changed) {
+                if (claimedOld[oldPath] != null || claimedNew[newPath] != null) continue
+                pairs.add(
+                    DirectoryRenamePair(
+                        oldPath, newPath, disappearedByPath.getValue(oldPath).fileId,
+                        contentChanged = true, candidate.oldPrefix, candidate.newPrefix
+                    )
+                )
+            }
+        }
+        for (pair in pairs) {
+            claimedOld[pair.oldPath] = pair.newPath
+            claimedNew[pair.newPath] = pair.oldPath
+            result.add(pair)
+        }
+    }
+    return result
+}
+
 /**
  * Three-way realtime sync engine implementing the protocol state machine:
  * local disk + Room snapshot + decrypted remote deltas.
@@ -495,7 +709,9 @@ class SyncEngine(
      * only reports the directory path itself, so enumerate the known
      * tracked files under it and emit a file-level delete for each.
      * (Directory rename within the root arrives as delete-old +
-     * create-new; the create side re-uploads under the new path.)
+     * create-new; [tryDirectoryRenames] runs first and maps the files
+     * it can firmly attribute, so only the unmapped remainder under
+     * the old prefix is deleted here.)
      */
     private suspend fun deleteStatesUnderDirectory(dirPath: String) {
         val prefix = "$dirPath/"
@@ -511,6 +727,178 @@ class SyncEngine(
                 onEvent("delete_failed:${victim.path}:${e.message}")
             }
         }
+    }
+
+    private class DirectoryRenameOutcome(
+        val mappedOldPaths: Set<String>,
+        val mappedNewPaths: Set<String>
+    )
+
+    /**
+     * Directory-rename detection + application, shared by the watcher
+     * batch path and the startup scan. [disappeared] are tracked files
+     * missing on disk; [appearedPaths] are untracked files present on
+     * disk. Pairs inferred by [detectDirectoryRenames] are committed
+     * as renames (same fileId, new path); everything else is left for
+     * the caller's normal delete/upload processing, so a failed or
+     * unconfident mapping degrades to the old delete + create.
+     *
+     * The protocol has no dedicated rename op: an upsert mutation with
+     * the same file_id and base_revision, a fresh encrypted_path /
+     * path_hash for the new path, and the previous version's
+     * encrypted_meta / chunks / ciphertext_bytes is exactly a rename
+     * (the server only rejects a path_hash owned by another *active*
+     * file). No blobs are re-uploaded for unchanged content. Remote
+     * devices apply it through the existing P0 move semantics in
+     * applyRemoteChange (oldPath removal, dirty-file conflict copy).
+     */
+    private suspend fun tryDirectoryRenames(
+        disappeared: List<DisappearedFile>,
+        appearedPaths: Collection<String>
+    ): DirectoryRenameOutcome {
+        val empty = DirectoryRenameOutcome(emptySet(), emptySet())
+        val gone = disappeared
+            .filter { !fileFor(it.path).isFile }
+            .distinctBy { it.path }
+        if (gone.isEmpty()) return empty
+        // Only hash appeared files that could anchor or counterpart a
+        // disappeared file: exact matches share size (and basename),
+        // content-changed counterparts share the relative path, hence
+        // the basename. Everything else is an unrelated new file.
+        val goneSizes = gone.map { it.sizeBytes }.toSet()
+        val goneNames = gone.map { it.path.substringAfterLast('/') }.toSet()
+        val appeared = mutableListOf<AppearedFile>()
+        for (path in appearedPaths.distinct()) {
+            val file = fileFor(path)
+            if (!file.isFile || isSymlink(file) || hasSymlinkAncestor(path)) continue
+            if (file.length() !in goneSizes &&
+                path.substringAfterLast('/') !in goneNames
+            ) {
+                continue
+            }
+            // Re-check untracked: a pull serviced since discovery may
+            // have claimed this path for a remote file.
+            if (dao.stateForPath(vaultId, path) != null) continue
+            val hash = try {
+                sha256HexStreaming(file)
+            } catch (_: Exception) {
+                continue // unreadable: cannot anchor, upload path reports it
+            }
+            appeared.add(AppearedFile(path, hash, file.length()))
+        }
+        val pairs = detectDirectoryRenames(gone, appeared)
+        if (pairs.isEmpty()) return empty
+
+        val mappedOld = mutableSetOf<String>()
+        val mappedNew = mutableSetOf<String>()
+        for (pair in pairs.sortedBy { it.oldPath }) {
+            servicePendingPull()
+            // Re-validate against current state: the pull above (or an
+            // earlier pair) may have moved/recreated either side.
+            val state = dao.stateFor(pair.fileId)
+            if (state == null || state.isDeleted || state.path != pair.oldPath) continue
+            if (!fileFor(pair.newPath).isFile) continue
+            if (dao.stateForPath(vaultId, pair.newPath) != null) continue
+            val caseVariant = dao.caseVariantStates(vaultId, pair.newPath)
+                .firstOrNull { !it.isDeleted && it.fileId != pair.fileId }
+            if (caseVariant != null) {
+                onEvent("rename_skipped_case_collision:${pair.oldPath} -> ${pair.newPath}")
+                continue
+            }
+            if (!commitRename(state, pair.newPath, invalidateLocalSnapshot = pair.contentChanged)) {
+                continue // fallback: caller deletes old + uploads new
+            }
+            mappedOld.add(pair.oldPath)
+            mappedNew.add(pair.newPath)
+            if (pair.contentChanged) {
+                // Rename landed; now upload the edited content as a
+                // normal upsert of the same fileId at the new path.
+                // If this fails the state already points at the new
+                // path with a stale hash, so the next scan/watcher
+                // pass retries the upload instead of recreating.
+                try {
+                    handleLocalUpsertInternal(pair.newPath, forceReencrypt = false)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    onEvent("rename_upload_failed:${pair.newPath}:${e.message}")
+                }
+            }
+        }
+        for ((prefixes, group) in pairs
+            .filter { it.oldPath in mappedOld }
+            .groupBy { it.oldPrefix to it.newPrefix }
+        ) {
+            onEvent(
+                "directory_renamed:${prefixes.first} -> ${prefixes.second}:files=${group.size}"
+            )
+        }
+        return DirectoryRenameOutcome(mappedOld, mappedNew)
+    }
+
+    /**
+     * Commits a pure rename of [state] to [newPath]: same fileId,
+     * chunks and meta, fresh encrypted path. The recorded local
+     * mtime/size snapshot is kept as-is (a rename preserves both, and
+     * keeping the old values lets the next upsert check notice a touch
+     * and refresh it); [invalidateLocalSnapshot] zeroes the mtime so a
+     * following content upload cannot take the unchanged fast path
+     * when the edited file happens to share size and mtime.
+     * Returns false on any commit failure, leaving state untouched so
+     * the caller falls back to delete + create. That includes
+     * stale_revision (concurrent remote change: the fallback delete
+     * pulls and keeps the remote version, the new side uploads as a
+     * new file — data preserved, fileId not) and path_conflict
+     * (another active file owns the target path server-side).
+     */
+    private suspend fun commitRename(
+        state: LocalSyncState,
+        newPath: String,
+        invalidateLocalSnapshot: Boolean
+    ): Boolean {
+        val chunks = decodeChunks(state.chunksJson)
+        if (state.encryptedMeta.isEmpty() ||
+            (state.localSizeBytes > 0 && chunks.isEmpty())
+        ) {
+            // Incomplete local metadata (should not happen for states
+            // written by upload/download): renaming would publish a
+            // version remote devices cannot decrypt/verify.
+            onEvent("rename_skipped_incomplete_state:${state.path} -> $newPath")
+            return false
+        }
+        val encryptedPath = E2eeEngine.encryptPath(pathKey, vaultId, state.fileId, newPath)
+        val mutation = CommitMutation(
+            op = "upsert",
+            fileId = state.fileId,
+            baseRevision = state.revision,
+            encryptedPath = encryptedPath,
+            pathHash = E2eeEngine.pathHash(pathMacKey, newPath),
+            encryptedMeta = state.encryptedMeta,
+            ciphertextBytes = state.ciphertextBytes,
+            chunks = chunks.map { it.cipherHash }
+        )
+        val response = try {
+            api.commit(vaultId, CommitRequest(deviceId, listOf(mutation)))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            onEvent("rename_failed:${state.path} -> $newPath:${e.message}")
+            return false
+        }
+        val result = response.results.firstOrNull() ?: return false
+        dao.upsertStateDedup(
+            state.copy(
+                path = newPath,
+                revision = result.revision,
+                versionId = result.versionId,
+                encryptedPath = encryptedPath,
+                localMtimeMs = if (invalidateLocalSnapshot) 0L else state.localMtimeMs,
+                updatedAt = nowMillis()
+            )
+        )
+        onEvent("renamed:${state.path} -> $newPath")
+        pullAfterCommit(response.cursor)
+        return true
     }
 
     // -----------------------------------------------------------------------
@@ -600,6 +988,20 @@ class SyncEngine(
             E2eeEngine.ensureInitialized()
             deferPullDepth++
             try {
+                // Directory rename within the root arrives as delete-old
+                // + create-new in (usually) one debounced batch. Detect
+                // and commit it as renames first, preserving fileIds;
+                // the per-path loop below then no-ops on the mapped new
+                // paths (tracked, unchanged) and deletes/uploads only
+                // the unmapped remainder. A detection failure must not
+                // block the batch: it degrades to delete + create.
+                try {
+                    detectRenamesInBatch(paths)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    onEvent("rename_detect_failed:${e.message}")
+                }
                 for (raw in paths) {
                     servicePendingPull()
                     val path = normalizeOrNull(raw) ?: continue
@@ -623,7 +1025,8 @@ class SyncEngine(
                         }
                         target.isDirectory -> {
                             // Directory appeared (created / renamed in):
-                            // upload the files under it. Empty
+                            // upload the files under it that rename
+                            // detection did not already map. Empty
                             // directories are NOT synced (no directory
                             // objects in the protocol); they neither
                             // upload nor materialise on other devices.
@@ -648,6 +1051,93 @@ class SyncEngine(
                 if (deferPullDepth == 0) flushDeferredPullAfterCommit()
             }
         }
+    }
+
+    /**
+     * Gathers rename evidence for one watcher batch and applies any
+     * directory renames it firmly supports. Runs only when the batch
+     * hints at one (an untracked file, a new directory, or a missing
+     * tracked path), so plain edits of tracked files pay nothing.
+     *
+     * Evidence is deliberately wider than the batch itself, because a
+     * rename's two sides can land in different batches: on the create
+     * side the old files are already missing from disk, and on the
+     * delete side the new files are already present but unreported, so
+     * a delete hint triggers a walk for untracked files. Suppressed
+     * paths (our own remote-apply writes/deletes) never count as
+     * evidence, so a remote rename echo cannot re-map anything.
+     */
+    private suspend fun detectRenamesInBatch(rawPaths: Set<String>) {
+        val batchFiles = mutableListOf<String>()
+        val batchDirs = mutableListOf<String>()
+        val missingPaths = mutableListOf<String>()
+        for (raw in rawPaths) {
+            val path = normalizeOrNull(raw) ?: continue
+            if (skipInternal(path) || isSuppressed(path)) continue
+            val rawFile = fileFor(raw.replace('\\', '/'))
+            if (isSymlink(rawFile) || isSymlink(fileFor(path))) continue
+            if (rawFile.exists() && !canonicalizeOnDisk(raw.replace('\\', '/'), path)) {
+                continue
+            }
+            val target = fileFor(path)
+            when {
+                target.isFile -> batchFiles.add(path)
+                target.isDirectory -> batchDirs.add(path)
+                else -> missingPaths.add(path)
+            }
+        }
+        if (batchFiles.isEmpty() && batchDirs.isEmpty() && missingPaths.isEmpty()) return
+        val summaries = dao.stateSummariesForVault(vaultId)
+        val statePaths = summaries.map { it.path }.toSet()
+        val active = summaries.filter { !it.isDeleted }
+        val untrackedBatchFiles = batchFiles.filter { it !in statePaths }
+        val hasDeleteHint = missingPaths.any { missing ->
+            active.any { it.path == missing || it.path.startsWith("$missing/") }
+        }
+        if (untrackedBatchFiles.isEmpty() && batchDirs.isEmpty() && !hasDeleteHint) return
+        val disappeared = active
+            .filter { !fileFor(it.path).isFile }
+            .map { DisappearedFile(it.path, it.fileId, it.wholePlainSha256, it.localSizeBytes) }
+        if (disappeared.isEmpty()) return
+        val appearedPaths = linkedSetOf<String>()
+        appearedPaths.addAll(untrackedBatchFiles)
+        for (dir in batchDirs) {
+            appearedPaths.addAll(collectUntrackedFiles(fileFor(dir), statePaths))
+        }
+        if (hasDeleteHint) {
+            // The create side may not have been reported yet (split
+            // batch): look for the renamed files anywhere in the tree.
+            appearedPaths.addAll(collectUntrackedFiles(rootDir, statePaths))
+        }
+        if (appearedPaths.isEmpty()) return
+        tryDirectoryRenames(disappeared, appearedPaths)
+    }
+
+    /**
+     * Untracked regular files under [dir] (normalized paths, symlinks
+     * and internal dirs skipped, NFD spellings canonicalised like the
+     * upload path does).
+     */
+    private fun collectUntrackedFiles(dir: File, statePaths: Set<String>): List<String> {
+        if (!dir.isDirectory) return emptyList()
+        val files = mutableListOf<String>()
+        dir.walkTopDown()
+            .onEnter { it == dir || !isSymlink(it) }
+            .forEach { file ->
+                if (file.isFile && !isSymlink(file)) {
+                    val rel = relativePath(file)
+                    if (!skipInternal(rel)) {
+                        normalizeOrNull(rel)?.let { normalized ->
+                            if (normalized !in statePaths && !isSuppressed(normalized) &&
+                                canonicalizeOnDisk(rel, normalized)
+                            ) {
+                                files.add(normalized)
+                            }
+                        }
+                    }
+                }
+            }
+        return files
     }
 
     /** Uploads every regular file under a newly appeared directory. */
@@ -753,10 +1243,50 @@ class SyncEngine(
             }
         }
         val diskPaths = diskFiles.keys
-        val activeStates = dao.stateSummariesForVault(vaultId).filter { !it.isDeleted }
-        val pendingDeletes = activeStates.filter { it.path !in diskPaths }
+        val summaries = dao.stateSummariesForVault(vaultId)
+        val activeStates = summaries.filter { !it.isDeleted }
+        var pendingDeletes = activeStates.filter { it.path !in diskPaths }
         val deleteThreshold = maxOf(10, activeStates.size / 2)
         val sentinel = readSentinel()
+        // Directory renamed while the app was closed: map it before
+        // the bulk-delete guard counts the old paths as deletions
+        // (a large renamed directory is not a mass delete) and before
+        // the upload loop re-uploads the new paths as new files.
+        // Skipped when the walk was incomplete or the folder is
+        // provably wrong: missing files may be invisible rather than
+        // renamed, and a wrong folder must not inherit fileIds. The
+        // hash-exact anchor requirement is what makes this safe even
+        // without a sentinel yet (stock upgrade): a different folder
+        // would need identical relative paths and contents.
+        var mappedNewPaths = emptySet<String>()
+        if (walkErrors.isEmpty() && (sentinel == null || sentinel == vaultId) &&
+            pendingDeletes.isNotEmpty()
+        ) {
+            val statePaths = summaries.map { it.path }.toSet()
+            val appearedPaths = diskPaths.filter { path ->
+                path !in statePaths && path !in collidingPaths &&
+                    canonicalizeOnDisk(diskFiles.getValue(path), path)
+            }
+            if (appearedPaths.isNotEmpty()) {
+                try {
+                    val outcome = tryDirectoryRenames(
+                        pendingDeletes.map {
+                            DisappearedFile(it.path, it.fileId, it.wholePlainSha256, it.localSizeBytes)
+                        },
+                        appearedPaths
+                    )
+                    mappedNewPaths = outcome.mappedNewPaths
+                    if (outcome.mappedOldPaths.isNotEmpty()) {
+                        pendingDeletes = pendingDeletes
+                            .filter { it.path !in outcome.mappedOldPaths }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    onEvent("rename_detect_failed:${e.message}")
+                }
+            }
+        }
         var abortReason: String? = when {
             walkErrors.isNotEmpty() ->
                 "walk_error:${walkErrors.first()}:errors=${walkErrors.size}"
@@ -780,6 +1310,7 @@ class SyncEngine(
         // handleLocalUpsertInternal and are not hashed at all.
         for ((path, actualRel) in diskFiles) {
             if (path in collidingPaths) continue
+            if (path in mappedNewPaths) continue // rename already committed
             servicePendingPull()
             if (!canonicalizeOnDisk(actualRel, path)) continue
             try {
