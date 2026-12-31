@@ -55,7 +55,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun SessionsScreen(controller: RsyncController, state: AppState) {
     val scope = rememberCoroutineScope()
-    LaunchedEffect(Unit) { controller.loadSessions() }
+    LaunchedEffect(Unit) { controller.loadSessions(silent = true) }
 
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(AppTheme.spacing.lg)) {
         SectionHeader(

@@ -12,7 +12,12 @@ data class AuthRequest(
     val deviceId: String,
     val deviceName: String,
     val platform: String
-)
+) {
+    // Never let credentials reach logs via the generated data-class toString.
+    override fun toString(): String =
+        "AuthRequest(email=$email, password=***, turnstileToken=***, " +
+            "deviceId=$deviceId, deviceName=$deviceName, platform=$platform)"
+}
 
 @Serializable
 data class UserDto(
@@ -28,12 +33,21 @@ data class AuthResponse(
     val accessToken: String? = null,
     val accessExpiresIn: Long = 900,
     val refreshToken: String? = null
-)
+) {
+    override fun toString(): String =
+        "AuthResponse(user=$user, sessionId=$sessionId, " +
+            "accessToken=${if (accessToken == null) "null" else "***"}, " +
+            "accessExpiresIn=$accessExpiresIn, " +
+            "refreshToken=${if (refreshToken == null) "null" else "***"})"
+}
 
 @Serializable
 data class RefreshRequest(
     val refreshToken: String? = null
-)
+) {
+    override fun toString(): String =
+        "RefreshRequest(refreshToken=${if (refreshToken == null) "null" else "***"})"
+}
 
 @Serializable
 data class RefreshResponse(
@@ -41,7 +55,13 @@ data class RefreshResponse(
     val accessToken: String? = null,
     val accessExpiresIn: Long = 900,
     val refreshToken: String? = null
-)
+) {
+    override fun toString(): String =
+        "RefreshResponse(sessionId=$sessionId, " +
+            "accessToken=${if (accessToken == null) "null" else "***"}, " +
+            "accessExpiresIn=$accessExpiresIn, " +
+            "refreshToken=${if (refreshToken == null) "null" else "***"})"
+}
 
 @Serializable
 data class SessionDto(
@@ -112,7 +132,11 @@ data class SyncTokenResponse(
     val expiresIn: Long,
     val socketAuthSeconds: Long,
     val wsUrl: String
-)
+) {
+    override fun toString(): String =
+        "SyncTokenResponse(vaultId=$vaultId, syncToken=***, expiresIn=$expiresIn, " +
+            "socketAuthSeconds=$socketAuthSeconds, wsUrl=$wsUrl)"
+}
 
 @Serializable
 data class MissingBlobsRequest(val hashes: List<String>)

@@ -1,5 +1,15 @@
 * text=auto eol=lf
+gradlew text eol=lf
 *.bat text eol=crlf
+*.cmd text eol=crlf
 *.jar binary
 *.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
 *.ico binary
+*.icns binary
+*.keystore binary
+*.jks binary
+*.p12 binary
+*.pfx binary

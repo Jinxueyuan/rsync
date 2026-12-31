@@ -12,19 +12,19 @@ rsync/
 │       ├── jvmCommonMain/   # SyncEngine state machine, FolderWatcher, WsClient, Room DB, platform implementations shared by JVM/Android
 │       ├── desktopMain/     # Ktor CIO, DPAPI secure store, desktop entry
 │       ├── androidMain/     # Ktor OkHttp, Android Keystore secure store, context init
-│       └── commonTest/      # crypto vectors, E2EE round trip, three-way merge tests
+│       ├── commonTest/      # crypto vectors, E2EE round trip, API/URL tests
+│       └── desktopTest/     # sync-engine tests + opt-in two-device integration test
 ├── composeApp/
 │   ├── src/commonMain/      # Compose Material 3 UI (Login/Register, Vaults, Sync, Sessions)
-│   ├── src/desktopMain/     # Compose Desktop window entry + MSI packaging
-│   ├── src/androidMain/     # MainActivity + manifest
-│   └── src/desktopTest/     # optional two-device E2E sync test against a local server
+│   ├── src/desktopMain/     # Compose Desktop window entry
+│   └── src/androidMain/     # MainActivity + manifest
 └── docs/                    # protocol & architecture references
 ```
 
 ## Implemented features
 
 - **E2EE crypto**: pure-Kotlin Argon2id (RFC 9106, 64 MiB / 3 iterations / p=1, accepts the protocol's 32-byte salt), BLAKE2b/SHA-256/HMAC/HKDF-SHA256, HKDF subkeys (`sync.v1.content`, `sync.v1.path`, `sync.v1.path_mac`), XChaCha20-Poly1305 via `ionspin/kotlin-multiplatform-libsodium` for chunks, paths, metadata, and Vault key envelopes; 2 MiB fixed chunking with `[0x01 | nonce(24) | ciphertext | tag(16)]` wire format and exact AAD bindings.
-- **Auth & tokens**: login/register with Turnstile token, access-token refresh on 401, refresh rotation persistence, session list/revoke, secure storage (Windows DPAPI via JNA / Android Keystore AES-GCM + SharedPreferences).
+- **Auth & tokens**: login/register with a **manually entered** Turnstile token (there is no embedded Turnstile widget; paste a fresh token for each login/register — tokens are single-use and the field is cleared on submit), access-token refresh on 401, refresh rotation persistence, session list/revoke, secure storage (Windows DPAPI via JNA / Android Keystore AES-GCM + SharedPreferences).
 - **Sync engine**: local disk + Room snapshot + remote change deltas; 400ms debounced recursive directory watcher (WatchService with polling fallback for Android), startup full scan, missing-blob batching, 4-way concurrent chunk uploads, cross-version chunk dedup at the same chunk index, optimistic commit with `stale_revision`/`missing_blobs`/`path_conflict` handling, three-way line merge for text files, deterministic `<stem>.conflict-<device_id>-<timestamp><ext>` conflict copies, atomic temp-dir writes, and 500ms write suppression loop prevention.
 - **Realtime channel**: WebSocket Hibernation client with `sync.v1, sync.auth.<token>` subprotocol handshake, `hello`/`hello_ack`, exact 30s heartbeat frames with 10s ack timeout, 840s `reauthenticate`, close-code handling (`1000/1001`, `1012`, `4401/4403`), and exponential backoff `1s→2s→4s→8s→16s→30s` with ±20% jitter.
 - **Local storage**: Room KMP database with `local_sync_state`, `pending_transfers`, `vault_cursors`; ancestor text snapshots stored encrypted for three-way merge.
@@ -38,8 +38,8 @@ The build uses Kotlin 2.3.21, Compose Multiplatform 1.10.3 (compatible with AGP 
 
 ```bash
 ./gradlew :composeApp:compileKotlinDesktop        # desktop JVM compile
-./gradlew :composeApp:run                         # launch Windows desktop UI
-./gradlew :composeApp:packageMsi                  # Windows MSI (requires WiX toolset)
+./gradlew :composeApp:run                         # launch desktop UI
+./gradlew :composeApp:createReleaseDistributable  # desktop app image (what releases ship, zipped)
 ./gradlew :composeApp:assembleDebug               # Android debug APK
 ./gradlew :shared:desktopTest                     # crypto / E2EE / merge unit tests
 ```
@@ -62,8 +62,13 @@ keytool -genkeypair -v -keystore rsync-release.keystore -alias rsync   -keyalg R
 
 The GitHub Actions workflow accepts repository secrets `ANDROID_KEYSTORE_BASE64` (base64 of the
 keystore file), `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD`.
-When no release keystore is configured, `assembleRelease` falls back to signing with the debug
-keystore so the release APK remains installable.
+Release signing fails closed: without a configured release keystore, `assembleRelease`
+refuses to build instead of silently falling back to the debug key. For a local trial only,
+`-PallowDebugSignedRelease=true` explicitly opts into a debug-signed release APK (never
+distribute it).
+
+Tagged releases publish a signed Android APK and a **Windows zip** of the desktop app image
+(not an MSI), plus `SHA256SUMS.txt` covering both artifacts.
 
 ### End-to-end sync test (needs local server)
 
@@ -78,5 +83,9 @@ The test registers a user, creates a Vault with a real key envelope, unlocks it 
 ## Notes
 
 - The E2EE master passphrase is independent from the server login password. Only ciphertext envelopes and encrypted metadata leave the device.
-- Default vault root is `~/RsyncVaults/<vaultId>` (on Android under the app files directory); it can be changed from the sync screen.
-- There is currently no recovery key: if the master passphrase is lost, the Vault cannot be recovered. The server cannot reset or recover E2EE keys. (Recovery keys shown by older versions were never bound to the VaultKey and cannot recover anything.)
+- Default vault root is `~/RsyncVaults/<vaultId>` (on Android under the app files directory); it can be changed per space from the Spaces screen. The new root must be an absolute path and must not overlap/nest with another space's root, the home directory, a system directory, or the app data directory (`~/.rsync`).
+- **No recovery key**: recovery keys are not generated or shown anymore. If the master passphrase is lost, the Vault cannot be recovered, and the server cannot reset or recover E2EE keys. (Recovery keys shown by older versions were never bound to the VaultKey and cannot recover anything.)
+- **Empty directories are not synced**: only files are tracked, so an empty folder is not created on other devices, and deleting the last file in a folder leaves the empty folder behind locally.
+- **Symlinks are not preserved** and are not a supported sync item: directory links are not followed by the watcher, and a file link may be read through and synced as regular file content. Do not rely on link structure surviving sync.
+- **Desktop credential storage is Windows-only** (DPAPI). On Linux/macOS there is no OS keystore integration yet (libsecret/Keychain are future work), and the app refuses to persist secrets in plaintext there, so credentials cannot be saved on those platforms. Android uses the Android Keystore.
+- There is no `LICENSE` file yet; the license is to be chosen by the project owner.

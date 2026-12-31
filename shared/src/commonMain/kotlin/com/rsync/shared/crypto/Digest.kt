@@ -93,6 +93,11 @@ object Digest {
             out[i * 4 + 2] = (hs[i] ushr 8).toByte()
             out[i * 4 + 3] = hs[i].toByte()
         }
+        // `padded` holds a copy of the input (which may be key material
+        // via HMAC); do not leave it for the GC.
+        padded.fill(0)
+        w.fill(0)
+        hs.fill(0)
         return out
     }
 
@@ -100,32 +105,69 @@ object Digest {
 
     fun hmacSha256(key: ByteArray, data: ByteArray): ByteArray {
         val blockSize = 64
-        val k = if (key.size > blockSize) sha256(key) else key
+        // Only a hashed key copy is ours to wipe; never wipe the caller's key.
+        val hashedKey = if (key.size > blockSize) sha256(key) else null
+        val k = hashedKey ?: key
         val ipad = ByteArray(blockSize)
         val opad = ByteArray(blockSize)
-        for (i in 0 until blockSize) {
-            val kb = if (i < k.size) k[i].toInt() and 0xff else 0
-            ipad[i] = (kb xor 0x36).toByte()
-            opad[i] = (kb xor 0x5c).toByte()
+        try {
+            for (i in 0 until blockSize) {
+                val kb = if (i < k.size) k[i].toInt() and 0xff else 0
+                ipad[i] = (kb xor 0x36).toByte()
+                opad[i] = (kb xor 0x5c).toByte()
+            }
+            val innerInput = ipad + data
+            val inner = try {
+                sha256(innerInput)
+            } finally {
+                innerInput.fill(0)
+            }
+            val outerInput = opad + inner
+            try {
+                return sha256(outerInput)
+            } finally {
+                outerInput.fill(0)
+                inner.fill(0)
+            }
+        } finally {
+            ipad.fill(0)
+            opad.fill(0)
+            hashedKey?.fill(0)
         }
-        val inner = sha256(ipad + data)
-        return sha256(opad + inner)
     }
 
     /** HKDF-Expand(SHA-256) with the PRK supplied directly (matches the protocol spec). */
     fun hkdfExpand(prk: ByteArray, info: ByteArray, length: Int): ByteArray {
         val hashLen = 32
+        // RFC 5869: L <= 255 * HashLen; the counter is a single octet, so
+        // a larger length would silently wrap it and repeat key material.
+        require(length in 1..(255 * hashLen)) { "hkdfExpand length out of range: $length" }
+        require(prk.isNotEmpty()) { "hkdfExpand prk must not be empty" }
         val n = (length + hashLen - 1) / hashLen
         val okm = ByteArray(length)
         var t = ByteArray(0)
         var pos = 0
-        for (i in 1..n) {
-            t = hmacSha256(prk, t + info + byteArrayOf(i.toByte()))
-            val take = minOf(hashLen, length - pos)
-            t.copyInto(okm, pos, 0, take)
-            pos += take
+        try {
+            for (i in 1..n) {
+                val input = t + info + byteArrayOf(i.toByte())
+                val next = try {
+                    hmacSha256(prk, input)
+                } finally {
+                    input.fill(0)
+                }
+                t.fill(0)
+                t = next
+                val take = minOf(hashLen, length - pos)
+                t.copyInto(okm, pos, 0, take)
+                pos += take
+            }
+            return okm
+        } catch (e: Throwable) {
+            okm.fill(0)
+            throw e
+        } finally {
+            t.fill(0)
         }
-        return okm
     }
 
     fun sha256Hex(data: ByteArray): String = hexLower(sha256(data))
@@ -174,14 +216,50 @@ object Base64Url {
         return sb.toString()
     }
 
+    /**
+     * Strict decode: no whitespace, no standard-alphabet '+'/'/', length
+     * mod 4 != 1, and the unused trailing bits of the final character must
+     * be zero (canonical encoding). Correct '=' padding is still accepted
+     * for compatibility, although [encode] never emits it and all stored
+     * data (key envelopes, encrypted path/meta, secure-store values) is
+     * unpadded canonical base64url, so this does not affect existing data.
+     */
     fun decode(input: String): ByteArray {
-        val clean = input.trim().trimEnd('=')
-        val out = ByteArray(clean.length * 3 / 4)
+        var dataLength = input.length
+        var padding = 0
+        while (dataLength > 0 && input[dataLength - 1] == '=') {
+            dataLength--
+            padding++
+        }
+        require(padding <= 2) { "invalid base64url padding" }
+        if (padding > 0) {
+            require(input.length % 4 == 0) { "invalid base64url padding" }
+            // One pad implies 3 data chars in the last group, two pads 2.
+            require(dataLength % 4 == 4 - padding) { "invalid base64url padding" }
+        }
+        require(dataLength % 4 != 1) { "invalid base64url length" }
+        // Canonical form: bits that carry no data in the last character
+        // must be zero (2 chars -> 4 spare bits, 3 chars -> 2 spare bits).
+        if (dataLength > 0) {
+            val spareBits = when (dataLength % 4) {
+                2 -> 4
+                3 -> 2
+                else -> 0
+            }
+            if (spareBits > 0) {
+                val last = input[dataLength - 1].code
+                require(last < 128 && DECODE[last] >= 0) { "invalid base64url character" }
+                require(DECODE[last] and ((1 shl spareBits) - 1) == 0) {
+                    "non-canonical base64url trailing bits"
+                }
+            }
+        }
+        val out = ByteArray(dataLength * 3 / 4)
         var buffer = 0
         var bits = 0
         var pos = 0
-        for (c in clean) {
-            val code = c.code
+        for (index in 0 until dataLength) {
+            val code = input[index].code
             require(code < 128 && DECODE[code] >= 0) { "invalid base64url character" }
             buffer = (buffer shl 6) or DECODE[code]
             bits += 6

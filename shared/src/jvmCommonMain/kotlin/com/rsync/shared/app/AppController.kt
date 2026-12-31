@@ -7,9 +7,13 @@ import com.rsync.shared.db.SyncDatabase
 import com.rsync.shared.db.defaultDatabaseFilePath
 import com.rsync.shared.db.openSyncDatabase
 import com.rsync.shared.network.ApiClient
+import com.rsync.shared.SecureStoreException
+import com.rsync.shared.crypto.CryptoException
 import com.rsync.shared.network.ApiException
+import com.rsync.shared.network.ServerUrlError
 import com.rsync.shared.network.ServerUrlException
 import com.rsync.shared.network.StoredTokens
+import com.rsync.shared.platformName
 import com.rsync.shared.network.serverOriginOrNull
 import com.rsync.shared.network.validateServerBaseUrl
 import com.rsync.shared.protocol.PatchVaultRequest
@@ -18,13 +22,27 @@ import com.rsync.shared.protocol.SessionDto
 import com.rsync.shared.protocol.VaultDto
 import com.rsync.shared.protocol.newDeviceId
 import com.rsync.shared.sync.SyncEngine
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Shared application controller used by both Desktop and Android compose UIs.
@@ -39,45 +57,192 @@ class RsyncAppController(
     private var api: ApiClient? = null
     private var db: SyncDatabase? = null
     // One engine per concurrently synced vault; keys are kept in memory for retry.
-    private val engines = java.util.concurrent.ConcurrentHashMap<String, SyncEngine>()
-    private val vaultKeys = java.util.concurrent.ConcurrentHashMap<String, ByteArray>()
+    private val engines = ConcurrentHashMap<String, SyncEngine>()
+    private val vaultKeys = ConcurrentHashMap<String, ByteArray>()
 
+    private val closed = AtomicBoolean(false)
+    private val sessionRevokedHandling = AtomicBoolean(false)
+    private val initializing = AtomicBoolean(false)
+
+    // Actions run on a controller-owned scope so that UI composables leaving the
+    // composition (phase transitions cancel rememberCoroutineScope) cannot abort
+    // long-running work such as engine startup or token persistence.
+    private val actionScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    // Token persistence is serialized on a dedicated single-thread dispatcher:
+    // onTokensChanged fires from arbitrary engine/WS/HTTP threads and must
+    // neither block them (runBlocking) nor let a later clear be overtaken by
+    // an earlier refresh write. Every token write/clear goes through this
+    // queue, so ordering is exactly the order callbacks were enqueued.
+    private val tokenDispatcher = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "rsync-token-persist").apply { isDaemon = true }
+    }.asCoroutineDispatcher()
+    private val tokenScope = CoroutineScope(SupervisorJob() + tokenDispatcher)
+    @Volatile
+    private var lastTokenPersist: Job? = null
+
+    // Language writes are serialized on their own single thread so rapid
+    // toggles cannot land out of order (last tap must win on disk too).
+    private val languageDispatcher = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "rsync-language-persist").apply { isDaemon = true }
+    }.asCoroutineDispatcher()
+    private val languageScope = CoroutineScope(SupervisorJob() + languageDispatcher)
+
+    /**
+     * Hash of (origin + email) scoping locally stored vault keys, so one
+     * account never reads back another account's unlocked state. Null while
+     * logged out / account unknown.
+     */
+    @Volatile
+    private var accountScope: String? = null
+
+    // Coalesced file-list refreshes per vault (see scheduleFileListRefresh).
+    private val fileRefreshJobs = ConcurrentHashMap<String, Job>()
+
+    // Silent (tab-switch) refresh debounce timestamps.
+    @Volatile
+    private var lastVaultRefreshAtMs = 0L
+    @Volatile
+    private var lastSessionsRefreshAtMs = 0L
+
+    /** Atomic CAS update; safe from engine/WS threads racing the UI. */
     private fun update(block: (AppState) -> AppState) {
-        _state.value = block(_state.value)
+        _state.update(block)
+    }
+
+    private fun enqueueTokenPersist(tokens: StoredTokens) {
+        if (closed.get()) return
+        lastTokenPersist = tokenScope.launch {
+            try {
+                persistTokens(tokens)
+            } catch (_: CancellationException) {
+                throw CancellationException()
+            } catch (e: Exception) {
+                log("保存登录令牌失败: ${e::class.simpleName}")
+            }
+        }
+    }
+
+    private suspend fun flushTokenPersistence() {
+        lastTokenPersist?.join()
+    }
+
+    /** Clears persisted tokens through the same queue, then waits for it. */
+    private suspend fun clearPersistedTokens() {
+        enqueueTokenPersist(StoredTokens(null, null, null, null))
+        flushTokenPersistence()
+    }
+
+    private fun wireClient(client: ApiClient): ApiClient {
+        client.onTokensChanged = { t -> enqueueTokenPersist(t) }
+        return client
+    }
+
+    private fun accountScopeFor(email: String, origin: String): String? {
+        val normalized = email.trim().lowercase()
+        if (normalized.isEmpty() || origin.isBlank()) return null
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest((origin + "\n" + normalized).encodeToByteArray())
+        return Base64Url.encode(digest).take(22)
+    }
+
+    private fun currentAccountScope(): String? {
+        accountScope?.let { return it }
+        val origin = api?.origin ?: return null
+        return accountScopeFor(_state.value.email, origin)?.also { accountScope = it }
+    }
+
+    /**
+     * Full teardown for Activity recreation / desktop window close: stops
+     * every engine (which wipes its subkeys), wipes in-memory vault keys,
+     * flushes pending token persistence briefly, closes api/db and cancels
+     * the controller scopes. Idempotent; a recreated UI builds a fresh
+     * controller and calls initialize() on it.
+     */
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        engines.values.forEach { runCatching { it.stop() } }
+        engines.clear()
+        vaultKeys.values.forEach { it.fill(0) }
+        vaultKeys.clear()
+        fileRefreshJobs.values.forEach { it.cancel() }
+        fileRefreshJobs.clear()
+        actionScope.cancel()
+        // Give queued token writes a bounded chance to land before exit;
+        // this is teardown, not a callback path, so a short block is fine.
+        runCatching {
+            runBlocking { withTimeoutOrNull(2_000) { lastTokenPersist?.join() } }
+        }
+        tokenScope.cancel()
+        runCatching { tokenDispatcher.close() }
+        languageScope.cancel()
+        runCatching { languageDispatcher.close() }
+        runCatching { api?.close() }
+        api = null
+        runCatching { db?.close() }
+        db = null
     }
 
     private fun log(message: String) {
-        update { it.copy(audit = (listOf(message) + it.audit).take(50)) }
+        // Audit lines are shown in the UI and kept in memory; cap length so
+        // a path-heavy message cannot bloat state or leak full local paths
+        // into screenshots/logs.
+        val capped = if (message.length > 240) message.take(237) + "..." else message
+        update { it.copy(audit = (listOf(capped) + it.audit).take(50)) }
     }
 
+    /** Encodes a localization key (+ optional argument) for [AppState.error]. */
+    private fun errorKey(key: String, arg: String? = null): String =
+        if (arg == null) key else key + "\u001F" + arg
+
     override suspend fun initialize() {
+        if (closed.get()) return
+        // Offline-retry double taps / recreation must not race two inits.
+        if (!initializing.compareAndSet(false, true)) return
+        try {
         withContext(Dispatchers.IO) {
             try {
                 E2eeEngine.ensureInitialized()
-                db = openSyncDatabase(databasePath)
+                // Re-running initialize() is the offline-retry path: drop any
+                // previous engines/client first so nothing is duplicated.
+                // The db instance is reused (Room allows one per file).
+                engines.values.forEach { runCatching { it.stop() } }
+                engines.clear()
+                vaultKeys.values.forEach { it.fill(0) }
+                vaultKeys.clear()
+                runCatching { api?.close() }
+                api = null
+                if (closed.get()) return@withContext
+                if (db == null) db = openSyncDatabase(databasePath)
                 val storedBaseUrl = secure.get("base_url")
                 val rawBaseUrl = storedBaseUrl ?: "http://127.0.0.1:8787"
                 val deviceId = secure.get("device_id") ?: newDeviceId().also {
                     secure.put("device_id", it)
                 }
-                val language = secure.get("language") ?: "zh"
+                val language = secure.get("language")?.takeIf { it == "zh" || it == "en" } ?: "zh"
+                val storedEmail = (secure.get("email") ?: "").trim()
                 // A stored address that is no longer acceptable (e.g. a
                 // remote http:// saved by an older build) must not receive
                 // the stored tokens: purge them and let the user fix the
                 // address on the auth screen instead of silently using it.
+                // Account-scoped vault keys are left in place: they cannot
+                // be read back without a matching login.
                 val validated = try {
                     validateServerBaseUrl(rawBaseUrl)
                 } catch (e: ServerUrlException) {
-                    clearTokensSync()
-                    api = null
+                    clearPersistedTokens()
+                    accountScope = null
                     update {
                         it.copy(
                             phase = AppPhase.AUTH,
                             baseUrl = rawBaseUrl,
                             deviceId = deviceId,
+                            email = storedEmail,
                             language = language,
-                            unlockedVaultIds = loadUnlockedVaultIds(),
-                            error = e.message
+                            unlockedVaultIds = emptySet(),
+                            offline = false,
+                            error = if (e.code == ServerUrlError.HTTPS_REQUIRED)
+                                "server_url_https_required" else "server_url_invalid"
                         )
                     }
                     return@withContext
@@ -86,9 +251,9 @@ class RsyncAppController(
                 val access = secure.get("access_token")
                 val refresh = secure.get("refresh_token")
                 val sessionId = secure.get("session_id")
-                val client = ApiClient(baseUrl)
-                client.onTokensChanged = { t -> kotlinx.coroutines.runBlocking { persistTokens(t) } }
+                val client = wireClient(ApiClient(baseUrl))
                 var authError: String? = null
+                var authEmail = storedEmail
                 if (access != null && refresh != null) {
                     val storedOrigin = secure.get("token_origin")
                     val boundOrigin = when {
@@ -103,37 +268,84 @@ class RsyncAppController(
                     }
                     if (boundOrigin != validated.origin) {
                         // Tokens belong to a different server: clear them
-                        // without ever sending them to this origin.
-                        clearTokensSync()
-                        authError = "服务器地址已变更，已清除旧服务器的登录状态，请重新登录"
+                        // (and that account's stored vault keys) without
+                        // ever sending them to this origin.
+                        clearPersistedTokens()
+                        accountScopeFor(storedEmail, boundOrigin ?: "")?.let { scope ->
+                            clearStoredVaultKeys(scope, loadUnlockedVaultIds(scope))
+                        }
+                        secure.remove("email")
+                        accountScope = null
+                        authEmail = ""
+                        authError = "err_server_changed"
                     } else {
+                        accountScope = accountScopeFor(storedEmail, validated.origin)
+                        // Same-account upgrade path: move pre-scoping
+                        // vault_ids/vault_key_* under this account so the
+                        // no-passphrase restart experience is preserved.
+                        accountScope?.let { migrateLegacyVaultKeys(it) }
                         client.loadTokens(StoredTokens(access, refresh, sessionId, validated.origin))
                         api = client
                         try {
                             val dash = client.dashboard()
+                            if (closed.get()) {
+                                // UI was recreated mid-init; do not leak
+                                // this client into the dead controller.
+                                client.close()
+                                return@withContext
+                            }
                             val unlocked = loadUnlockedVaultIds()
+                            sessionRevokedHandling.set(false)
                             update {
                                 it.copy(
                                     phase = AppPhase.VAULTS,
+                                    selectedTab = MainTab.SPACES,
                                     baseUrl = baseUrl,
                                     deviceId = deviceId,
-                                    email = secureGetSync("email") ?: "",
+                                    email = storedEmail,
                                     language = language,
                                     vaults = dash.vaults,
                                     totalUsedBytes = dash.totalUsedBytes,
                                     quotaBytes = dash.quotaBytes,
-                                    unlockedVaultIds = unlocked
+                                    unlockedVaultIds = unlocked,
+                                    offline = false,
+                                    error = null
                                 )
                             }
                             return@withContext
-                        } catch (_: Exception) {
-                            client.clearTokens()
-                            clearTokensSync()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: ApiException) {
+                            if (e.status == 401 || e.status == 403) {
+                                // Session is really gone: clear tokens,
+                                // stored vault keys and email, like logout.
+                                client.clearTokens()
+                                clearPersistedTokens()
+                                accountScope?.let { scope ->
+                                    clearStoredVaultKeys(scope, loadUnlockedVaultIds(scope))
+                                }
+                                secure.remove("email")
+                                accountScope = null
+                                authEmail = ""
+                                authError = "err_session_expired"
+                            } else {
+                                enterOffline(baseUrl, deviceId, storedEmail, language, e)
+                                return@withContext
+                            }
+                        } catch (e: Exception) {
+                            // Network failure / timeout / decode error: keep
+                            // the tokens and offer a retry instead of
+                            // forcing a fresh login on a flaky connection.
+                            enterOffline(baseUrl, deviceId, storedEmail, language, e)
+                            return@withContext
                         }
                     }
                 } else if (access != null || refresh != null || sessionId != null) {
                     // Incomplete token set cannot be used; do not keep it.
-                    clearTokensSync()
+                    clearPersistedTokens()
+                    accountScope = null
+                } else {
+                    accountScope = null
                 }
                 api = client
                 update {
@@ -141,27 +353,96 @@ class RsyncAppController(
                         phase = AppPhase.AUTH,
                         baseUrl = baseUrl,
                         deviceId = deviceId,
+                        email = authEmail,
                         language = language,
-                        unlockedVaultIds = loadUnlockedVaultIds(),
+                        unlockedVaultIds = emptySet(),
+                        offline = false,
                         error = authError
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                update { it.copy(phase = AppPhase.AUTH, error = e.message ?: "初始化失败") }
+                // Local failures (secure store, db) must not destroy a
+                // stored session either; surface and let the user retry.
+                update {
+                    it.copy(
+                        phase = AppPhase.AUTH,
+                        offline = false,
+                        error = if (e is SecureStoreException) "err_secure_store" else "err_init_failed"
+                    )
+                }
             }
+        }
+        } finally {
+            initializing.set(false)
         }
     }
 
-    private fun secureGetSync(key: String): String? = kotlinx.coroutines.runBlocking { secure.get(key) }
+    /** Stored session kept, server unreachable: AUTH phase + offline flag + retry. */
+    private suspend fun enterOffline(
+        baseUrl: String,
+        deviceId: String,
+        email: String,
+        language: String,
+        cause: Exception
+    ) {
+        val unlocked = loadUnlockedVaultIds()
+        update {
+            it.copy(
+                phase = AppPhase.AUTH,
+                baseUrl = baseUrl,
+                deviceId = deviceId,
+                email = email,
+                language = language,
+                unlockedVaultIds = unlocked,
+                offline = true,
+                // Cause detail stays out of the banner (unlocalized OS /
+                // server text); the offline flag + retry carry the meaning.
+                error = "err_offline"
+            )
+        }
+    }
 
-    private fun loadUnlockedVaultIds(): Set<String> {
-        val raw = secureGetSync("vault_ids") ?: return emptySet()
+    private suspend fun loadUnlockedVaultIds(scope: String? = currentAccountScope()): Set<String> {
+        if (scope == null) return emptySet()
+        val raw = secure.get("vault_ids:$scope") ?: return emptySet()
         return raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
     }
 
     private suspend fun saveUnlockedVaultIds(ids: Set<String>) {
-        secure.put("vault_ids", ids.joinToString(","))
+        val scope = currentAccountScope()
+        if (scope != null) secure.put("vault_ids:$scope", ids.joinToString(","))
         update { it.copy(unlockedVaultIds = ids) }
+    }
+
+    /**
+     * Moves pre-account-scoping keys (vault_ids / vault_key_<id>) under
+     * [scope]. Only called when a stored session for that account exists,
+     * i.e. this is the same account restarting after an upgrade.
+     */
+    private suspend fun migrateLegacyVaultKeys(scope: String) {
+        if (secure.get("vault_ids:$scope") != null) return
+        val legacyRaw = secure.get("vault_ids") ?: return
+        val ids = legacyRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        for (id in ids) {
+            secure.get("vault_key_$id")?.let { secure.put("vault_key:$scope:$id", it) }
+            secure.remove("vault_key_$id")
+        }
+        secure.put("vault_ids:$scope", ids.joinToString(","))
+        secure.remove("vault_ids")
+    }
+
+    /** Deletes stored vault keys + unlocked list for [scope] (and any legacy copies). */
+    private suspend fun clearStoredVaultKeys(scope: String?, knownVaultIds: Collection<String>) {
+        val ids = (knownVaultIds + _state.value.vaults.map { it.id } +
+            _state.value.openVaults.map { it.id }).toSet()
+        for (id in ids) {
+            if (scope != null) secure.remove("vault_key:$scope:$id")
+            secure.remove("vault_key_$id")
+        }
+        if (scope != null) secure.remove("vault_ids:$scope")
+        secure.remove("vault_ids")
     }
 
     private suspend fun persistTokens(t: StoredTokens) {
@@ -170,13 +451,6 @@ class RsyncAppController(
         if (t.sessionId != null) secure.put("session_id", t.sessionId) else secure.remove("session_id")
         // Record which origin issued the tokens alongside them.
         if (t.origin != null) secure.put("token_origin", t.origin) else secure.remove("token_origin")
-    }
-
-    private suspend fun clearTokensSync() {
-        secure.remove("access_token")
-        secure.remove("refresh_token")
-        secure.remove("session_id")
-        secure.remove("token_origin")
     }
 
     override fun setBaseUrl(url: String) {
@@ -194,6 +468,7 @@ class RsyncAppController(
      * address itself is only persisted after a successful login/register.
      */
     private suspend fun ensureClient(): ApiClient {
+        if (closed.get()) throw AppErrorException("err_controller_closed")
         val validated = validateServerBaseUrl(_state.value.baseUrl)
         if (_state.value.baseUrl != validated.normalizedUrl) {
             update { it.copy(baseUrl = validated.normalizedUrl) }
@@ -216,76 +491,118 @@ class RsyncAppController(
             (hasPersistedTokens && persistedOrigin != validated.origin)
         ) {
             current?.clearTokens()
-            clearTokensSync()
+            clearPersistedTokens()
         }
         current?.close()
-        val client = ApiClient(validated.normalizedUrl)
-        client.onTokensChanged = { t -> kotlinx.coroutines.runBlocking { persistTokens(t) } }
+        val client = wireClient(ApiClient(validated.normalizedUrl))
         api = client
         return client
     }
 
     override suspend fun login(email: String, password: String, turnstileToken: String, deviceName: String) {
         runBusy {
+            val token = turnstileToken.trim()
+            if (token.isEmpty()) throw AppErrorException("err_turnstile_required")
+            // Remember whose stored keys are on disk before switching, so a
+            // different account signing in cannot inherit them.
+            val previousScope = accountScopeFor(
+                secure.get("email") ?: "",
+                secure.get("token_origin")?.let { serverOriginOrNull(it) } ?: ""
+            )
             val client = ensureClient()
             val resp = client.login(
                 email = email.trim(),
                 password = password,
-                turnstileToken = turnstileToken.ifBlank { "dev-bypass" },
+                turnstileToken = token,
                 deviceId = _state.value.deviceId,
-                deviceName = deviceName.ifBlank { "rsync desktop" }
+                deviceName = deviceName.ifBlank { "rsync " + platformName() }
             )
-            // Only persist the (possibly new) server address once login has
-            // actually succeeded against it.
+            // Token writes are queued asynchronously; land them before the
+            // (possibly new) server address/email so a crash cannot pair
+            // new tokens with the old origin binding.
+            flushTokenPersistence()
             secure.put("base_url", client.baseUrl)
             secure.put("email", resp.user.email)
-            update { it.copy(email = resp.user.email) }
+            val newScope = accountScopeFor(resp.user.email, client.origin)
+            if (previousScope != null && previousScope != newScope) {
+                clearStoredVaultKeys(previousScope, loadUnlockedVaultIds(previousScope))
+            }
+            accountScope = newScope
+            sessionRevokedHandling.set(false)
+            update { it.copy(email = resp.user.email, offline = false) }
             refreshVaultsInternal(client)
-            update { it.copy(phase = AppPhase.VAULTS) }
+            update { it.copy(phase = AppPhase.VAULTS, selectedTab = MainTab.SPACES, offline = false) }
         }
     }
 
     override suspend fun register(email: String, password: String, turnstileToken: String, deviceName: String) {
         runBusy {
+            val token = turnstileToken.trim()
+            if (token.isEmpty()) throw AppErrorException("err_turnstile_required")
+            // Remember whose stored keys are on disk before switching, so a
+            // different account signing in cannot inherit them.
+            val previousScope = accountScopeFor(
+                secure.get("email") ?: "",
+                secure.get("token_origin")?.let { serverOriginOrNull(it) } ?: ""
+            )
             val client = ensureClient()
             val resp = client.register(
                 email = email.trim(),
                 password = password,
-                turnstileToken = turnstileToken.ifBlank { "dev-bypass" },
+                turnstileToken = token,
                 deviceId = _state.value.deviceId,
-                deviceName = deviceName.ifBlank { "rsync desktop" }
+                deviceName = deviceName.ifBlank { "rsync " + platformName() }
             )
-            // Only persist the (possibly new) server address once
-            // registration has actually succeeded against it.
+            // Token writes are queued asynchronously; land them before the
+            // (possibly new) server address/email so a crash cannot pair
+            // new tokens with the old origin binding.
+            flushTokenPersistence()
             secure.put("base_url", client.baseUrl)
             secure.put("email", resp.user.email)
-            update { it.copy(email = resp.user.email) }
+            val newScope = accountScopeFor(resp.user.email, client.origin)
+            if (previousScope != null && previousScope != newScope) {
+                clearStoredVaultKeys(previousScope, loadUnlockedVaultIds(previousScope))
+            }
+            accountScope = newScope
+            sessionRevokedHandling.set(false)
+            update { it.copy(email = resp.user.email, offline = false) }
             refreshVaultsInternal(client)
-            update { it.copy(phase = AppPhase.VAULTS) }
+            update { it.copy(phase = AppPhase.VAULTS, selectedTab = MainTab.SPACES, offline = false) }
         }
     }
 
-    override suspend fun refreshVaults() {
-        val client = api ?: return
-        runBusy { refreshVaultsInternal(client) }
+    override suspend fun refreshVaults(silent: Boolean) {
+        val client = api ?: run {
+            if (!silent) update { it.copy(error = errorKey("err_not_logged_in")) }
+            return
+        }
+        // Tab switches refresh silently and debounced: no busy lock, no
+        // error banner, and no request storm when flipping tabs.
+        if (silent && System.currentTimeMillis() - lastVaultRefreshAtMs < SILENT_REFRESH_DEBOUNCE_MS) return
+        runBusy(silent = silent) {
+            refreshVaultsInternal(client)
+            lastVaultRefreshAtMs = System.currentTimeMillis()
+        }
     }
 
     private suspend fun refreshVaultsInternal(client: ApiClient) {
         val dash = client.dashboard()
+        val unlocked = loadUnlockedVaultIds()
         update {
             it.copy(
                 vaults = dash.vaults,
                 totalUsedBytes = dash.totalUsedBytes,
                 quotaBytes = dash.quotaBytes,
-                unlockedVaultIds = loadUnlockedVaultIds()
+                unlockedVaultIds = unlocked,
+                offline = false
             )
         }
     }
 
     override suspend fun createVault(name: String, passphrase: String) {
         runBusy {
-            if (passphrase.length < 8) throw IllegalArgumentException("主口令至少 8 位")
-            val client = api ?: throw IllegalStateException("未登录")
+            if (passphrase.length < 8) throw AppErrorException("err_passphrase_too_short")
+            val client = api ?: throw AppErrorException("err_not_logged_in")
             E2eeEngine.ensureInitialized()
             val vaultKey = E2eeEngine.generateVaultKey()
             val envelope = E2eeEngine.createKeyEnvelope(passphrase, vaultKey)
@@ -303,7 +620,7 @@ class RsyncAppController(
 
     override suspend fun unlockAndOpen(vault: VaultDto, passphrase: String) {
         runBusy {
-            val client = api ?: throw IllegalStateException("未登录")
+            val client = api ?: throw AppErrorException("err_not_logged_in")
             E2eeEngine.ensureInitialized()
             val envelope = client.getKeyEnvelope(vault.id).keyEnvelope
             val vaultKey = E2eeEngine.unlockVaultKey(passphrase, envelope)
@@ -314,19 +631,22 @@ class RsyncAppController(
 
     override suspend fun openWithStoredKey(vault: VaultDto) {
         runBusy {
-            val key = loadVaultKey(vault.id) ?: throw IllegalStateException("需要输入主口令解锁")
+            val key = loadVaultKey(vault.id) ?: throw AppErrorException("err_need_passphrase")
             E2eeEngine.ensureInitialized()
             openVaultInternal(vault, key)
         }
     }
 
     private suspend fun storeVaultKey(vaultId: String, key: ByteArray) {
-        secure.put("vault_key_$vaultId", Base64Url.encode(key))
+        val scope = currentAccountScope()
+            ?: throw AppErrorException("err_not_logged_in")
+        secure.put("vault_key:$scope:$vaultId", Base64Url.encode(key))
         saveUnlockedVaultIds(loadUnlockedVaultIds() + vaultId)
     }
 
     private suspend fun loadVaultKey(vaultId: String): ByteArray? {
-        val stored = secure.get("vault_key_$vaultId") ?: return null
+        val scope = currentAccountScope() ?: return null
+        val stored = secure.get("vault_key:$scope:$vaultId") ?: return null
         return try {
             Base64Url.decode(stored)
         } catch (_: Exception) {
@@ -334,15 +654,31 @@ class RsyncAppController(
         }
     }
 
-    private suspend fun openVaultInternal(vault: VaultDto, vaultKey: ByteArray) {
-        engines.remove(vault.id)?.stop()
-        vaultKeys[vault.id] = vaultKey
+    /**
+     * Opens [vault] on [rootOverride] (changeFolder) or its saved/default
+     * root. [navigateToSync] is false for in-place restarts (folder change,
+     * rename) so the user stays on the tab they acted from; a failed open
+     * throws before any navigation state changes.
+     */
+    private suspend fun openVaultInternal(
+        vault: VaultDto,
+        vaultKey: ByteArray,
+        rootOverride: String? = null,
+        navigateToSync: Boolean = true
+    ) {
         val home = System.getProperty("user.home") ?: "."
         val savedRoot = secure.get("vault_root_${vault.id}")
         val defaultRoot = File(home, "RsyncVaults/${vault.id}").absolutePath
-        val rootPath = savedRoot ?: defaultRoot
-        val root = File(rootPath).apply { mkdirs() }
-        val client = api ?: throw IllegalStateException("未登录")
+        val root = validateVaultRoot(vault.id, rootOverride ?: savedRoot ?: defaultRoot)
+        if (!root.isDirectory && !root.mkdirs() && !root.isDirectory) {
+            throw AppErrorException("err_folder_create_failed", root.path)
+        }
+        if (!root.canWrite()) {
+            throw AppErrorException("err_folder_not_writable", root.path)
+        }
+        engines.remove(vault.id)?.stop()
+        vaultKeys[vault.id] = vaultKey
+        val client = api ?: throw AppErrorException("err_not_logged_in")
         val database = db ?: openSyncDatabase(databasePath).also { db = it }
         val newEngine = SyncEngine(
             vaultId = vault.id,
@@ -353,27 +689,44 @@ class RsyncAppController(
             db = database,
             vaultKey = vaultKey,
             onEvent = { event ->
-                val tagged = "[" + vault.name + "] " + event
+                // Event list/status update immediately; the expensive
+                // full-table file-list reload is coalesced (200 ms) so a
+                // burst of sync events does not block the engine thread
+                // or recompose the whole tree per file.
+                val tagged = ("[" + vault.name + "] " + event).let { if (it.length > 240) it.take(237) + "..." else it }
+                val warning = when {
+                    event.startsWith("scan_delete_aborted") ->
+                        errorKey("err_warn_scan_delete", vault.name)
+                    event.startsWith("root_missing") ->
+                        errorKey("err_warn_root_missing", vault.name)
+                    event.startsWith("root_unreadable") ->
+                        errorKey("err_warn_root_unreadable", vault.name)
+                    else -> null
+                }
                 update { s ->
                     s.copy(
                         syncStatus = if (s.activeVaultId == vault.id) event else s.syncStatus,
                         syncStatuses = s.syncStatuses + (vault.id to event),
-                        events = (listOf(tagged) + s.events).take(50)
+                        events = (listOf(tagged) + s.events).take(50),
+                        error = warning ?: s.error
                     )
                 }
-                kotlinx.coroutines.runBlocking {
-                    try {
-                        val states = database.syncDao().statesForVault(vault.id)
-                        update { st ->
-                            st.copy(files = st.files.filterNot { it.vaultId == vault.id } +
-                                states.map { it.toEntry() }.sortedBy { it.path })
-                        }
-                    } catch (_: Exception) {
-                    }
-                }
+                scheduleFileListRefresh(vault.id, database)
             },
             onSessionRevoked = {
-                kotlinx.coroutines.runBlocking { logoutInternal() }
+                // Never block the WS/engine thread on the logout network
+                // call; run it on the controller scope, once at a time.
+                if (sessionRevokedHandling.compareAndSet(false, true)) {
+                    actionScope.launch {
+                        try {
+                            withContext(Dispatchers.IO) { logoutInternal() }
+                        } catch (_: CancellationException) {
+                        } catch (_: Exception) {
+                        } finally {
+                            sessionRevokedHandling.set(false)
+                        }
+                    }
+                }
             }
         )
         engines[vault.id] = newEngine
@@ -381,6 +734,7 @@ class RsyncAppController(
             val openVaults = (it.openVaults.filterNot { v -> v.id == vault.id } + vault)
             it.copy(
                 phase = AppPhase.SYNC,
+                selectedTab = if (navigateToSync) MainTab.SYNC else it.selectedTab,
                 selectedVault = vault,
                 activeVaultId = vault.id,
                 openVaults = openVaults,
@@ -393,15 +747,48 @@ class RsyncAppController(
             )
         }
         newEngine.start()
-        val states = database.syncDao().statesForVault(vault.id)
+        val states = database.syncDao().stateSummariesForVault(vault.id)
         update { s ->
             s.copy(files = s.files.filterNot { f -> f.vaultId == vault.id } +
                 states.map { it.toEntry() }.sortedBy { it.path })
         }
-        log("已开始同步: ${vault.name} -> ${root.absolutePath}")
+        log("已开始同步: ${vault.name}")
     }
 
-    private fun LocalSyncState.toEntry() = SyncFileEntry(
+    /**
+     * Coalesces file-list reloads per vault: at most one pending refresh,
+     * fired 200 ms after the first event of a burst. Events arriving while
+     * the query runs schedule one more pass, so the list still converges.
+     */
+    private fun scheduleFileListRefresh(vaultId: String, database: SyncDatabase) {
+        if (closed.get()) return
+        lateinit var job: Job
+        job = actionScope.launch {
+            delay(FILE_REFRESH_COALESCE_MS)
+            fileRefreshJobs.remove(vaultId, job)
+            try {
+                val states = withContext(Dispatchers.IO) {
+                    database.syncDao().stateSummariesForVault(vaultId)
+                }
+                update { st ->
+                    st.copy(
+                        files = st.files.filterNot { it.vaultId == vaultId } +
+                            states.map { it.toEntry() }.sortedBy { it.path }
+                    )
+                }
+            } catch (_: CancellationException) {
+            } catch (_: Exception) {
+            }
+        }
+        val existing = fileRefreshJobs.putIfAbsent(vaultId, job)
+        if (existing != null && existing.isActive) {
+            job.cancel()
+        } else if (existing != null) {
+            fileRefreshJobs[vaultId] = job
+        }
+    }
+
+    private fun com.rsync.shared.db.LocalSyncStateSummary.toEntry() = SyncFileEntry(
         fileId = fileId,
         vaultId = vaultId,
         path = path,
@@ -411,22 +798,114 @@ class RsyncAppController(
         updatedAt = updatedAt
     )
 
+
+    private fun canonicalPath(file: File): String {
+        val path = try {
+            file.canonicalFile.path
+        } catch (_: Exception) {
+            file.absoluteFile.normalize().path
+        }
+        // Windows paths are case-insensitive; compare folded there.
+        return if (platformName() == "windows") path.lowercase() else path
+    }
+
+    private fun isSameOrInside(path: String, ancestor: String): Boolean =
+        path == ancestor || path.startsWith(ancestor.trimEnd('/', '\\') + File.separator)
+
+    private fun overlaps(a: String, b: String): Boolean =
+        isSameOrInside(a, b) || isSameOrInside(b, a)
+
+    /**
+     * Validates a candidate sync root and returns its canonical [File].
+     * Rejects: blank/relative paths, existing non-directories, filesystem /
+     * home / system roots (and anything inside a system tree outside the
+     * user's home), the app's own data dir (~/.rsync), and any overlap or
+     * nesting with another vault's root (saved, in state, or its default).
+     * The vault's own current root is allowed (re-opening in place).
+     */
+    private suspend fun validateVaultRoot(vaultId: String, rawPath: String): File {
+        val trimmed = rawPath.trim()
+        if (trimmed.isEmpty()) throw AppErrorException("err_folder_empty")
+        val candidate = File(trimmed)
+        if (!candidate.isAbsolute) throw AppErrorException("err_folder_not_absolute", trimmed)
+        if (candidate.exists() && !candidate.isDirectory) {
+            throw AppErrorException("err_folder_not_directory", trimmed)
+        }
+        val root = File(canonicalPath(candidate))
+        val path = canonicalPath(root)
+        val home = File(System.getProperty("user.home") ?: ".")
+        val homePath = canonicalPath(home)
+        val appDataPath = canonicalPath(File(home, ".rsync"))
+        val parent = root.parentFile
+        if (parent == null || path == homePath || overlaps(path, appDataPath)) {
+            throw AppErrorException("err_folder_unsafe", root.path)
+        }
+        // Ancestors of home (/home, /Users, C:\\Users) would swallow every
+        // account on the machine; the home dir itself is rejected above.
+        if (isSameOrInside(homePath, path)) {
+            throw AppErrorException("err_folder_unsafe", root.path)
+        }
+        if (!isSameOrInside(path, homePath)) {
+            val systemRoots = listOf(
+                "/etc", "/usr", "/bin", "/sbin", "/var", "/boot", "/dev",
+                "/proc", "/sys", "/System", "/Library", "/private", "/opt",
+                "/data", "/system",
+                "c:\\windows", "c:\\program files", "c:\\program files (x86)",
+                "c:\\programdata", "c:\\users"
+            )
+            // Shared-storage roots themselves are unsafe, but a folder
+            // inside them (e.g. /storage/emulated/0/rsync) is a normal
+            // user choice on Android, so these are exact matches only.
+            val exactRoots = setOf("/storage/emulated/0", "/sdcard")
+            if (path in exactRoots || systemRoots.any { overlaps(path, it) }) {
+                throw AppErrorException("err_folder_unsafe", root.path)
+            }
+        }
+        // Overlap / nesting against every other vault's root: the one in
+        // state, the persisted one, and its default (a not-yet-opened vault
+        // will land on the default, so nesting under it is still a clash).
+        for (other in _state.value.vaults) {
+            if (other.id == vaultId) continue
+            val known = listOfNotNull(
+                _state.value.folderPaths[other.id],
+                secure.get("vault_root_${other.id}"),
+                File(home, "RsyncVaults/${other.id}").absolutePath
+            )
+            if (known.any { overlaps(path, canonicalPath(File(it))) }) {
+                throw AppErrorException("err_folder_overlaps_vault", other.name)
+            }
+        }
+        return root
+    }
+
     override suspend fun changeFolder(vaultId: String, newPath: String) {
-        val vault = _state.value.vaults.firstOrNull { it.id == vaultId } ?: return
-        // A vault unlocked earlier (key stored locally) can change its root without being open.
-        val key = vaultKeys[vaultId] ?: loadVaultKey(vaultId) ?: return
-        val path = newPath.trim()
-        if (path.isEmpty()) return
         runBusy {
-            secure.put("vault_root_" + vaultId, path)
-            update { it.copy(folderPaths = it.folderPaths + (vaultId to path)) }
-            openVaultInternal(vault, key)
+            val vault = _state.value.vaults.firstOrNull { it.id == vaultId }
+                ?: throw AppErrorException("err_vault_not_found")
+            // A vault unlocked earlier (key stored locally) can change its
+            // root without being open; without any key this is an error the
+            // user must see, not a silent no-op.
+            val key = vaultKeys[vaultId] ?: loadVaultKey(vaultId)
+                ?: throw AppErrorException("err_need_passphrase")
+            val root = validateVaultRoot(vaultId, newPath)
+            // Open on the new root first (staying on the current tab); only
+            // persist it once the engine actually started there, so a
+            // failed change never strands the vault on a bad path.
+            openVaultInternal(vault, key, rootOverride = root.path, navigateToSync = false)
+            secure.put("vault_root_" + vaultId, root.path)
+            update { it.copy(folderPaths = it.folderPaths + (vaultId to root.path)) }
         }
     }
 
     override fun stopVault(vaultId: String) {
-        engines.remove(vaultId)?.stop()
-        vaultKeys.remove(vaultId)
+        val wasOpen = engines.remove(vaultId)?.also { it.stop() } != null ||
+            _state.value.openVaults.any { it.id == vaultId }
+        vaultKeys.remove(vaultId)?.fill(0)
+        fileRefreshJobs.remove(vaultId)?.cancel()
+        if (!wasOpen) {
+            update { it.copy(error = errorKey("err_vault_not_open")) }
+            return
+        }
         update { s ->
             val open = s.openVaults.filterNot { it.id == vaultId }
             val nextActive = if (s.activeVaultId != vaultId) s.activeVaultId
@@ -436,31 +915,44 @@ class RsyncAppController(
                 openVaults = open,
                 activeVaultId = nextActive,
                 selectedVault = nextVault,
-                folderPath = nextActive?.let { id -> s.folderPaths[id] } ?: s.folderPath,
-                syncStatus = nextActive?.let { id -> s.syncStatuses[id] } ?: "stopped",
-                phase = if (open.isEmpty()) AppPhase.VAULTS else s.phase
+                // Drop the stopped vault's transient state; folderPaths is
+                // kept on purpose (its root is still its root).
+                files = s.files.filterNot { it.vaultId == vaultId },
+                syncStatuses = s.syncStatuses - vaultId,
+                folderPath = nextActive?.let { id -> s.folderPaths[id] } ?: "",
+                syncStatus = nextActive?.let { id -> s.syncStatuses[id] } ?: "",
+                phase = if (open.isEmpty()) AppPhase.VAULTS else s.phase,
+                selectedTab = if (open.isEmpty()) MainTab.SPACES else s.selectedTab
             )
         }
         log("已停止同步: " + vaultId)
     }
 
     override fun setActiveVault(vaultId: String) {
+        val vault = _state.value.openVaults.firstOrNull { it.id == vaultId }
+        if (vault == null) {
+            update { it.copy(error = errorKey("err_vault_not_open")) }
+            return
+        }
         update { s ->
-            if (s.activeVaultId == vaultId) return@update s
-            val vault = s.openVaults.firstOrNull { it.id == vaultId } ?: return@update s
             s.copy(
                 activeVaultId = vaultId,
                 selectedVault = vault,
+                selectedTab = MainTab.SYNC,
                 folderPath = s.folderPaths[vaultId] ?: s.folderPath,
                 syncStatus = s.syncStatuses[vaultId] ?: ""
             )
         }
     }
 
+    override fun selectTab(tab: MainTab) {
+        update { it.copy(selectedTab = tab) }
+    }
+
     override fun backToVaults() {
         // Engines keep running in the background; the vault list shows which ones
         // are syncing so the user can return to any of them.
-        update { it.copy(phase = AppPhase.VAULTS, selectedVault = null) }
+        update { it.copy(phase = AppPhase.VAULTS, selectedTab = MainTab.SPACES, selectedVault = null) }
     }
 
     override fun clearError() {
@@ -469,7 +961,7 @@ class RsyncAppController(
 
     override suspend fun purgeHistory(vault: VaultDto, mode: String, days: Int?, keepCount: Int?, dryRun: Boolean) {
         runBusy {
-            val client = api ?: throw IllegalStateException("未登录")
+            val client = api ?: throw AppErrorException("err_not_logged_in")
             val resp = client.purge(
                 vault.id,
                 PurgeRequest(mode = mode, days = days, keepCount = keepCount, dryRun = dryRun)
@@ -484,7 +976,7 @@ class RsyncAppController(
 
     override suspend fun updatePolicy(vault: VaultDto, retentionDays: Int, maxVersions: Int) {
         runBusy {
-            val client = api ?: throw IllegalStateException("未登录")
+            val client = api ?: throw AppErrorException("err_not_logged_in")
             client.patchVault(
                 vault.id,
                 PatchVaultRequest(retentionDays = retentionDays, maxVersions = maxVersions)
@@ -496,29 +988,53 @@ class RsyncAppController(
 
     override suspend fun deleteVault(vault: VaultDto) {
         runBusy {
-            val client = api ?: throw IllegalStateException("未登录")
+            val client = api ?: throw AppErrorException("err_not_logged_in")
             client.deleteVault(vault.id)
             engines.remove(vault.id)?.stop()
-            vaultKeys.remove(vault.id)
+            vaultKeys.remove(vault.id)?.fill(0)
+            fileRefreshJobs.remove(vault.id)?.cancel()
+            currentAccountScope()?.let { secure.remove("vault_key:$it:${vault.id}") }
             secure.remove("vault_key_" + vault.id)
             secure.remove("vault_root_${vault.id}")
             saveUnlockedVaultIds(loadUnlockedVaultIds() - vault.id)
+            // Clear every piece of per-vault state so nothing stale (files,
+            // status, folder, selection, its event lines) survives deletion.
+            update { s ->
+                val open = s.openVaults.filterNot { it.id == vault.id }
+                val nextActive = if (s.activeVaultId != vault.id) s.activeVaultId
+                                 else open.firstOrNull()?.id
+                s.copy(
+                    openVaults = open,
+                    activeVaultId = nextActive,
+                    selectedVault = nextActive?.let { id -> open.firstOrNull { it.id == id } },
+                    files = s.files.filterNot { it.vaultId == vault.id },
+                    syncStatuses = s.syncStatuses - vault.id,
+                    folderPaths = s.folderPaths - vault.id,
+                    folderPath = nextActive?.let { id -> s.folderPaths[id] } ?: "",
+                    syncStatus = nextActive?.let { id -> s.syncStatuses[id] } ?: "",
+                    events = s.events.filterNot { it.startsWith("[" + vault.name + "] ") },
+                    phase = if (open.isEmpty() && s.phase == AppPhase.SYNC) AppPhase.VAULTS else s.phase,
+                    selectedTab = if (open.isEmpty()) MainTab.SPACES else s.selectedTab
+                )
+            }
             refreshVaultsInternal(client)
             log("已删除 Vault: ${vault.name}")
         }
     }
 
-    override suspend fun loadSessions() {
-        runBusy {
-            val client = api ?: return@runBusy
+    override suspend fun loadSessions(silent: Boolean) {
+        if (silent && System.currentTimeMillis() - lastSessionsRefreshAtMs < SILENT_REFRESH_DEBOUNCE_MS) return
+        runBusy(silent = silent) {
+            val client = api ?: throw AppErrorException("err_not_logged_in")
             val sessions = client.listSessions()
+            lastSessionsRefreshAtMs = System.currentTimeMillis()
             update { it.copy(sessions = sessions) }
         }
     }
 
     override suspend fun revokeSession(sessionId: String) {
         runBusy {
-            val client = api ?: return@runBusy
+            val client = api ?: throw AppErrorException("err_not_logged_in")
             client.revokeSession(sessionId)
             update { it.copy(sessions = it.sessions.filterNot { s -> s.id == sessionId }) }
             log("已吊销设备会话 $sessionId")
@@ -526,9 +1042,13 @@ class RsyncAppController(
     }
 
     override suspend fun retryVault(vaultId: String) {
-        val vault = _state.value.vaults.firstOrNull { it.id == vaultId } ?: return
-        val key = vaultKeys[vaultId] ?: loadVaultKey(vaultId) ?: return
-        runBusy { openVaultInternal(vault, key) }
+        runBusy {
+            val vault = _state.value.vaults.firstOrNull { it.id == vaultId }
+                ?: throw AppErrorException("err_vault_not_found")
+            val key = vaultKeys[vaultId] ?: loadVaultKey(vaultId)
+                ?: throw AppErrorException("err_need_passphrase")
+            openVaultInternal(vault, key, navigateToSync = false)
+        }
     }
 
     override suspend fun logout() {
@@ -538,7 +1058,10 @@ class RsyncAppController(
     private suspend fun logoutInternal() {
         engines.values.forEach { it.stop() }
         engines.clear()
+        vaultKeys.values.forEach { it.fill(0) }
         vaultKeys.clear()
+        fileRefreshJobs.values.forEach { it.cancel() }
+        fileRefreshJobs.clear()
         val client = api
         if (client != null) {
             try {
@@ -546,10 +1069,18 @@ class RsyncAppController(
             } catch (_: Exception) {
             }
         }
-        clearTokensSync()
+        // Logout must not leave unlock material behind for the next
+        // account on this device: tokens, stored vault keys, the
+        // unlocked list and the remembered email all go.
+        clearPersistedTokens()
+        clearStoredVaultKeys(currentAccountScope(), loadUnlockedVaultIds())
+        secure.remove("email")
+        accountScope = null
         update {
             it.copy(
                 phase = AppPhase.AUTH,
+                selectedTab = MainTab.SPACES,
+                email = "",
                 vaults = emptyList(),
                 selectedVault = null,
                 openVaults = emptyList(),
@@ -561,64 +1092,151 @@ class RsyncAppController(
                 syncStatus = "",
                 syncStatuses = emptyMap(),
                 events = emptyList(),
-                unlockedVaultIds = emptySet()
+                unlockedVaultIds = emptySet(),
+                offline = false
             )
         }
     }
 
+    override suspend fun lockVaults() {
+        runBusy {
+            engines.values.forEach { it.stop() }
+            engines.clear()
+            vaultKeys.values.forEach { it.fill(0) }
+            vaultKeys.clear()
+            fileRefreshJobs.values.forEach { it.cancel() }
+            fileRefreshJobs.clear()
+            // Keep the login session; drop every locally stored vault key
+            // so reopening a space requires the master passphrase again.
+            clearStoredVaultKeys(currentAccountScope(), loadUnlockedVaultIds())
+            update {
+                it.copy(
+                    phase = AppPhase.VAULTS,
+                    selectedTab = MainTab.SPACES,
+                    selectedVault = null,
+                    openVaults = emptyList(),
+                    activeVaultId = null,
+                    folderPath = "",
+                    files = emptyList(),
+                    syncStatus = "",
+                    syncStatuses = emptyMap(),
+                    unlockedVaultIds = emptySet(),
+                    error = null
+                )
+            }
+            log("已锁定：本机保存的 Vault 密钥已清除，重新打开空间需输入主口令")
+        }
+    }
+
     override fun setLanguage(lang: String) {
-        update { it.copy(language = lang) }
-        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+        val normalized = lang.lowercase()
+        if (normalized != "zh" && normalized != "en") return
+        update { it.copy(language = normalized) }
+        // Serialized: rapid toggles land on disk in tap order, last wins.
+        languageScope.launch {
             try {
-                secure.put("language", lang)
-            } catch (_: Exception) {
+                secure.put("language", normalized)
+            } catch (e: Exception) {
+                log("保存语言设置失败: ${e::class.simpleName}")
             }
         }
     }
 
     override suspend fun renameVault(vault: VaultDto, newName: String) {
         val name = newName.trim()
-        if (name.isEmpty() || name == vault.name) return
+        if (name == vault.name) return
+        if (name.isEmpty()) {
+            update { it.copy(error = errorKey("err_name_empty")) }
+            return
+        }
         runBusy {
-            val client = api ?: throw IllegalStateException("未登录")
+            val client = api ?: throw AppErrorException("err_not_logged_in")
             client.patchVault(vault.id, PatchVaultRequest(name = name))
             refreshVaultsInternal(client)
             log("已重命名空间: " + vault.name + " -> " + name)
             // Restart the engine so events and the open list use the new name.
             if (engines.containsKey(vault.id)) {
-                val key = vaultKeys[vault.id] ?: loadVaultKey(vault.id) ?: return@runBusy
-                val updated = _state.value.vaults.firstOrNull { it.id == vault.id } ?: return@runBusy
-                openVaultInternal(updated, key)
+                val key = vaultKeys[vault.id] ?: loadVaultKey(vault.id)
+                    ?: throw AppErrorException("err_need_passphrase")
+                val updated = _state.value.vaults.firstOrNull { it.id == vault.id }
+                    ?: throw AppErrorException("err_vault_not_found")
+                openVaultInternal(updated, key, navigateToSync = false)
             }
         }
     }
 
-    // Actions run on a controller-owned scope so that UI composables leaving the
-    // composition (phase transitions cancel rememberCoroutineScope) cannot abort
-    // long-running work such as engine startup or token persistence.
-    private val actionScope = kotlinx.coroutines.CoroutineScope(
-        kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default
-    )
+    /** Maps an API failure to a localization key by status/code family. */
+    private fun apiErrorKey(e: ApiException): String = when {
+        e.code.contains("turnstile", ignoreCase = true) ||
+            e.code.contains("captcha", ignoreCase = true) -> "err_turnstile_failed"
+        e.status == 401 || e.status == 403 -> "err_auth_failed"
+        e.status == 404 -> "err_not_found"
+        e.status == 409 -> "err_conflict"
+        e.status == 429 -> "err_rate_limited"
+        e.status >= 500 -> "err_server"
+        e.status == 0 -> "err_network"
+        e.status == 400 || e.status == 422 -> "err_bad_request"
+        else -> "err_api"
+    }
 
-    private suspend fun runBusy(block: suspend () -> Unit) {
-        update { it.copy(busy = true, error = null) }
-        try {
-            actionScope.launch {
-                try {
-                    withContext(Dispatchers.IO) { block() }
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                    // Action-scope cancellation only happens on controller teardown.
-                } catch (e: ApiException) {
-                    update { it.copy(error = "${e.code}: ${e.message}") }
-                } catch (e: Exception) {
-                    update { it.copy(error = e.message ?: e::class.simpleName ?: "unknown error") }
-                } finally {
-                    update { it.copy(busy = false) }
+    /**
+     * Runs a foreground action on [actionScope]. [AppState.busyCount] is
+     * incremented/decremented per action (derived `busy`), so overlapping
+     * actions cannot clear each other's busy state. Silent actions
+     * (tab-switch refreshes) neither lock the UI nor surface errors.
+     */
+    private suspend fun runBusy(silent: Boolean = false, block: suspend () -> Unit) {
+        if (!silent) {
+            update { it.copy(busyCount = it.busyCount + 1, error = null) }
+        }
+        val job = actionScope.launch {
+            try {
+                withContext(Dispatchers.IO) { block() }
+            } catch (_: CancellationException) {
+                // Action-scope cancellation only happens on controller teardown.
+            } catch (e: AppErrorException) {
+                if (!silent) update { it.copy(error = errorKey(e.key, e.arg)) }
+            } catch (e: ApiException) {
+                if (!silent) update { it.copy(error = errorKey(apiErrorKey(e), e.code)) }
+            } catch (e: ServerUrlException) {
+                if (!silent) update {
+                    it.copy(
+                        error = if (e.code == ServerUrlError.HTTPS_REQUIRED)
+                            "server_url_https_required" else "server_url_invalid"
+                    )
                 }
-            }.join()
-        } catch (e: kotlinx.coroutines.CancellationException) {
+            } catch (e: CryptoException) {
+                // Wrong passphrase and a corrupted envelope are deliberately
+                // indistinguishable; say exactly that, nothing more.
+                if (!silent) update { it.copy(error = errorKey("err_unlock_failed")) }
+            } catch (e: SecureStoreException) {
+                if (!silent) update { it.copy(error = errorKey("err_secure_store")) }
+            } catch (e: Exception) {
+                if (!silent) {
+                    // Raw exception text is unlocalized and may carry server
+                    // / OS detail; log the type for diagnosis, show generic.
+                    log("操作失败: ${e::class.simpleName}")
+                    update { it.copy(error = errorKey("err_generic")) }
+                }
+            }
+        }
+        if (!silent) {
+            // Fires even if the job was cancelled before it started, so the
+            // count can never leak.
+            job.invokeOnCompletion {
+                update { it.copy(busyCount = (it.busyCount - 1).coerceAtLeast(0)) }
+            }
+        }
+        try {
+            job.join()
+        } catch (_: CancellationException) {
             // The caller (UI rememberCoroutineScope) died mid-action; the work keeps
             // running on actionScope, so swallow the join cancellation here.
         }
+    }
+
+    private companion object {
+        const val FILE_REFRESH_COALESCE_MS = 200L
+        const val SILENT_REFRESH_DEBOUNCE_MS = 5_000L
     }
 }

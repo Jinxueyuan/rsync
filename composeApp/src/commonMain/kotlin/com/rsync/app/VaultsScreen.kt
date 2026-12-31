@@ -21,9 +21,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CleaningServices
@@ -47,6 +47,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -57,6 +58,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -64,8 +68,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rsync.app.ui.AppCard
-import com.rsync.app.ui.AppTheme
 import com.rsync.app.ui.AppTextField
+import com.rsync.app.ui.AppTheme
 import com.rsync.app.ui.ConfirmDialog
 import com.rsync.app.ui.EmptyStateView
 import com.rsync.app.ui.SectionHeader
@@ -77,35 +81,60 @@ import com.rsync.app.ui.monoStyle
 import com.rsync.app.ui.relativeTime
 import com.rsync.shared.app.AppState
 import com.rsync.shared.app.RsyncController
+import com.rsync.shared.crypto.PassphrasePolicy
 import com.rsync.shared.protocol.VaultDto
 import kotlinx.coroutines.launch
 
 /** Spaces dashboard: quota meter, space creation and the per-space cards. */
 @Composable
-fun VaultsScreen(controller: RsyncController, state: AppState, onOpenSync: () -> Unit) {
+fun VaultsScreen(controller: RsyncController, state: AppState) {
     val scope = rememberCoroutineScope()
     var newName by remember { mutableStateOf("") }
     var newPassphrase by remember { mutableStateOf("") }
     var passphrases by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
-    LaunchedEffect(Unit) { controller.refreshVaults() }
+    val usage = remember(state.vaults) {
+        Triple(
+            state.vaults.sumOf { it.currentBytes },
+            state.vaults.sumOf { it.historyBytes },
+            state.vaults.sumOf { it.reclaimingBytes }
+        )
+    }
+    // Silent + debounced in the controller: tab switches must not lock the UI.
+    LaunchedEffect(Unit) { controller.refreshVaults(silent = true) }
+    // Prune passphrases of deleted vaults; clear everything on dispose so
+    // secrets never outlive this screen's composition.
+    LaunchedEffect(state.vaults.map { it.id }) {
+        val ids = state.vaults.map { it.id }.toSet()
+        passphrases = passphrases.filterKeys { it in ids }
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            newPassphrase = ""
+            passphrases = emptyMap()
+        }
+    }
 
-    Column(
-        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+    // Whole page is one LazyColumn (no nested scrolling): quota, create
+    // form, headers and vault cards are items of the same list.
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(AppTheme.spacing.lg)
     ) {
+      item(key = "quota") {
         AppCard {
             SectionHeader(title = t("total_capacity"))
             Spacer(Modifier.height(AppTheme.spacing.md))
             UsageMeter(
                 usedBytes = state.totalUsedBytes,
                 quotaBytes = state.quotaBytes,
-                currentBytes = state.vaults.sumOf { it.currentBytes },
-                historyBytes = state.vaults.sumOf { it.historyBytes },
-                reclaimingBytes = state.vaults.sumOf { it.reclaimingBytes },
+                currentBytes = usage.first,
+                historyBytes = usage.second,
+                reclaimingBytes = usage.third,
                 labels = Triple(t("current"), t("history"), t("reclaiming"))
             )
         }
-
+      }
+      item(key = "create") {
         AppCard {
             SectionHeader(title = t("create_new"), subtitle = t("envelope_note"))
             Spacer(Modifier.height(AppTheme.spacing.md))
@@ -137,9 +166,11 @@ fun VaultsScreen(controller: RsyncController, state: AppState, onOpenSync: () ->
                         )
                         Button(
                             onClick = {
+                                val submittedName = newName
+                                val submittedPassphrase = newPassphrase
+                                newPassphrase = ""
                                 scope.launch {
-                                    controller.createVault(newName, newPassphrase)
-                                    newPassphrase = ""
+                                    controller.createVault(submittedName, submittedPassphrase)
                                 }
                             },
                             enabled = !state.busy,
@@ -179,9 +210,11 @@ fun VaultsScreen(controller: RsyncController, state: AppState, onOpenSync: () ->
                         )
                         Button(
                             onClick = {
+                                val submittedName = newName
+                                val submittedPassphrase = newPassphrase
+                                newPassphrase = ""
                                 scope.launch {
-                                    controller.createVault(newName, newPassphrase)
-                                    newPassphrase = ""
+                                    controller.createVault(submittedName, submittedPassphrase)
                                 }
                             },
                             enabled = !state.busy,
@@ -199,8 +232,20 @@ fun VaultsScreen(controller: RsyncController, state: AppState, onOpenSync: () ->
                     }
                 }
             }
+            if (newPassphrase.isNotEmpty() &&
+                !PassphrasePolicy.assess(newPassphrase).acceptableForNew
+            ) {
+                Spacer(Modifier.height(AppTheme.spacing.sm))
+                Text(
+                    t("passphrase_weak_hint"),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppTheme.colors.danger
+                )
+            }
         }
 
+      }
+      item(key = "spaces-header") {
         SectionHeader(
             title = t("my_spaces"),
             action = {
@@ -212,7 +257,9 @@ fun VaultsScreen(controller: RsyncController, state: AppState, onOpenSync: () ->
             }
         )
 
+      }
         if (state.vaults.isEmpty()) {
+          item(key = "spaces-empty") {
             AppCard {
                 EmptyStateView(
                     icon = Icons.Rounded.Workspaces,
@@ -220,20 +267,24 @@ fun VaultsScreen(controller: RsyncController, state: AppState, onOpenSync: () ->
                     message = t("no_spaces")
                 )
             }
+          }
         }
 
-        state.vaults.forEach { vault ->
+        items(state.vaults, key = { it.id }) { vault ->
             VaultCard(
                 vault = vault,
                 state = state,
                 passphrase = passphrases[vault.id] ?: "",
-                onPassphraseChange = { passphrases = passphrases + (vault.id to it) },
-                controller = controller,
-                onOpenSync = onOpenSync
+                onPassphraseChange = { value ->
+                    passphrases = if (value.isEmpty()) passphrases - vault.id
+                                  else passphrases + (vault.id to value)
+                },
+                controller = controller
             )
         }
 
         if (state.audit.isNotEmpty()) {
+          item(key = "audit") {
             AppCard(contentPadding = PaddingValues(AppTheme.spacing.lg)) {
                 SectionHeader(title = t("audit"))
                 Spacer(Modifier.height(AppTheme.spacing.sm))
@@ -248,6 +299,7 @@ fun VaultsScreen(controller: RsyncController, state: AppState, onOpenSync: () ->
                     )
                 }
             }
+          }
         }
     }
 }
@@ -258,8 +310,7 @@ private fun VaultCard(
     state: AppState,
     passphrase: String,
     onPassphraseChange: (String) -> Unit,
-    controller: RsyncController,
-    onOpenSync: () -> Unit
+    controller: RsyncController
 ) {
     val scope = rememberCoroutineScope()
     var retention by remember(vault.id, vault.retentionDays) { mutableStateOf(vault.retentionDays.toString()) }
@@ -392,10 +443,11 @@ private fun VaultCard(
         if (unlocked || syncing) {
             Button(
                 onClick = {
+                    // Navigation is the controller's job and happens only
+                    // on success; a failed open stays on this tab.
                     scope.launch {
                         if (syncing) controller.setActiveVault(vault.id)
                         else controller.openWithStoredKey(vault)
-                        onOpenSync()
                     }
                 },
                 enabled = !state.busy,
@@ -430,10 +482,11 @@ private fun VaultCard(
                 )
                 Button(
                     onClick = {
+                        val submittedPassphrase = passphrase
+                        onPassphraseChange("")
                         scope.launch {
                             if (syncing) controller.setActiveVault(vault.id)
-                            else controller.unlockAndOpen(vault, passphrase)
-                            onOpenSync()
+                            else controller.unlockAndOpen(vault, submittedPassphrase)
                         }
                     },
                     enabled = !state.busy,
@@ -474,11 +527,13 @@ private fun VaultCard(
         }
 
         Spacer(Modifier.height(AppTheme.spacing.sm))
+        val advancedStateLabel = if (advanced) t("collapse") else t("expand")
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(MaterialTheme.shapes.small)
-                .clickable { advanced = !advanced }
+                .clickable(role = Role.Button) { advanced = !advanced }
+                .semantics { stateDescription = advancedStateLabel }
                 .padding(vertical = AppTheme.spacing.sm),
             verticalAlignment = Alignment.CenterVertically
         ) {

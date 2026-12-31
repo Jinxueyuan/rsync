@@ -10,7 +10,6 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,6 +25,8 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CloudSync
@@ -40,19 +41,23 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.rsync.app.ui.AppTheme
@@ -63,16 +68,28 @@ import com.rsync.app.ui.RsyncTheme
 import com.rsync.app.ui.hoverBackground
 import com.rsync.shared.app.AppPhase
 import com.rsync.shared.app.AppState
+import com.rsync.shared.app.MainTab
 import com.rsync.shared.app.RsyncController
 import com.rsync.shared.app.createAppController
 import com.rsync.shared.platformName
+import kotlinx.coroutines.launch
 
-private data class NavItem(val label: String, val icon: ImageVector)
+private data class NavItem(val tab: MainTab, val label: String, val icon: ImageVector)
 
 @Composable
-fun App() {
-    val controller = remember { createAppController() }
-    LaunchedEffect(Unit) { controller.initialize() }
+fun App(externalController: RsyncController? = null) {
+    val controller = externalController ?: remember { createAppController() }
+    // Activity recreation (config change not covered by configChanges)
+    // disposes this composition: tear the old controller down fully
+    // (engines, scopes, api, db) instead of leaking it, and let the new
+    // composition's controller initialize from persisted state.
+    // close() is idempotent, so the desktop window-close path may also
+    // call it. No lifecycle-runtime-compose dependency is available, so
+    // collectAsState (not collectAsStateWithLifecycle) is used.
+    DisposableEffect(controller) {
+        onDispose { controller.close() }
+    }
+    LaunchedEffect(controller) { controller.initialize() }
     val state by controller.state.collectAsState()
 
     RsyncTheme {
@@ -108,23 +125,47 @@ fun App() {
 /** Navigation shell: left rail on desktop, bottom bar on Android. */
 @Composable
 private fun MainShell(controller: RsyncController, state: AppState) {
-    val isDesktop = platformName() == "windows"
-    // Default to the Sync tab while a vault is open, otherwise show Spaces.
-    var tab by remember(state.phase) { mutableStateOf(if (state.phase == AppPhase.SYNC) 0 else 1) }
+    val isDesktop = platformName() != "android"
+    // Navigation's single source of truth is the controller state; the UI
+    // never keeps its own tab copy, so phase changes / failed actions
+    // cannot desync what is shown from what the controller selected.
+    val tab = state.selectedTab
+    // Android back: return to Spaces from any other tab; on Spaces the
+    // handler is disabled and the system default (exit) applies.
+    PlatformBackHandler(enabled = tab != MainTab.SPACES) {
+        controller.selectTab(MainTab.SPACES)
+    }
     val items = listOf(
-        NavItem(t("nav_sync"), Icons.Rounded.CloudSync),
-        NavItem(t("nav_spaces"), Icons.Rounded.Folder),
-        NavItem(t("nav_devices"), Icons.Rounded.Devices),
-        NavItem(t("nav_settings"), Icons.Rounded.Settings)
+        NavItem(MainTab.SYNC, t("nav_sync"), Icons.Rounded.CloudSync),
+        NavItem(MainTab.SPACES, t("nav_spaces"), Icons.Rounded.Folder),
+        NavItem(MainTab.DEVICES, t("nav_devices"), Icons.Rounded.Devices),
+        NavItem(MainTab.SETTINGS, t("nav_settings"), Icons.Rounded.Settings)
     )
 
     val content: @Composable (Modifier) -> Unit = { modifier ->
         Box(modifier) {
             Column(Modifier.fillMaxSize()) {
+                if (state.offline) {
+                    val scope = rememberCoroutineScope()
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(bottom = AppTheme.spacing.md),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            t("offline_banner"),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AppTheme.colors.warn,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { scope.launch { controller.initialize() } }) {
+                            Text(t("retry"), color = AppTheme.colors.accent)
+                        }
+                    }
+                }
                 ErrorBanner(
-                    message = state.error,
+                    message = localizedError(state.error),
                     onDismiss = { controller.clearError() },
-                    dismissLabel = t("cancel"),
+                    dismissLabel = t("dismiss"),
                     modifier = Modifier.padding(bottom = AppTheme.spacing.md)
                 )
                 AnimatedContent(
@@ -139,10 +180,10 @@ private fun MainShell(controller: RsyncController, state: AppState) {
                     label = "tab"
                 ) { current ->
                     when (current) {
-                        0 -> SyncScreen(controller, state, onOpenSpaces = { tab = 1 })
-                        1 -> VaultsScreen(controller, state, onOpenSync = { tab = 0 })
-                        2 -> SessionsScreen(controller, state)
-                        else -> SettingsScreen(controller, state)
+                        MainTab.SYNC -> SyncScreen(controller, state)
+                        MainTab.SPACES -> VaultsScreen(controller, state)
+                        MainTab.DEVICES -> SessionsScreen(controller, state)
+                        MainTab.SETTINGS -> SettingsScreen(controller, state)
                     }
                 }
             }
@@ -161,7 +202,7 @@ private fun MainShell(controller: RsyncController, state: AppState) {
             DesktopRail(
                 items = items,
                 selected = tab,
-                onSelect = { tab = it },
+                onSelect = { controller.selectTab(it) },
                 email = state.email,
                 modifier = Modifier.width(232.dp).fillMaxHeight()
             )
@@ -176,10 +217,10 @@ private fun MainShell(controller: RsyncController, state: AppState) {
                 containerColor = AppTheme.colors.surface,
                 tonalElevation = 0.dp
             ) {
-                items.forEachIndexed { index, item ->
+                items.forEach { item ->
                     NavigationBarItem(
-                        selected = tab == index,
-                        onClick = { tab = index },
+                        selected = tab == item.tab,
+                        onClick = { controller.selectTab(item.tab) },
                         icon = { Icon(item.icon, contentDescription = item.label, modifier = Modifier.size(22.dp)) },
                         label = { Text(item.label, style = MaterialTheme.typography.labelSmall) },
                         colors = NavigationBarItemDefaults.colors(
@@ -199,8 +240,8 @@ private fun MainShell(controller: RsyncController, state: AppState) {
 @Composable
 private fun DesktopRail(
     items: List<NavItem>,
-    selected: Int,
-    onSelect: (Int) -> Unit,
+    selected: MainTab,
+    onSelect: (MainTab) -> Unit,
     email: String,
     modifier: Modifier = Modifier
 ) {
@@ -225,12 +266,14 @@ private fun DesktopRail(
             }
         }
         Spacer(Modifier.height(AppTheme.spacing.lg))
-        items.forEachIndexed { index, item ->
-            RailItem(
-                item = item,
-                selected = selected == index,
-                onClick = { onSelect(index) }
-            )
+        Column(Modifier.selectableGroup()) {
+            items.forEach { item ->
+                RailItem(
+                    item = item,
+                    selected = selected == item.tab,
+                    onClick = { onSelect(item.tab) }
+                )
+            }
         }
         Spacer(Modifier.weight(1f))
         Text(
@@ -261,7 +304,8 @@ private fun RailItem(item: NavItem, selected: Boolean, onClick: () -> Unit) {
             .clip(shape)
             .hoverBackground(shape)
             .background(background, shape)
-            .clickable(onClick = onClick)
+            .selectable(selected = selected, role = Role.Tab, onClick = onClick)
+            .semantics { this.selected = selected }
             .padding(horizontal = AppTheme.spacing.md),
         verticalAlignment = Alignment.CenterVertically
     ) {

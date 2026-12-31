@@ -1,8 +1,8 @@
 plugins {
-    kotlin("multiplatform")
-    kotlin("plugin.serialization")
-    id("com.android.library")
-    id("com.google.devtools.ksp")
+    alias(libs.plugins.kotlin.multiplatform)
+    alias(libs.plugins.kotlin.serialization)
+    alias(libs.plugins.android.library)
+    alias(libs.plugins.ksp)
 }
 
 kotlin {
@@ -23,35 +23,34 @@ kotlin {
         }
         val commonMain by getting {
             dependencies {
-                implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
-                implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
-                implementation("io.ktor:ktor-client-core:3.4.5")
-                implementation("io.ktor:ktor-client-websockets:3.4.5")
-                implementation("io.ktor:ktor-client-content-negotiation:3.4.5")
-                implementation("io.ktor:ktor-serialization-kotlinx-json:3.4.5")
-                implementation("com.ionspin.kotlin:multiplatform-crypto-libsodium-bindings:0.9.6")
-                implementation("androidx.room:room-runtime:2.8.5")
-                implementation("androidx.sqlite:sqlite-bundled:2.7.1")
+                implementation(libs.kotlinx.coroutines.core)
+                implementation(libs.kotlinx.serialization.json)
+                implementation(libs.ktor.client.core)
+                implementation(libs.ktor.client.websockets)
+                implementation(libs.ktor.client.content.negotiation)
+                implementation(libs.ktor.serialization.kotlinx.json)
+                implementation(libs.libsodium.bindings)
+                implementation(libs.room.runtime)
+                implementation(libs.sqlite.bundled)
             }
         }
         val commonTest by getting {
             dependencies {
                 implementation(kotlin("test"))
-                implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
+                implementation(libs.kotlinx.coroutines.test)
             }
         }
         val androidMain by getting {
             dependsOn(jvmCommonMain)
             dependencies {
-                implementation("io.ktor:ktor-client-okhttp:3.4.5")
-                implementation("androidx.security:security-crypto:1.1.0")
+                implementation(libs.ktor.client.okhttp)
             }
         }
         val desktopMain by getting {
             dependsOn(jvmCommonMain)
             dependencies {
-                implementation("io.ktor:ktor-client-cio:3.4.5")
-                implementation("net.java.dev.jna:jna-platform:5.19.1")
+                implementation(libs.ktor.client.cio)
+                implementation(libs.jna.platform)
             }
         }
     }
@@ -70,8 +69,8 @@ android {
 }
 
 dependencies {
-    add("kspAndroid", "androidx.room:room-compiler:2.8.5")
-    add("kspDesktop", "androidx.room:room-compiler:2.8.5")
+    add("kspAndroid", libs.room.compiler)
+    add("kspDesktop", libs.room.compiler)
 }
 
 // Room only needs KSP for production source sets; skip KSP test tasks (KSP2 bug with custom source sets).

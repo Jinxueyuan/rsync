@@ -2,11 +2,17 @@ package com.rsync.shared.network
 
 import com.rsync.shared.apiJson
 import com.rsync.shared.createHttpClient
+import com.rsync.shared.nowMillis
 import com.rsync.shared.protocol.*
 import io.ktor.client.HttpClient
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
+import io.ktor.utils.io.ByteReadChannel
+import io.ktor.utils.io.cancel
+import io.ktor.utils.io.readAvailable
+import kotlin.concurrent.Volatile
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
@@ -29,7 +35,12 @@ data class StoredTokens(
      * drops tokens whose origin is missing or does not match its own.
      */
     val origin: String? = null
-)
+) {
+    override fun toString(): String =
+        "StoredTokens(accessToken=${if (accessToken == null) "null" else "***"}, " +
+            "refreshToken=${if (refreshToken == null) "null" else "***"}, " +
+            "sessionId=$sessionId, origin=$origin)"
+}
 
 enum class ServerUrlError {
     EMPTY,
@@ -355,19 +366,160 @@ private fun normalizeIpv6(input: String): String? {
     return sb.toString()
 }
 
+/**
+ * Response size caps. A blob is one encrypted chunk: 2 MiB plaintext +
+ * 41 bytes wire overhead (server MAX_CHUNK_BYTES is exactly that); the
+ * cap leaves 64 KiB of headroom for future overhead while still bounding
+ * memory. JSON responses (changes/dashboard/...) are far smaller than
+ * 16 MiB in practice; error bodies are truncated at 64 KiB.
+ */
+internal const val MAX_BLOB_RESPONSE_BYTES = 2 * 1024 * 1024 + 64 * 1024
+internal const val MAX_JSON_RESPONSE_BYTES = 16 * 1024 * 1024
+internal const val MAX_ERROR_RESPONSE_BYTES = 64 * 1024
+
+/** Percent-encodes one URL path segment (`/` -> %2F, `?`/`#`/space, ...). */
+internal fun encodePathSegment(value: String): String = value.encodeURLPathPart()
+
+/** Validates [value] as an ID, then percent-encodes it as a path segment. */
+private fun idSegment(name: String, value: String): String =
+    encodePathSegment(requireValidId(name, value))
+
+private fun hashSegment(value: String): String =
+    encodePathSegment(requireSha256Hex("hash", value))
+
+/**
+ * Reads [channel] fully but never buffers more than [limit] bytes.
+ * Oversize bodies are cancelled and rejected (or truncated when
+ * [truncate] is set, for error bodies) instead of OOMing the client.
+ */
+internal suspend fun readChannelLimited(
+    channel: ByteReadChannel,
+    limit: Int,
+    truncate: Boolean = false
+): ByteArray {
+    require(limit > 0) { "limit must be positive" }
+    val chunks = mutableListOf<ByteArray>()
+    var total = 0
+    val buffer = ByteArray(64 * 1024)
+    while (true) {
+        val read = channel.readAvailable(buffer, 0, buffer.size)
+        if (read < 0) break
+        if (read == 0) continue
+        if (total + read > limit) {
+            if (!truncate) {
+                channel.cancel()
+                throw ApiException(0, "response_too_large", "服务器响应超过大小上限 ($limit 字节)")
+            }
+            val take = limit - total
+            if (take > 0) chunks.add(buffer.copyOf(take))
+            total = limit
+            channel.cancel()
+            break
+        }
+        chunks.add(buffer.copyOf(read))
+        total += read
+    }
+    if (chunks.size == 1) return chunks[0]
+    val out = ByteArray(total)
+    var pos = 0
+    for (chunk in chunks) {
+        chunk.copyInto(out, pos)
+        pos += chunk.size
+    }
+    return out
+}
+
+private suspend fun HttpResponse.readBodyLimited(limit: Int, truncate: Boolean = false): ByteArray {
+    val declared = contentLength()
+    if (declared != null && declared > limit && !truncate) {
+        // Still cancel the body channel so the connection is not left
+        // with an unread oversize body.
+        try { bodyAsChannel().cancel() } catch (_: Exception) { }
+        throw ApiException(0, "response_too_large", "服务器响应超过大小上限 ($limit 字节)")
+    }
+    return readChannelLimited(bodyAsChannel(), limit, truncate)
+}
+
+/** Best-effort drain of a response body the caller does not need. */
+private suspend fun HttpResponse.discardBody() {
+    try {
+        readBodyLimited(MAX_ERROR_RESPONSE_BYTES, truncate = true)
+    } catch (_: Exception) {
+        // Ignored: the request already succeeded.
+    }
+}
+
+/**
+ * Maps a server error to a client-side (code, message) pair.
+ *
+ * The server's free-text `message` and `details` are never echoed into
+ * [ApiException]: they are untrusted input (a compromised/misconfigured
+ * server or MITM on a loopback dev setup could reflect tokens, paths or
+ * markup into UI/logs, and `details` carries path_hashes/blob hashes).
+ * Only a sanitized machine-readable code survives, with a fixed local
+ * message per known code and a generic one otherwise. Callers branch on
+ * [ApiException.code]/status, never on message text.
+ */
+internal fun mapServerError(status: Int, rawCode: String?): Pair<String, String> {
+    val code = rawCode?.takeIf { it.length in 1..64 && it.all { c -> c.isLetterOrDigit() || c == '_' || c == '-' } }
+        ?: "http_$status"
+    val message = when (code) {
+        "bad_request" -> "请求参数不合法"
+        "unauthorized" -> "登录已过期，请重新登录"
+        "session_revoked" -> "会话已被撤销，请重新登录"
+        "forbidden" -> "没有权限执行此操作"
+        "not_found" -> "请求的资源不存在"
+        "conflict" -> "与服务器状态冲突"
+        "stale_revision" -> "文件已被其他设备更新"
+        "path_conflict" -> "路径已被其他文件占用"
+        "missing_blobs" -> "服务器缺少引用的密文块"
+        "quota_exceeded" -> "存储配额不足"
+        "rate_limited" -> "请求过于频繁，请稍后再试"
+        "internal_error", "internal" -> "服务器内部错误"
+        else -> when (status) {
+            400 -> "请求参数不合法"
+            401 -> "登录已过期，请重新登录"
+            403 -> "没有权限执行此操作"
+            404 -> "请求的资源不存在"
+            409 -> "与服务器状态冲突"
+            413 -> "请求或存储配额超限"
+            429 -> "请求过于频繁，请稍后再试"
+            in 500..599 -> "服务器内部错误"
+            else -> "服务器返回错误"
+        }
+    }
+    return code to "$message (HTTP $status)"
+}
+
 private suspend fun HttpResponse.toError(): ApiException {
-    val text = try { bodyAsText() } catch (_: Exception) { "" }
+    val text = try {
+        readBodyLimited(MAX_ERROR_RESPONSE_BYTES, truncate = true).decodeToString()
+    } catch (_: Exception) { "" }
     val parsed = try {
         apiJson.decodeFromString(ErrorEnvelope.serializer(), text).error
     } catch (_: Exception) {
-        ErrorBody("http_${status.value}", text.take(300))
+        null
     }
-    return ApiException(status.value, parsed.code, parsed.message, parsed.details)
+    val (code, message) = mapServerError(status.value, parsed?.code)
+    // details intentionally dropped (see mapServerError).
+    return ApiException(status.value, code, message, details = null)
+}
+
+/** Like [toError], but a 401 here means bad credentials, not expiry. */
+private suspend fun HttpResponse.toAuthError(): ApiException {
+    val err = toError()
+    return if (err.status == 401) {
+        ApiException(err.status, err.code, "邮箱或密码不正确 (HTTP 401)")
+    } else {
+        err
+    }
 }
 
 class ApiClient(
     baseUrl: String,
-    val http: HttpClient = createHttpClient()
+    val http: HttpClient = createHttpClient(),
+    /** Injectable clock for token-expiry logic (tests). */
+    private val clock: () -> Long = { nowMillis() }
 ) {
     /** Validated/normalized base URL; construction rejects remote http etc. */
     val serverUrl: ValidatedServerUrl = validateServerBaseUrl(baseUrl)
@@ -379,6 +531,23 @@ class ApiClient(
         private set
     var onTokensChanged: ((StoredTokens) -> Unit)? = null
     private val refreshMutex = Mutex()
+
+    /**
+     * When the current access token expires (epoch millis), learned from
+     * `access_expires_in` at login/register/refresh. In-memory only: after
+     * a restart it is unknown (null) and the 401 path takes over, which is
+     * preferable to persisting a new field through every token store.
+     */
+    @Volatile
+    private var accessExpiresAtMillis: Long? = null
+
+    private fun noteAccessExpiry(expiresInSeconds: Long) {
+        // Clamp untrusted server values: a bogus huge lifetime must not
+        // disable proactive refresh forever, a non-positive one means
+        // "already expired" and triggers refresh on the next request.
+        val clamped = expiresInSeconds.coerceIn(0, MAX_ACCESS_LIFETIME_SECONDS)
+        accessExpiresAtMillis = clock() + clamped * 1000
+    }
 
     /**
      * Loads persisted tokens only if they were issued by this client's
@@ -395,10 +564,13 @@ class ApiClient(
             return
         }
         this.tokens = tokens.copy(origin = if (hasTokens) origin else null)
+        // Expiry of restored tokens is unknown; rely on the 401 path.
+        accessExpiresAtMillis = null
     }
 
     fun clearTokens() {
         tokens = StoredTokens(null, null, null)
+        accessExpiresAtMillis = null
         onTokensChanged?.invoke(tokens)
     }
 
@@ -452,19 +624,46 @@ class ApiClient(
         }
     }
 
+    /**
+     * Authenticated request with proactive + reactive token refresh.
+     *
+     * Proactive: if the access token is known to expire within
+     * [REFRESH_SKEW_MILLIS], refresh before sending instead of eating a
+     * 401 round-trip (and, for non-idempotent requests, a failure).
+     *
+     * Reactive (401 `unauthorized`): the current server rejects expired
+     * tokens in its auth layer before the handler runs, so resending is
+     * safe today — but the server has no idempotency-key support, so we
+     * do not rely on that for non-idempotent requests: only idempotent
+     * methods (GET/PUT/DELETE/PATCH; PUT here is content-addressed blob
+     * upload) and POSTs explicitly marked [idempotentPost] (read-only
+     * missing-blobs check, sync-token issuance) are resent after refresh.
+     * Other POSTs (create vault, commit, restore, purge) refresh the
+     * token so the caller's next attempt succeeds, then surface the 401
+     * instead of silently replaying a mutation.
+     */
     private suspend fun authorize(
         method: HttpMethod,
         path: String,
         body: String? = null,
         contentType: ContentType? = null,
-        rawBytes: ByteArray? = null
+        rawBytes: ByteArray? = null,
+        idempotentPost: Boolean = false
     ): HttpResponse {
+        refreshIfExpiringSoon()
         val usedToken = tokens.accessToken
         var resp = send(method, path, body, contentType, usedToken, rawBytes)
         if (resp.status == HttpStatusCode.Unauthorized) {
             val err = resp.toError()
             if (err.code == "unauthorized") {
                 refreshAccessToken(usedToken)
+                val retryable = idempotentPost || method in IDEMPOTENT_METHODS
+                if (!retryable) {
+                    throw ApiException(
+                        err.status, err.code,
+                        "登录状态已刷新，请重试 (HTTP ${err.status})"
+                    )
+                }
                 resp = send(method, path, body, contentType, tokens.accessToken, rawBytes)
             } else {
                 throw err
@@ -474,65 +673,94 @@ class ApiClient(
         return resp
     }
 
+    /**
+     * Refreshes ahead of expiry when the expiry is known. A failed
+     * proactive refresh is not fatal: the current token may still be
+     * valid (skew window / clock drift), so fall through and let the
+     * reactive 401 path retry the refresh if the server disagrees.
+     */
+    private suspend fun refreshIfExpiringSoon() {
+        val expiresAt = accessExpiresAtMillis ?: return
+        if (tokens.accessToken == null || tokens.refreshToken == null) return
+        if (clock() < expiresAt - REFRESH_SKEW_MILLIS) return
+        try {
+            refreshAccessToken(tokens.accessToken)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Reactive 401 handling in authorize() is the backstop.
+        }
+    }
+
     private suspend inline fun <reified T> decode(resp: HttpResponse): T {
-        val text = resp.bodyAsText()
+        val text = resp.readBodyLimited(MAX_JSON_RESPONSE_BYTES).decodeToString()
         return apiJson.decodeFromString<T>(text)
     }
 
+    /**
+     * Single-flight refresh shared by the 401 path, proactive expiry
+     * refresh and [forceRefresh]: concurrent callers coalesce onto one
+     * rotation instead of each rotating (which, with refresh-token
+     * rotation + reuse detection, could revoke the session).
+     *
+     * [failedToken] is the access token the caller found unusable (401)
+     * or expiring; if the stored token has already changed, another
+     * coroutine refreshed and this call is a no-op.
+     */
     private suspend fun refreshAccessToken(failedToken: String?) {
         refreshMutex.withLock {
-            // Another coroutine may already have refreshed the token.
             if (tokens.accessToken != null && tokens.accessToken != failedToken) return
-            requireTokenOrigin()
-            val refreshToken = tokens.refreshToken
-                ?: throw ApiException(401, "session_revoked", "missing refresh token")
-            val payload = apiJson.encodeToString(RefreshRequest(refreshToken))
-            val resp = send(
-                HttpMethod.Post, "/auth/refresh", payload,
-                ContentType.Application.Json, accessToken = null
-            )
-            if (!resp.status.isSuccess()) {
-                val err = resp.toError()
-                if (err.status == 401) clearTokens()
-                throw err
-            }
-            val refreshed: RefreshResponse = decode(resp)
-            updateTokens(
-                StoredTokens(
-                    accessToken = refreshed.accessToken,
-                    refreshToken = refreshed.refreshToken ?: refreshToken,
-                    sessionId = refreshed.sessionId
-                )
-            )
+            doRefreshLocked()
         }
     }
 
-    /** Forces a refresh-token rotation (used when WebSocket handshake returns 4401/4403). */
+    /**
+     * Forces a refresh-token rotation (used when WebSocket handshake
+     * returns 4401/4403). Concurrent calls coalesce: if the refresh
+     * token changed while waiting for the lock, another caller already
+     * rotated and the current tokens are returned without rotating again.
+     */
     suspend fun forceRefresh(): RefreshResponse {
+        val seenRefreshToken = tokens.refreshToken
         refreshMutex.withLock {
-            requireTokenOrigin()
-            val refreshToken = tokens.refreshToken
-                ?: throw ApiException(401, "session_revoked", "missing refresh token")
-            val payload = apiJson.encodeToString(RefreshRequest(refreshToken))
-            val resp = send(
-                HttpMethod.Post, "/auth/refresh", payload,
-                ContentType.Application.Json, accessToken = null
-            )
-            if (!resp.status.isSuccess()) {
-                val err = resp.toError()
-                if (err.status == 401) clearTokens()
-                throw err
-            }
-            val refreshed: RefreshResponse = decode(resp)
-            updateTokens(
-                StoredTokens(
-                    accessToken = refreshed.accessToken,
-                    refreshToken = refreshed.refreshToken ?: refreshToken,
-                    sessionId = refreshed.sessionId
+            if (seenRefreshToken != null && tokens.refreshToken != seenRefreshToken) {
+                return RefreshResponse(
+                    sessionId = tokens.sessionId ?: "",
+                    accessToken = tokens.accessToken,
+                    accessExpiresIn = accessExpiresAtMillis
+                        ?.let { ((it - clock()) / 1000).coerceAtLeast(0) } ?: 0,
+                    refreshToken = tokens.refreshToken
                 )
-            )
-            return refreshed
+            }
+            return doRefreshLocked()
         }
+    }
+
+    /** Performs the rotation. Caller must hold [refreshMutex]. */
+    private suspend fun doRefreshLocked(): RefreshResponse {
+        requireTokenOrigin()
+        val refreshToken = tokens.refreshToken
+            ?: throw ApiException(401, "session_revoked", "missing refresh token")
+        val payload = apiJson.encodeToString(RefreshRequest(refreshToken))
+        val resp = send(
+            HttpMethod.Post, "/auth/refresh", payload,
+            ContentType.Application.Json, accessToken = null
+        )
+        if (!resp.status.isSuccess()) {
+            val err = resp.toError()
+            if (err.status == 401) clearTokens()
+            throw err
+        }
+        val refreshed: RefreshResponse = decode(resp)
+        updateTokens(
+            StoredTokens(
+                accessToken = refreshed.accessToken,
+                refreshToken = refreshed.refreshToken ?: refreshToken,
+                sessionId = refreshed.sessionId
+            )
+        )
+        noteAccessExpiry(refreshed.accessExpiresIn)
+        return refreshed
     }
 
     // -----------------------------------------------------------------------
@@ -552,9 +780,10 @@ class ApiClient(
             apiJson.encodeToString(AuthRequest(email, password, turnstileToken, deviceId, deviceName, platform)),
             ContentType.Application.Json, accessToken = null
         )
-        if (!resp.status.isSuccess()) throw resp.toError()
+        if (!resp.status.isSuccess()) throw resp.toAuthError()
         val auth: AuthResponse = decode(resp)
         updateTokens(StoredTokens(auth.accessToken, auth.refreshToken, auth.sessionId))
+        noteAccessExpiry(auth.accessExpiresIn)
         return auth
     }
 
@@ -571,9 +800,10 @@ class ApiClient(
             apiJson.encodeToString(AuthRequest(email, password, turnstileToken, deviceId, deviceName, platform)),
             ContentType.Application.Json, accessToken = null
         )
-        if (!resp.status.isSuccess()) throw resp.toError()
+        if (!resp.status.isSuccess()) throw resp.toAuthError()
         val auth: AuthResponse = decode(resp)
         updateTokens(StoredTokens(auth.accessToken, auth.refreshToken, auth.sessionId))
+        noteAccessExpiry(auth.accessExpiresIn)
         return auth
     }
 
@@ -597,7 +827,10 @@ class ApiClient(
     }
 
     @kotlinx.serialization.Serializable
-    private data class LogoutBody(val refreshToken: String? = null)
+    private data class LogoutBody(val refreshToken: String? = null) {
+        override fun toString(): String =
+            "LogoutBody(refreshToken=${if (refreshToken == null) "null" else "***"})"
+    }
 
     suspend fun listSessions(): List<SessionDto> {
         val resp = authorize(HttpMethod.Get, "/auth/sessions")
@@ -605,7 +838,8 @@ class ApiClient(
     }
 
     suspend fun revokeSession(sessionId: String) {
-        authorize(HttpMethod.Delete, "/auth/sessions/$sessionId")
+        authorize(HttpMethod.Delete, "/auth/sessions/${idSegment("sessionId", sessionId)}")
+            .discardBody()
     }
 
     // -----------------------------------------------------------------------
@@ -626,27 +860,41 @@ class ApiClient(
     }
 
     suspend fun getKeyEnvelope(vaultId: String): KeyEnvelopeResponse {
-        val resp = authorize(HttpMethod.Get, "/vaults/$vaultId/key-envelope")
-        return decode(resp)
+        val resp = authorize(HttpMethod.Get, "/vaults/${idSegment("vaultId", vaultId)}/key-envelope")
+        val envelope: KeyEnvelopeResponse = decode(resp)
+        // Never hand the caller an envelope the server claims belongs to a
+        // different vault than the one requested.
+        if (envelope.vaultId != vaultId) {
+            throw ApiException(0, "vault_id_mismatch", "服务器返回的密钥信封与请求的空间不匹配")
+        }
+        return envelope
     }
 
     suspend fun patchVault(vaultId: String, request: PatchVaultRequest): VaultDto {
         val resp = authorize(
-            HttpMethod.Patch, "/vaults/$vaultId",
+            HttpMethod.Patch, "/vaults/${idSegment("vaultId", vaultId)}",
             apiJson.encodeToString(request), ContentType.Application.Json
         )
-        return decode(resp)
+        val vault: VaultDto = decode(resp)
+        if (vault.id != vaultId) {
+            throw ApiException(0, "vault_id_mismatch", "服务器返回的空间与请求的不匹配")
+        }
+        return vault
     }
 
     suspend fun deleteVault(vaultId: String) {
-        authorize(HttpMethod.Delete, "/vaults/$vaultId")
+        authorize(HttpMethod.Delete, "/vaults/${idSegment("vaultId", vaultId)}").discardBody()
     }
 
     suspend fun createSyncToken(vaultId: String): SyncTokenResponse {
         val resp = authorize(
-            HttpMethod.Post, "/vaults/$vaultId/sync-token", "{}", ContentType.Application.Json
+            HttpMethod.Post, "/vaults/${idSegment("vaultId", vaultId)}/sync-token", "{}",
+            ContentType.Application.Json, idempotentPost = true
         )
         val token: SyncTokenResponse = decode(resp)
+        if (token.vaultId != vaultId) {
+            throw ApiException(0, "vault_id_mismatch", "服务器返回的同步令牌与请求的空间不匹配")
+        }
         // The wsUrl is server-issued but still untrusted input: refuse plain
         // ws to a remote host and any endpoint that is not this server's own
         // WebSocket counterpart before the sync token is handed to WsClient.
@@ -663,50 +911,89 @@ class ApiClient(
     // -----------------------------------------------------------------------
 
     suspend fun missingBlobs(vaultId: String, hashes: List<String>): List<String> {
-        val resp = authorize(
-            HttpMethod.Post, "/vaults/$vaultId/blobs/missing",
-            apiJson.encodeToString(MissingBlobsRequest(hashes)), ContentType.Application.Json
-        )
-        return decode<MissingBlobsResponse>(resp).missing
+        val segment = idSegment("vaultId", vaultId)
+        hashes.forEach { requireSha256Hex("hash", it) }
+        if (hashes.isEmpty()) return emptyList()
+        val requested = hashes.toSet()
+        val missing = mutableListOf<String>()
+        // The server accepts at most 200 hashes per request.
+        for (batch in hashes.chunked(200)) {
+            val resp = authorize(
+                HttpMethod.Post, "/vaults/$segment/blobs/missing",
+                apiJson.encodeToString(MissingBlobsRequest(batch)), ContentType.Application.Json,
+                idempotentPost = true
+            )
+            val result = decode<MissingBlobsResponse>(resp).missing
+            // Only trust hashes we actually asked about, in valid format.
+            for (hash in result) {
+                if (!isSha256Hex(hash) || hash !in requested) {
+                    throw ApiException(0, "invalid_response", "服务器返回了未请求的 blob hash")
+                }
+            }
+            missing.addAll(result)
+        }
+        return missing
     }
 
     suspend fun uploadBlob(vaultId: String, hash: String, bytes: ByteArray) {
+        val path = "/vaults/${idSegment("vaultId", vaultId)}/blobs/${hashSegment(hash)}"
+        require(bytes.isNotEmpty()) { "blob must not be empty" }
+        require(bytes.size <= MAX_BLOB_RESPONSE_BYTES) { "blob exceeds maximum chunk size" }
         authorize(
-            HttpMethod.Put, "/vaults/$vaultId/blobs/$hash",
+            HttpMethod.Put, path,
             contentType = ContentType.Application.OctetStream, rawBytes = bytes
-        )
+        ).discardBody()
     }
 
     suspend fun downloadBlob(vaultId: String, hash: String): ByteArray {
-        val resp = authorize(HttpMethod.Get, "/vaults/$vaultId/blobs/$hash")
-        return resp.readBytes()
+        val path = "/vaults/${idSegment("vaultId", vaultId)}/blobs/${hashSegment(hash)}"
+        val resp = authorize(HttpMethod.Get, path)
+        return resp.readBodyLimited(MAX_BLOB_RESPONSE_BYTES)
     }
 
     suspend fun commit(vaultId: String, request: CommitRequest): CommitResponse {
+        for (mutation in request.mutations) {
+            requireValidId("fileId", mutation.fileId)
+            mutation.pathHash?.let { requireSha256Hex("pathHash", it) }
+            mutation.chunks?.forEach { requireSha256Hex("chunk hash", it) }
+        }
         val resp = authorize(
-            HttpMethod.Post, "/vaults/$vaultId/commits",
+            HttpMethod.Post, "/vaults/${idSegment("vaultId", vaultId)}/commits",
             apiJson.encodeToString(request), ContentType.Application.Json
         )
         return decode(resp)
     }
 
     suspend fun changes(vaultId: String, afterCursor: Long, limit: Int = 100): ChangesResponse {
-        val resp = authorize(HttpMethod.Get, "/vaults/$vaultId/changes?after_cursor=$afterCursor&limit=$limit")
+        require(afterCursor >= 0) { "afterCursor must be >= 0" }
+        require(limit in 1..1000) { "limit out of range" }
+        val resp = authorize(
+            HttpMethod.Get,
+            "/vaults/${idSegment("vaultId", vaultId)}/changes?after_cursor=$afterCursor&limit=$limit"
+        )
         return decode(resp)
     }
 
     suspend fun versions(vaultId: String, fileId: String, beforeRevision: Long? = null, limit: Int = 20): VersionsResponse {
+        require(limit in 1..1000) { "limit out of range" }
+        require(beforeRevision == null || beforeRevision >= 0) { "beforeRevision must be >= 0" }
         val query = buildString {
-            append("/vaults/$vaultId/files/$fileId/versions?limit=$limit")
+            append("/vaults/${idSegment("vaultId", vaultId)}/files/${idSegment("fileId", fileId)}/versions?limit=$limit")
             if (beforeRevision != null) append("&before_revision=$beforeRevision")
         }
         val resp = authorize(HttpMethod.Get, query)
-        return decode(resp)
+        val versions: VersionsResponse = decode(resp)
+        if (versions.fileId != fileId) {
+            throw ApiException(0, "file_id_mismatch", "服务器返回的版本列表与请求的文件不匹配")
+        }
+        return versions
     }
 
     suspend fun deleted(vaultId: String, beforeDeletedAt: Long? = null, limit: Int = 50): DeletedResponse {
+        require(limit in 1..1000) { "limit out of range" }
+        require(beforeDeletedAt == null || beforeDeletedAt >= 0) { "beforeDeletedAt must be >= 0" }
         val query = buildString {
-            append("/vaults/$vaultId/deleted?limit=$limit")
+            append("/vaults/${idSegment("vaultId", vaultId)}/deleted?limit=$limit")
             if (beforeDeletedAt != null) append("&before_deleted_at=$beforeDeletedAt")
         }
         val resp = authorize(HttpMethod.Get, query)
@@ -714,27 +1001,45 @@ class ApiClient(
     }
 
     suspend fun restore(vaultId: String, fileId: String, request: RestoreRequest): RestoreResponse {
+        requireValidId("targetVersionId", request.targetVersionId)
+        request.overridePathHash?.let { requireSha256Hex("overridePathHash", it) }
         val resp = authorize(
-            HttpMethod.Post, "/vaults/$vaultId/files/$fileId/restore",
+            HttpMethod.Post,
+            "/vaults/${idSegment("vaultId", vaultId)}/files/${idSegment("fileId", fileId)}/restore",
             apiJson.encodeToString(request), ContentType.Application.Json
         )
         return decode(resp)
     }
 
     suspend fun purge(vaultId: String, request: PurgeRequest): PurgeResponse {
+        request.fileId?.let { requireValidId("fileId", it) }
+        request.versionIds?.forEach { requireValidId("versionId", it) }
         val resp = authorize(
-            HttpMethod.Post, "/vaults/$vaultId/history/purge",
+            HttpMethod.Post, "/vaults/${idSegment("vaultId", vaultId)}/history/purge",
             apiJson.encodeToString(request), ContentType.Application.Json
         )
         return decode(resp)
     }
 
     suspend fun purgeStatus(vaultId: String): PurgeStatusResponse {
-        val resp = authorize(HttpMethod.Get, "/vaults/$vaultId/history/purge-status")
+        val resp = authorize(HttpMethod.Get, "/vaults/${idSegment("vaultId", vaultId)}/history/purge-status")
         return decode(resp)
     }
 
     fun close() {
         http.close()
+    }
+
+    companion object {
+        /** Refresh this long before the access token actually expires. */
+        const val REFRESH_SKEW_MILLIS = 60_000L
+
+        /** Upper bound accepted for a server-claimed access-token lifetime. */
+        const val MAX_ACCESS_LIFETIME_SECONDS = 24 * 60 * 60L
+
+        private val IDEMPOTENT_METHODS = setOf(
+            HttpMethod.Get, HttpMethod.Head, HttpMethod.Put,
+            HttpMethod.Delete, HttpMethod.Patch
+        )
     }
 }

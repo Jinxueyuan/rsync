@@ -10,30 +10,68 @@ import java.nio.file.Path
 import java.nio.file.StandardWatchEventKinds
 import java.nio.file.WatchKey
 import java.nio.file.WatchService
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /**
  * Recursive directory watcher with 400ms debounce.
  *
- * Uses java.nio WatchService on Desktop, plus a 1.5s reconcile scan to close
- * mkdir-then-write races and platform-specific event gaps. When WatchService is
- * unavailable (some Android runtimes) it falls back to 500ms polling.
+ * Uses java.nio WatchService on Desktop. A full-tree reconcile scan is
+ * only a safety net for lost events, so it runs at low frequency
+ * ([reconcileIntervalMs], default 45s) instead of every 1.5s; it is
+ * triggered immediately on OVERFLOW (events were dropped), when a
+ * watched directory disappears (key invalid), and new directories are
+ * walked/registered as soon as they appear. The engine's startup scan
+ * covers the initial state, so no reconcile is needed at start.
+ * When WatchService is unavailable (some Android runtimes) it falls
+ * back to polling the tree every [pollIntervalMs].
+ *
+ * Change notifications are delivered on a single dedicated thread with
+ * path merging: bursts that arrive while [onChanges] is still running
+ * are coalesced into one follow-up call with the union of paths,
+ * instead of spawning a thread per batch.
+ *
+ * Directory semantics: creating/renaming-in a directory reports the
+ * files under it; deleting/moving-out a directory reports the
+ * directory path itself (the engine enumerates tracked files under it
+ * and deletes them individually). Empty directories produce no
+ * events and are not synced. Symlinks are never followed or reported:
+ * a symlinked directory is not registered/descended and a symlinked
+ * file is skipped (the engine enforces the same policy).
  */
 class FolderWatcher(
     private val rootDir: File,
     private val debounceMs: Long = 400,
+    private val reconcileIntervalMs: Long = 45_000,
+    private val pollIntervalMs: Long = 1_000,
     private val onChanges: suspend (Set<String>) -> Unit
 ) {
     private var watchService: WatchService? = null
+
+    @Volatile
     private var running = false
     private var thread: Thread? = null
     private val pending = linkedSetOf<String>()
+    private var firstEventAt = 0L
     private var lastEventAt = 0L
     private val pollSnapshot = mutableMapOf<String, Pair<Long, Long>>()
+
+    // Single-thread emit queue with path merging. queuedPaths accumulates
+    // while a delivery is in flight; emitScheduled (guarded by emitLock)
+    // ensures at most one drain task is queued/running at a time.
+    private var emitExecutor = newEmitExecutor()
+
+    private fun newEmitExecutor() = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "rsync-folder-watcher-emit").apply { isDaemon = true }
+    }
+    private val emitLock = Any()
+    private val queuedPaths = linkedSetOf<String>()
+    private var emitScheduled = false
 
     fun start() {
         if (running) return
         running = true
+        if (emitExecutor.isShutdown) emitExecutor = newEmitExecutor()
         rootDir.mkdirs()
         thread = Thread({ runLoop() }, "rsync-folder-watcher").apply {
             isDaemon = true
@@ -49,6 +87,7 @@ class FolderWatcher(
         }
         thread?.interrupt()
         thread = null
+        emitExecutor.shutdownNow()
     }
 
     private fun runLoop() {
@@ -65,6 +104,7 @@ class FolderWatcher(
         val reconcileSnapshot = mutableMapOf<String, Pair<Long, Long>>()
         collectSnapshot(reconcileSnapshot)
         var lastReconcile = nowMillis()
+        var reconcileNow = false
         try {
             while (running) {
                 val key: WatchKey? = service.poll(100, TimeUnit.MILLISECONDS)
@@ -73,30 +113,47 @@ class FolderWatcher(
                     if (dir != null) {
                         for (event in key.pollEvents()) {
                             val kind = event.kind()
-                            if (kind == StandardWatchEventKinds.OVERFLOW) continue
+                            if (kind == StandardWatchEventKinds.OVERFLOW) {
+                                // Events were dropped; only a full
+                                // reconcile can tell what changed.
+                                reconcileNow = true
+                                continue
+                            }
                             val rel = event.context() as? Path ?: continue
                             val child = dir.resolve(rel).toFile()
+                            if (Files.isSymbolicLink(child.toPath())) continue
                             if (child.isDirectory) {
                                 if (kind == StandardWatchEventKinds.ENTRY_CREATE) {
                                     try {
                                         registerRecursive(child.toPath(), service)
+                                        // mkdir-then-write race: files may
+                                        // already exist inside before the
+                                        // watch was registered.
                                         Files.walk(child.toPath()).use { stream ->
-                                            stream.filter { Files.isRegularFile(it) }.forEach { file ->
+                                            stream.filter {
+                                                Files.isRegularFile(it) && !Files.isSymbolicLink(it)
+                                            }.forEach { file ->
                                                 normalizeRel(file.toFile())?.let { addPending(it) }
                                             }
                                         }
                                     } catch (_: Throwable) {
+                                        reconcileNow = true
                                     }
                                 }
                                 continue
                             }
                             normalizeRel(child)?.let { addPending(it) }
                         }
-                        key.reset()
+                        if (!key.reset()) {
+                            // Watched directory deleted/inaccessible:
+                            // reconcile to surface the deletions.
+                            reconcileNow = true
+                        }
                     }
                 }
                 val now = nowMillis()
-                if (now - lastReconcile >= 1500) {
+                if (reconcileNow || now - lastReconcile >= reconcileIntervalMs) {
+                    reconcileNow = false
                     lastReconcile = now
                     val next = mutableMapOf<String, Pair<Long, Long>>()
                     collectSnapshot(next)
@@ -128,6 +185,7 @@ class FolderWatcher(
 
     private fun addPending(path: String, now: Long = nowMillis()) {
         synchronized(pending) {
+            if (pending.isEmpty()) firstEventAt = now
             pending.add(path)
             lastEventAt = now
         }
@@ -135,7 +193,7 @@ class FolderWatcher(
 
     private fun registerRecursive(dir: Path, service: WatchService) {
         Files.walk(dir).use { stream ->
-            stream.filter { Files.isDirectory(it) }.forEach { path ->
+            stream.filter { Files.isDirectory(it) && !Files.isSymbolicLink(it) }.forEach { path ->
                 path.register(
                     service,
                     StandardWatchEventKinds.ENTRY_CREATE,
@@ -150,7 +208,12 @@ class FolderWatcher(
         val now = nowMillis()
         val toEmit: Set<String>
         synchronized(pending) {
-            if (pending.isEmpty() || now - lastEventAt < debounceMs) return
+            if (pending.isEmpty()) return
+            // Debounce quiet period, but cap the wait so a continuously
+            // written file still syncs periodically.
+            val quiet = now - lastEventAt >= debounceMs
+            val maxWaitExceeded = now - firstEventAt >= MAX_DEBOUNCE_WAIT_MS
+            if (!quiet && !maxWaitExceeded) return
             toEmit = pending.toSet()
             pending.clear()
         }
@@ -162,7 +225,7 @@ class FolderWatcher(
             pollSnapshot.clear()
             collectSnapshot(pollSnapshot)
             while (running) {
-                Thread.sleep(500)
+                Thread.sleep(pollIntervalMs)
                 val next = mutableMapOf<String, Pair<Long, Long>>()
                 collectSnapshot(next)
                 val changed = mutableSetOf<String>()
@@ -182,8 +245,10 @@ class FolderWatcher(
 
     private fun collectSnapshot(out: MutableMap<String, Pair<Long, Long>>) {
         if (!rootDir.exists()) return
-        rootDir.walkTopDown().forEach { file ->
-            if (file.isFile) {
+        rootDir.walkTopDown()
+            .onEnter { it == rootDir || !Files.isSymbolicLink(it.toPath()) }
+            .forEach { file ->
+            if (file.isFile && !Files.isSymbolicLink(file.toPath())) {
                 val rel = file.relativeTo(rootDir).path.replace('\\', '/')
                 if (!rel.startsWith(".sync-tmp/") && !rel.startsWith(".rsync-state/")) {
                     out[rel] = file.lastModified() to file.length()
@@ -192,15 +257,47 @@ class FolderWatcher(
         }
     }
 
+    /**
+     * Queues [paths] for delivery on the single emit thread. Paths that
+     * arrive while a delivery is running are merged into the next batch.
+     */
     private fun emit(paths: Set<String>) {
-        Thread {
+        synchronized(emitLock) {
+            queuedPaths.addAll(paths)
+            if (emitScheduled) return
+            emitScheduled = true
+        }
+        try {
+            emitExecutor.execute { drainEmitQueue() }
+        } catch (_: Throwable) {
+            // Executor shut down (stop() raced us): drop the batch; the
+            // next engine start rescans the tree.
+            synchronized(emitLock) {
+                emitScheduled = false
+                queuedPaths.clear()
+            }
+        }
+    }
+
+    private fun drainEmitQueue() {
+        while (true) {
+            val batch: Set<String>
+            synchronized(emitLock) {
+                if (queuedPaths.isEmpty()) {
+                    emitScheduled = false
+                    return
+                }
+                batch = queuedPaths.toSet()
+                queuedPaths.clear()
+            }
             try {
-                runBlocking { onChanges(paths) }
+                runBlocking { onChanges(batch) }
             } catch (_: Throwable) {
             }
-        }.apply {
-            isDaemon = true
-            start()
         }
+    }
+
+    private companion object {
+        const val MAX_DEBOUNCE_WAIT_MS = 5_000L
     }
 }

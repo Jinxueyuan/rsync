@@ -40,3 +40,31 @@ fun sha256Hex(text: String): String = sha256Hex(text.encodeToByteArray())
 
 fun base64UrlDecode(text: String): ByteArray = Base64Url.decode(text)
 fun base64UrlEncode(data: ByteArray): String = Base64Url.encode(data)
+
+/**
+ * Basic ID format check for values interpolated into URL paths
+ * (vaultId / fileId / sessionId / ...). Real IDs are `<prefix>_<ULID>`
+ * (e.g. `vlt_01J...`, `fil_...`, `ses_...`); this deliberately accepts
+ * the wider `[A-Za-z0-9_-]{1,128}` set so test doubles and future ID
+ * schemes keep working, while rejecting anything that could alter the
+ * request path: `/`, `..`, `?`, `#`, `%`, whitespace and control chars.
+ * Callers must still percent-encode the segment (defense in depth).
+ */
+fun isValidId(value: String): Boolean =
+    value.length in 1..128 && value.all {
+        it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '_' || it == '-'
+    }
+
+fun requireValidId(name: String, value: String): String {
+    require(isValidId(value)) { "invalid $name format" }
+    return value
+}
+
+/** Lower-case 64-char SHA-256 hex, exactly as the server requires. */
+fun isSha256Hex(value: String): Boolean =
+    value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' }
+
+fun requireSha256Hex(name: String, value: String): String {
+    require(isSha256Hex(value)) { "invalid $name: expected lower-case sha256 hex" }
+    return value
+}

@@ -24,7 +24,10 @@ object L10n {
         "email" to "邮箱",
         "password" to "登录密码（至少 12 位）",
         "device_name" to "设备名称",
-        "turnstile" to "Turnstile Token（本地开发可留空）",
+        "turnstile" to "Turnstile Token（必填）",
+        "turnstile_hint" to "请填写服务端 Turnstile 验证 Token，留空无法登录或注册。",
+        "offline_banner" to "当前离线：无法连接服务器，登录状态已保留。",
+        "retry" to "重试连接",
         "login" to "登录",
         "register" to "注册",
         "auth_note" to "账号密码仅用于服务端认证；文件内容、路径与密钥始终在本机加密后上传。",
@@ -37,6 +40,7 @@ object L10n {
         "my_spaces" to "我的空间",
         "create_new" to "新建加密空间",
         "envelope_note" to "VaultKey 与密钥信封在本地生成，服务端只保存密文信封。主口令丢失后无法找回，请妥善备份。",
+        "passphrase_weak_hint" to "主口令偏弱：建议至少 12 位、不要与账号密码相同，离线猜测会先试常见口令。",
         "space_name" to "空间名称",
         "e2ee_passphrase" to "E2EE 主口令",
         "create_space" to "创建空间",
@@ -94,7 +98,7 @@ object L10n {
         , "settings_info" to "应用信息"
         , "settings_device" to "设备 ID：{0}"
         , "settings_server" to "服务端：{0}"
-        , "settings_version" to "rsync 1.0.0 · 零知识端到端加密"
+        , "settings_version" to "rsync ${AppVersion.NAME} · 零知识端到端加密"
         , "show_password" to "显示密码"
         , "hide_password" to "隐藏密码"
         , "no_active_vault_title" to "还没有打开同步空间"
@@ -114,7 +118,10 @@ object L10n {
         , "confirm_revoke_title" to "吊销设备会话"
         , "confirm_revoke_message" to "「{0}」将立即退出登录，需要重新认证才能继续同步。"
         , "confirm_logout_title" to "退出登录"
-        , "confirm_logout_message" to "所有正在同步的空间都会停止，本机已保存的密钥仍然保留。"
+        , "confirm_logout_message" to "所有正在同步的空间都会停止，本机已保存的 Vault 密钥将被清除，下次打开空间需输入主口令。"
+        , "lock_vaults" to "锁定全部空间"
+        , "confirm_lock_title" to "锁定全部空间"
+        , "confirm_lock_message" to "所有同步将停止，本机已保存的 Vault 密钥将被清除；登录状态保留，重新打开空间需输入主口令。"
         , "time_just_now" to "刚刚"
         , "time_minutes_ago" to "{0} 分钟前"
         , "time_hours_ago" to "{0} 小时前"
@@ -136,6 +143,45 @@ object L10n {
         , "no_files_title" to "暂无文件"
         , "no_events_title" to "暂无事件"
         , "viewing" to "当前查看"
+        , "status_delete_conflict" to "删除冲突：{0}"
+        , "status_scan_delete_aborted" to "已暂停删除同步（本地目录异常）"
+        , "status_root_missing" to "本地同步目录不存在，同步已暂停"
+        , "status_root_unreadable" to "本地同步目录不可读，同步已暂停"
+        , "dismiss" to "关闭"
+        , "err_generic" to "操作失败，请稍后重试"
+        , "err_init_failed" to "初始化失败，请重试"
+        , "err_offline" to "无法连接服务器，登录状态已保留，可稍后重试"
+        , "err_server_changed" to "服务器地址已变更，已清除旧服务器的登录状态，请重新登录"
+        , "err_session_expired" to "登录已过期，请重新登录"
+        , "err_turnstile_required" to "请填写 Turnstile Token"
+        , "err_turnstile_failed" to "Turnstile 验证未通过，请重新获取 Token 后再试（{0}）"
+        , "err_controller_closed" to "应用正在关闭，请重新打开"
+        , "err_passphrase_too_short" to "主口令至少 8 位"
+        , "err_not_logged_in" to "尚未登录，请先登录"
+        , "err_need_passphrase" to "需要输入主口令解锁"
+        , "err_unlock_failed" to "主口令不正确，或密钥信封已损坏"
+        , "err_secure_store" to "本机安全存储不可用或已损坏，凭据未被修改；请检查后重试"
+        , "err_name_empty" to "名称不能为空"
+        , "err_vault_not_found" to "空间不存在或已被删除，请刷新"
+        , "err_vault_not_open" to "该空间未在同步中"
+        , "err_folder_empty" to "同步目录不能为空"
+        , "err_folder_not_absolute" to "请填写绝对路径：{0}"
+        , "err_folder_not_directory" to "该路径不是目录：{0}"
+        , "err_folder_unsafe" to "该目录不安全（系统目录、主目录或应用数据目录），不能用作同步根目录：{0}"
+        , "err_folder_overlaps_vault" to "该目录与空间「{0}」的同步目录重叠或嵌套，请换一个目录"
+        , "err_folder_create_failed" to "无法创建同步目录：{0}"
+        , "err_folder_not_writable" to "同步目录不可写：{0}"
+        , "err_warn_scan_delete" to "「{0}」已暂停删除同步：本地目录异常（可能未挂载或选错目录），未向云端传播删除"
+        , "err_warn_root_missing" to "「{0}」本地同步目录不存在，同步已暂停，请检查目录后重试"
+        , "err_warn_root_unreadable" to "「{0}」本地同步目录不可读，同步已暂停，请检查权限后重试"
+        , "err_auth_failed" to "登录状态无效或无权限，请重新登录（{0}）"
+        , "err_not_found" to "请求的资源不存在（{0}）"
+        , "err_conflict" to "操作与服务器当前状态冲突，请刷新后重试（{0}）"
+        , "err_rate_limited" to "请求过于频繁，请稍后再试（{0}）"
+        , "err_server" to "服务器暂时不可用，请稍后重试（{0}）"
+        , "err_network" to "网络连接失败，请检查网络与服务器地址（{0}）"
+        , "err_bad_request" to "请求不被服务器接受，请检查填写内容（{0}）"
+        , "err_api" to "服务器返回错误（{0}）"
     )
 
     private val en = mapOf(
@@ -151,7 +197,10 @@ object L10n {
         "email" to "Email",
         "password" to "Login password (min 12 chars)",
         "device_name" to "Device name",
-        "turnstile" to "Turnstile token (leave as dev-bypass locally)",
+        "turnstile" to "Turnstile token (required)",
+        "turnstile_hint" to "Enter the server Turnstile verification token; sign-in and registration require it.",
+        "offline_banner" to "Offline: cannot reach the server. Your session is kept.",
+        "retry" to "Retry",
         "login" to "Sign in",
         "register" to "Register",
         "auth_note" to "Credentials are only used for server authentication; file contents, paths and keys are always encrypted locally before upload.",
@@ -164,6 +213,7 @@ object L10n {
         "my_spaces" to "My spaces",
         "create_new" to "New encrypted space",
         "envelope_note" to "The vault key and envelope are generated locally; the server only stores ciphertext envelopes. If you lose the master passphrase it cannot be recovered, so back it up safely.",
+        "passphrase_weak_hint" to "Weak master passphrase: use at least 12 characters and do not reuse your account password; offline guessing tries common passphrases first.",
         "space_name" to "Space name",
         "e2ee_passphrase" to "E2EE master passphrase",
         "create_space" to "Create space",
@@ -221,7 +271,7 @@ object L10n {
         , "settings_info" to "Application info"
         , "settings_device" to "Device ID: {0}"
         , "settings_server" to "Server: {0}"
-        , "settings_version" to "rsync 1.0.0 · zero-knowledge E2EE"
+        , "settings_version" to "rsync ${AppVersion.NAME} · zero-knowledge E2EE"
         , "show_password" to "Show password"
         , "hide_password" to "Hide password"
         , "no_active_vault_title" to "No space is syncing yet"
@@ -241,7 +291,10 @@ object L10n {
         , "confirm_revoke_title" to "Revoke device session"
         , "confirm_revoke_message" to "\"{0}\" will be signed out immediately and must re-authenticate to keep syncing."
         , "confirm_logout_title" to "Sign out"
-        , "confirm_logout_message" to "All syncing spaces will stop. Keys stored on this device are kept."
+        , "confirm_logout_message" to "All syncing spaces will stop and vault keys stored on this device will be deleted; reopening a space will require the master passphrase."
+        , "lock_vaults" to "Lock all spaces"
+        , "confirm_lock_title" to "Lock all spaces"
+        , "confirm_lock_message" to "Sync will stop and vault keys stored on this device will be deleted. You stay signed in; reopening a space requires the master passphrase."
         , "time_just_now" to "just now"
         , "time_minutes_ago" to "{0} min ago"
         , "time_hours_ago" to "{0} h ago"
@@ -263,9 +316,50 @@ object L10n {
         , "no_files_title" to "No files yet"
         , "no_events_title" to "No events yet"
         , "viewing" to "Viewing"
+        , "status_delete_conflict" to "Delete conflict: {0}"
+        , "status_scan_delete_aborted" to "Delete sync paused (local folder problem)"
+        , "status_root_missing" to "Local sync folder missing; sync paused"
+        , "status_root_unreadable" to "Local sync folder unreadable; sync paused"
+        , "dismiss" to "Dismiss"
+        , "err_generic" to "Something went wrong. Please try again."
+        , "err_init_failed" to "Initialization failed. Please retry."
+        , "err_offline" to "Cannot reach the server. Your session is kept; retry later."
+        , "err_server_changed" to "Server address changed; the old server's session was cleared. Sign in again."
+        , "err_session_expired" to "Session expired. Sign in again."
+        , "err_turnstile_required" to "Enter the Turnstile token"
+        , "err_turnstile_failed" to "Turnstile verification failed; get a fresh token and retry ({0})"
+        , "err_controller_closed" to "The app is closing; reopen it"
+        , "err_passphrase_too_short" to "Master passphrase must be at least 8 characters"
+        , "err_not_logged_in" to "Not signed in yet"
+        , "err_need_passphrase" to "Enter the master passphrase to unlock"
+        , "err_unlock_failed" to "Incorrect master passphrase, or the key envelope is corrupted"
+        , "err_secure_store" to "Local secure storage is unavailable or corrupted; credentials were left unchanged"
+        , "err_name_empty" to "Name must not be empty"
+        , "err_vault_not_found" to "Space not found or already deleted; refresh"
+        , "err_vault_not_open" to "That space is not syncing"
+        , "err_folder_empty" to "Sync folder must not be empty"
+        , "err_folder_not_absolute" to "Enter an absolute path: {0}"
+        , "err_folder_not_directory" to "That path is not a folder: {0}"
+        , "err_folder_unsafe" to "Unsafe folder (system, home, or app-data directory); it cannot be a sync root: {0}"
+        , "err_folder_overlaps_vault" to "That folder overlaps or nests with space \"{0}\"'s sync folder; choose another"
+        , "err_folder_create_failed" to "Cannot create sync folder: {0}"
+        , "err_folder_not_writable" to "Sync folder is not writable: {0}"
+        , "err_warn_scan_delete" to "\"{0}\" paused delete sync: local folder problem (unmounted or wrong folder); no deletes were propagated"
+        , "err_warn_root_missing" to "\"{0}\" local sync folder is missing; sync paused. Check the folder and retry"
+        , "err_warn_root_unreadable" to "\"{0}\" local sync folder is unreadable; sync paused. Check permissions and retry"
+        , "err_auth_failed" to "Session invalid or not authorized; sign in again ({0})"
+        , "err_not_found" to "Requested resource not found ({0})"
+        , "err_conflict" to "Conflicts with current server state; refresh and retry ({0})"
+        , "err_rate_limited" to "Too many requests; try again later ({0})"
+        , "err_server" to "Server temporarily unavailable; retry later ({0})"
+        , "err_network" to "Network connection failed; check network and server address ({0})"
+        , "err_bad_request" to "Request rejected by the server; check your input ({0})"
+        , "err_api" to "Server returned an error ({0})"
     )
 
     private val all = mapOf("zh" to zh, "en" to en)
+
+    fun hasKey(key: String): Boolean = zh.containsKey(key) || en.containsKey(key)
 
     fun tr(lang: String, key: String, vararg args: Any?): String {
         val tpl = all[lang]?.get(key) ?: zh[key] ?: key
@@ -280,3 +374,20 @@ val LocalLang = staticCompositionLocalOf { "zh" }
 
 @Composable
 fun t(key: String, vararg args: Any?): String = L10n.tr(LocalLang.current, key, *args)
+
+/**
+ * Renders an [com.rsync.shared.app.AppState.error] value: a localization key
+ * optionally followed by a unit-separator and one argument. Unknown values
+ * (raw exception/server text) are never shown; they fall back to generic.
+ */
+@Composable
+fun localizedError(raw: String?): String? {
+    if (raw == null) return null
+    val key = raw.substringBefore('\u001F')
+    val arg = raw.substringAfter('\u001F', missingDelimiterValue = "")
+    return if (L10n.hasKey(key)) {
+        if (arg.isEmpty()) t(key) else t(key, arg)
+    } else {
+        t("err_generic")
+    }
+}

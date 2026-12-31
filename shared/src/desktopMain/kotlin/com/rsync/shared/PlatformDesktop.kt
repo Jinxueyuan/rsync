@@ -3,6 +3,7 @@ package com.rsync.shared
 import com.sun.jna.platform.win32.Crypt32Util
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
+import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.plugins.websocket.WebSockets
 import io.ktor.serialization.kotlinx.json.json
@@ -26,7 +27,18 @@ import java.text.Normalizer
 actual fun normalizeNfc(value: String): String =
     Normalizer.normalize(value, Normalizer.Form.NFC)
 
-actual fun platformName(): String = "windows"
+actual fun normalizeNfd(value: String): String =
+    Normalizer.normalize(value, Normalizer.Form.NFD)
+
+actual fun platformName(): String {
+    val os = System.getProperty("os.name")?.lowercase() ?: return "desktop"
+    return when {
+        "win" in os -> "windows"
+        "mac" in os || "darwin" in os -> "macos"
+        "linux" in os -> "linux"
+        else -> "desktop"
+    }
+}
 
 actual fun nowMillis(): Long = System.currentTimeMillis()
 
@@ -35,6 +47,11 @@ actual fun createHttpClient(): HttpClient = HttpClient(CIO) {
         json(apiJson)
     }
     install(WebSockets)
+    install(HttpTimeout) {
+        connectTimeoutMillis = HTTP_CONNECT_TIMEOUT_MS
+        socketTimeoutMillis = HTTP_SOCKET_TIMEOUT_MS
+        requestTimeoutMillis = HTTP_REQUEST_TIMEOUT_MS
+    }
 }
 
 actual fun createSecureStore(): SecureStore = DesktopDpapiSecureStore()

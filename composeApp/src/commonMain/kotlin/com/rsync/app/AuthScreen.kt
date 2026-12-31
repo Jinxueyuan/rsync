@@ -76,15 +76,43 @@ import kotlinx.coroutines.launch
 @Composable
 fun AuthScreen(controller: RsyncController, state: AppState) {
     val scope = rememberCoroutineScope()
-    var email by remember { mutableStateOf("") }
+    // Keyed on the persisted email so initialize()/logout updates refill
+    // the field; typing does not change state.email, so it is not clobbered.
+    var email by remember(state.email) { mutableStateOf(state.email) }
     var password by remember { mutableStateOf("") }
-    var deviceName by remember { mutableStateOf("rsync desktop") }
-    var turnstile by remember { mutableStateOf("dev-bypass") }
+    var deviceName by remember { mutableStateOf("rsync " + com.rsync.shared.platformName()) }
+    var turnstile by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
 
-    val onLogin: () -> Unit = { scope.launch { controller.login(email, password, turnstile, deviceName) } }
-    val onRegister: () -> Unit = { scope.launch { controller.register(email, password, turnstile, deviceName) } }
+    // Sensitive inputs are captured, then cleared immediately on submit
+    // (success or failure): the password must not linger in composition
+    // state, and a Turnstile token is single-use anyway.
+    val onLogin: () -> Unit = {
+        val submittedEmail = email
+        val submittedPassword = password
+        val submittedTurnstile = turnstile
+        val submittedDevice = deviceName
+        password = ""
+        turnstile = ""
+        passwordVisible = false
+        scope.launch {
+            controller.login(submittedEmail, submittedPassword, submittedTurnstile, submittedDevice)
+        }
+    }
+    val onRegister: () -> Unit = {
+        val submittedEmail = email
+        val submittedPassword = password
+        val submittedTurnstile = turnstile
+        val submittedDevice = deviceName
+        password = ""
+        turnstile = ""
+        passwordVisible = false
+        scope.launch {
+            controller.register(submittedEmail, submittedPassword, submittedTurnstile, submittedDevice)
+        }
+    }
     val onToggleLanguage: () -> Unit = { controller.setLanguage(if (state.language == "zh") "en" else "zh") }
+    val onRetry: () -> Unit = { scope.launch { controller.initialize() } }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         if (maxWidth >= 900.dp) {
@@ -122,7 +150,7 @@ fun AuthScreen(controller: RsyncController, state: AppState) {
                         onBaseUrlChange = { controller.setBaseUrl(it) },
                         onLogin = onLogin,
                         onRegister = onRegister,
-                        onDismissError = { controller.clearError() }
+                        onDismissError = { controller.clearError() }, onRetry = onRetry
                     )
                 }
             }
@@ -153,7 +181,7 @@ fun AuthScreen(controller: RsyncController, state: AppState) {
                     onBaseUrlChange = { controller.setBaseUrl(it) },
                     onLogin = onLogin,
                     onRegister = onRegister,
-                    onDismissError = { controller.clearError() }
+                    onDismissError = { controller.clearError() }, onRetry = onRetry
                 )
             }
         }
@@ -176,7 +204,8 @@ private fun AuthCard(
     onBaseUrlChange: (String) -> Unit,
     onLogin: () -> Unit,
     onRegister: () -> Unit,
-    onDismissError: () -> Unit
+    onDismissError: () -> Unit,
+    onRetry: () -> Unit
 ) {
     var urlCheckAttempted by remember { mutableStateOf(false) }
     val urlError = remember(state.baseUrl) {
@@ -210,6 +239,17 @@ private fun AuthCard(
             style = MaterialTheme.typography.bodySmall,
             color = AppTheme.colors.textDim
         )
+        if (state.offline) {
+            Spacer(Modifier.height(AppTheme.spacing.md))
+            Text(
+                t("offline_banner"),
+                style = MaterialTheme.typography.bodySmall,
+                color = AppTheme.colors.warn
+            )
+            TextButton(onClick = onRetry, enabled = !state.busy) {
+                Text(t("retry"), color = AppTheme.colors.accent)
+            }
+        }
         Spacer(Modifier.height(AppTheme.spacing.lg))
 
         AppTextField(
@@ -289,12 +329,22 @@ private fun AuthCard(
             modifier = Modifier.fillMaxWidth(),
             enabled = !state.busy,
             leadingIcon = Icons.Rounded.Shield,
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+            // A bearer-like token: mask it like a password. The app never
+            // writes secrets to the clipboard, so there is no clipboard
+            // residue to clear after submit.
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
             keyboardActions = KeyboardActions(onDone = { submitLogin() })
+        )
+        Spacer(Modifier.height(AppTheme.spacing.xs))
+        Text(
+            t("turnstile_hint"),
+            style = MaterialTheme.typography.bodySmall,
+            color = AppTheme.colors.textDim
         )
 
         Spacer(Modifier.height(AppTheme.spacing.lg))
-        ErrorBanner(message = state.error, onDismiss = onDismissError, dismissLabel = t("cancel"))
+        ErrorBanner(message = localizedError(state.error), onDismiss = onDismissError, dismissLabel = t("dismiss"))
         AnimatedVisibility(
             visible = state.busy,
             enter = fadeIn(tween(AppTheme.motion.fast)),

@@ -1,10 +1,8 @@
 package com.rsync.app
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -12,15 +10,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.CloudSync
@@ -33,10 +30,14 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -50,43 +51,58 @@ import com.rsync.app.ui.UsageMeter
 import com.rsync.app.ui.formatBytes
 import com.rsync.app.ui.monoStyle
 import com.rsync.shared.app.AppState
+import com.rsync.shared.app.MainTab
 import com.rsync.shared.app.RsyncController
 import com.rsync.shared.app.SyncFileEntry
 import kotlinx.coroutines.launch
 
 /**
  * Realtime sync view: quota meter, open spaces with on/off switches, and the active vault's file
- * list and live event stream. Wide windows place files and events side by side.
+ * list and live event stream, as sections of one lazy list.
  */
 @Composable
-fun SyncScreen(controller: RsyncController, state: AppState, onOpenSpaces: () -> Unit) {
+fun SyncScreen(controller: RsyncController, state: AppState) {
     val scope = rememberCoroutineScope()
     val activeId = state.activeVaultId ?: state.selectedVault?.id
     val vault = state.selectedVault
-    val vaultFiles = state.files.filter { it.vaultId == activeId }
+    val vaultFiles = remember(state.files, activeId) { state.files.filter { it.vaultId == activeId } }
+    val usage = remember(state.vaults) {
+        Triple(
+            state.vaults.sumOf { it.currentBytes },
+            state.vaults.sumOf { it.historyBytes },
+            state.vaults.sumOf { it.reclaimingBytes }
+        )
+    }
 
-    Column(
-        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+    // Whole page is one LazyColumn: quota, open spaces, files and events
+    // are sections/items of the same list, so there is no nested
+    // same-direction scrolling and long file/event lists stay lazy.
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(AppTheme.spacing.lg)
     ) {
-        AppCard {
-            SectionHeader(title = t("total_capacity"))
-            Spacer(Modifier.height(AppTheme.spacing.md))
-            UsageMeter(
-                usedBytes = state.totalUsedBytes,
-                quotaBytes = state.quotaBytes,
-                currentBytes = state.vaults.sumOf { it.currentBytes },
-                historyBytes = state.vaults.sumOf { it.historyBytes },
-                reclaimingBytes = state.vaults.sumOf { it.reclaimingBytes },
-                labels = Triple(t("current"), t("history"), t("reclaiming"))
-            )
+        item(key = "quota") {
+            AppCard {
+                SectionHeader(title = t("total_capacity"))
+                Spacer(Modifier.height(AppTheme.spacing.md))
+                UsageMeter(
+                    usedBytes = state.totalUsedBytes,
+                    quotaBytes = state.quotaBytes,
+                    currentBytes = usage.first,
+                    historyBytes = usage.second,
+                    reclaimingBytes = usage.third,
+                    labels = Triple(t("current"), t("history"), t("reclaiming"))
+                )
+            }
         }
 
-        SectionHeader(
-            title = t("syncing_spaces"),
-            subtitle = if (state.openVaults.isEmpty()) t("no_syncing") else null
-        )
-        state.openVaults.forEach { open ->
+        item(key = "spaces-header") {
+            SectionHeader(
+                title = t("syncing_spaces"),
+                subtitle = if (state.openVaults.isEmpty()) t("no_syncing") else null
+            )
+        }
+        items(state.openVaults, key = { it.id }) { open ->
             OpenVaultCard(
                 name = open.name,
                 statusRaw = state.syncStatuses[open.id] ?: "",
@@ -101,28 +117,60 @@ fun SyncScreen(controller: RsyncController, state: AppState, onOpenSpaces: () ->
         }
 
         if (activeId == null || vault == null) {
-            AppCard {
-                EmptyStateView(
-                    icon = Icons.Rounded.CloudOff,
-                    title = t("no_active_vault_title"),
-                    message = t("no_active_vault_desc"),
-                    actionLabel = t("open_a_space"),
-                    onAction = onOpenSpaces
-                )
+            item(key = "no-active") {
+                AppCard {
+                    EmptyStateView(
+                        icon = Icons.Rounded.CloudOff,
+                        title = t("no_active_vault_title"),
+                        message = t("no_active_vault_desc"),
+                        actionLabel = t("open_a_space"),
+                        onAction = { controller.selectTab(MainTab.SPACES) }
+                    )
+                }
             }
-            return@Column
-        }
-
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            if (maxWidth >= 760.dp) {
-                Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.spacing.lg)) {
-                    FilesCard(vault.name, vaultFiles, Modifier.weight(2f))
-                    EventsCard(state, Modifier.weight(1f))
+        } else {
+            item(key = "files-header") {
+                FilesHeader(vault.name, vaultFiles)
+            }
+            if (vaultFiles.isEmpty()) {
+                item(key = "files-empty") {
+                    EmptyStateView(
+                        icon = Icons.Rounded.FolderOpen,
+                        title = t("no_files_title"),
+                        message = t("empty_dir")
+                    )
                 }
             } else {
-                Column(verticalArrangement = Arrangement.spacedBy(AppTheme.spacing.lg)) {
-                    FilesCard(vault.name, vaultFiles, Modifier.fillMaxWidth())
-                    EventsCard(state, Modifier.fillMaxWidth())
+                items(vaultFiles, key = { it.fileId }) { entry ->
+                    FileRow(entry)
+                }
+            }
+            item(key = "events-header") {
+                SectionHeader(title = t("events_title"))
+            }
+            if (state.events.isEmpty()) {
+                item(key = "events-empty") {
+                    EmptyStateView(
+                        icon = Icons.Rounded.CloudSync,
+                        title = t("no_events_title"),
+                        message = t("waiting_events")
+                    )
+                }
+            } else {
+                // Events have no stable id; index+content keeps keys
+                // unique even when identical lines repeat.
+                itemsIndexed(
+                    state.events.take(40),
+                    key = { index, event -> "$index-${event.hashCode()}" }
+                ) { _, event ->
+                    Text(
+                        event,
+                        style = monoStyle(11.sp),
+                        color = AppTheme.colors.textDim,
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }
@@ -160,7 +208,9 @@ private fun OpenVaultCard(
         Tone.Neutral -> colors.surfaceAlt
     }
     AppCard(
-        modifier = Modifier.fillMaxWidth().clickable(enabled = !busy) { onSelect() },
+        modifier = Modifier.fillMaxWidth()
+            .selectable(selected = active, enabled = !busy, role = Role.Tab) { onSelect() }
+            .semantics { this.selected = active },
         contentPadding = PaddingValues(start = AppTheme.spacing.lg, end = AppTheme.spacing.md, top = AppTheme.spacing.md, bottom = AppTheme.spacing.md),
         borderColor = if (active) colors.accent.copy(alpha = 0.55f) else colors.border,
         footer = {
@@ -223,7 +273,9 @@ private fun OpenVaultCard(
 /** Color tone for a raw engine status. */
 private fun statusTone(raw: String): Tone = when {
     raw.isBlank() || raw == "stopped" -> Tone.Neutral
-    raw.contains("failed") || raw.startsWith("conflict") || raw.startsWith("delete_conflict") -> Tone.Danger
+    raw.contains("failed") || raw.startsWith("conflict") || raw.startsWith("delete_conflict") ||
+        raw.startsWith("scan_delete_aborted") || raw.startsWith("root_missing") ||
+        raw.startsWith("root_unreadable") -> Tone.Danger
     raw == "preparing" || raw == "ws:connecting" -> Tone.Warn
     else -> Tone.Accent
 }
@@ -252,39 +304,28 @@ private fun statusLabel(raw: String): String {
         "deleted" -> t("status_deleted", tail)
         "merged" -> t("status_merged", tail)
         "conflict" -> t("status_conflict", tail)
+        "delete_conflict" -> t("status_delete_conflict", tail)
+        "scan_delete_aborted" -> t("status_scan_delete_aborted")
+        "root_missing" -> t("status_root_missing")
+        "root_unreadable" -> t("status_root_unreadable")
         else -> if (head.endsWith("_failed")) t("status_failed", tail) else raw
     }
 }
 
 @Composable
-private fun FilesCard(vaultName: String, files: List<SyncFileEntry>, modifier: Modifier = Modifier) {
-    AppCard(modifier = modifier, contentPadding = PaddingValues(AppTheme.spacing.lg)) {
-        SectionHeader(
-            title = t("files_title"),
-            subtitle = "$vaultName · " + t("files_n", files.count { !it.deleted }) + " · " + t("trash_n", files.count { it.deleted }),
-            action = {
-                StatusChip(
-                    text = "${files.size}",
-                    tone = Tone.Neutral,
-                    leadingIcon = Icons.Rounded.Description
-                )
-            }
-        )
-        Spacer(Modifier.height(AppTheme.spacing.md))
-        if (files.isEmpty()) {
-            EmptyStateView(
-                icon = Icons.Rounded.FolderOpen,
-                title = t("no_files_title"),
-                message = t("empty_dir")
+private fun FilesHeader(vaultName: String, files: List<SyncFileEntry>) {
+    val counts = remember(files) { files.count { !it.deleted } to files.count { it.deleted } }
+    SectionHeader(
+        title = t("files_title"),
+        subtitle = "$vaultName · " + t("files_n", counts.first) + " · " + t("trash_n", counts.second),
+        action = {
+            StatusChip(
+                text = "${files.size}",
+                tone = Tone.Neutral,
+                leadingIcon = Icons.Rounded.Description
             )
-        } else {
-            LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp)) {
-                items(files, key = { it.fileId }) { entry ->
-                    FileRow(entry)
-                }
-            }
         }
-    }
+    )
 }
 
 @Composable
@@ -331,33 +372,5 @@ private fun FileRow(entry: SyncFileEntry) {
             text = if (entry.deleted) t("deleted") else t("synced"),
             tone = if (entry.deleted) Tone.Danger else Tone.Accent
         )
-    }
-}
-
-@Composable
-private fun EventsCard(state: AppState, modifier: Modifier = Modifier) {
-    AppCard(modifier = modifier, contentPadding = PaddingValues(AppTheme.spacing.lg)) {
-        SectionHeader(title = t("events_title"))
-        Spacer(Modifier.height(AppTheme.spacing.md))
-        if (state.events.isEmpty()) {
-            EmptyStateView(
-                icon = Icons.Rounded.CloudSync,
-                title = t("no_events_title"),
-                message = t("waiting_events")
-            )
-        } else {
-            LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp)) {
-                items(state.events.take(40)) { event ->
-                    Text(
-                        event,
-                        style = monoStyle(11.sp),
-                        color = AppTheme.colors.textDim,
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-        }
     }
 }

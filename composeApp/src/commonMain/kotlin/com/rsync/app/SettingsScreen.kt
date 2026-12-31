@@ -2,7 +2,6 @@ package com.rsync.app
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -15,12 +14,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Smartphone
@@ -38,6 +40,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -55,6 +60,7 @@ import kotlinx.coroutines.launch
 fun SettingsScreen(controller: RsyncController, state: AppState) {
     val scope = rememberCoroutineScope()
     var confirmLogout by remember { mutableStateOf(false) }
+    var confirmLock by remember { mutableStateOf(false) }
 
     if (confirmLogout) {
         ConfirmDialog(
@@ -70,6 +76,20 @@ fun SettingsScreen(controller: RsyncController, state: AppState) {
         )
     }
 
+    if (confirmLock) {
+        ConfirmDialog(
+            title = t("confirm_lock_title"),
+            message = t("confirm_lock_message"),
+            confirmLabel = t("lock_vaults"),
+            dismissLabel = t("cancel"),
+            onConfirm = {
+                confirmLock = false
+                scope.launch { controller.lockVaults() }
+            },
+            onDismiss = { confirmLock = false }
+        )
+    }
+
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(AppTheme.spacing.lg)
@@ -77,7 +97,10 @@ fun SettingsScreen(controller: RsyncController, state: AppState) {
         AppCard {
             SectionHeader(title = t("language"))
             Spacer(Modifier.height(AppTheme.spacing.md))
-            Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.spacing.sm)) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(AppTheme.spacing.sm),
+                modifier = Modifier.selectableGroup()
+            ) {
                 LanguageOption(
                     label = t("lang_zh"),
                     selected = state.language == "zh",
@@ -114,6 +137,16 @@ fun SettingsScreen(controller: RsyncController, state: AppState) {
         }
 
         OutlinedButton(
+            onClick = { confirmLock = true },
+            shape = MaterialTheme.shapes.small,
+            modifier = Modifier.fillMaxWidth().height(48.dp)
+        ) {
+            Icon(Icons.Rounded.Lock, contentDescription = null, tint = AppTheme.colors.warn, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(AppTheme.spacing.sm))
+            Text(t("lock_vaults"), style = MaterialTheme.typography.labelLarge, color = AppTheme.colors.warn)
+        }
+
+        OutlinedButton(
             onClick = { confirmLogout = true },
             shape = MaterialTheme.shapes.small,
             modifier = Modifier.fillMaxWidth().height(48.dp)
@@ -138,7 +171,8 @@ private fun LanguageOption(label: String, selected: Boolean, onClick: () -> Unit
                 if (selected) AppTheme.colors.accent else AppTheme.colors.border,
                 shape
             )
-            .clickable(onClick = onClick)
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
+            .semantics { this.selected = selected }
             .padding(horizontal = AppTheme.spacing.lg),
         verticalAlignment = Alignment.CenterVertically
     ) {

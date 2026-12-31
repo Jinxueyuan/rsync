@@ -6,8 +6,12 @@ package com.rsync.shared.crypto
 class Blake2b(private val outLen: Int) {
     private val h = LongArray(8)
     private val buffer = ByteArray(128)
+    // Reused compression scratch instead of allocating per block.
+    private val m = LongArray(16)
+    private val v = LongArray(16)
     private var bufferLen = 0
     private var totalLow = 0L
+    private var finished = false
 
     init {
         require(outLen in 1..64) { "invalid blake2b output length" }
@@ -16,6 +20,7 @@ class Blake2b(private val outLen: Int) {
     }
 
     fun update(data: ByteArray, offset: Int = 0, length: Int = data.size - offset) {
+        check(!finished) { "Blake2b instance already finished" }
         var pos = offset
         val end = offset + length
         while (pos < end) {
@@ -32,24 +37,30 @@ class Blake2b(private val outLen: Int) {
     }
 
     fun finish(): ByteArray {
+        check(!finished) { "Blake2b instance already finished" }
+        finished = true
         totalLow += bufferLen
         for (i in bufferLen until 128) buffer[i] = 0
         compress(true)
         val out = ByteArray(outLen)
         var idx = 0
         for (i in 0 until 8) {
-            val v = h[i]
+            val word = h[i]
             for (j in 0 until 8) {
                 if (idx < outLen) {
-                    out[idx++] = (v ushr (8 * j)).toByte()
+                    out[idx++] = (word ushr (8 * j)).toByte()
                 }
             }
         }
+        // Input may be key material (Argon2 password block); wipe state.
+        h.fill(0)
+        buffer.fill(0)
+        m.fill(0)
+        v.fill(0)
         return out
     }
 
     private fun compress(last: Boolean) {
-        val m = LongArray(16)
         for (i in 0 until 16) {
             var v = 0L
             for (j in 7 downTo 0) {
@@ -57,7 +68,6 @@ class Blake2b(private val outLen: Int) {
             }
             m[i] = v
         }
-        val v = LongArray(16)
         for (i in 0 until 8) {
             v[i] = h[i]
             v[i + 8] = IV[i]
