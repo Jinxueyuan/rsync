@@ -6,6 +6,7 @@
         android:allowBackup="false"
         android:label="rsync"
         android:supportsRtl="true"
+        android:theme="@style/Theme.Rsync"
         android:usesCleartextTraffic="true">
         <activity
             android:name=".MainActivity"
