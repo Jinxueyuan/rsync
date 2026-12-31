@@ -43,6 +43,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,10 +65,12 @@ import com.rsync.app.ui.AppTextField
 import com.rsync.app.ui.BrandMark
 import com.rsync.app.ui.ErrorBanner
 import com.rsync.shared.app.AppState
+import com.rsync.shared.app.ServerConfigStatus
 import com.rsync.shared.app.RsyncController
 import com.rsync.shared.network.ServerUrlError
 import com.rsync.shared.network.ServerUrlException
 import com.rsync.shared.network.validateServerBaseUrl
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -83,7 +86,19 @@ fun AuthScreen(controller: RsyncController, state: AppState) {
     var password by remember { mutableStateOf("") }
     var deviceName by remember { mutableStateOf("rsync " + com.rsync.shared.platformName()) }
     var turnstile by remember { mutableStateOf("") }
+    // Token from the embedded widget (Android); manual paste is the
+    // advanced fallback. Either is single-use and cleared on submit.
+    var widgetToken by remember { mutableStateOf<String?>(null) }
+    var widgetResetKey by remember { mutableStateOf(0) }
     var passwordVisible by remember { mutableStateOf(false) }
+
+    // Fetch the server's public config (Turnstile site key) once the
+    // address settles; the controller caches per address and degrades
+    // to manual token on failure.
+    LaunchedEffect(state.baseUrl) {
+        delay(600)
+        controller.refreshServerConfig()
+    }
 
     // Sensitive inputs are captured, then cleared immediately on submit
     // (success or failure): the password must not linger in composition
@@ -91,10 +106,12 @@ fun AuthScreen(controller: RsyncController, state: AppState) {
     val onLogin: () -> Unit = {
         val submittedEmail = email
         val submittedPassword = password
-        val submittedTurnstile = turnstile
+        val submittedTurnstile = widgetToken ?: turnstile
         val submittedDevice = deviceName
         password = ""
         turnstile = ""
+        widgetToken = null
+        widgetResetKey++
         passwordVisible = false
         scope.launch {
             controller.login(submittedEmail, submittedPassword, submittedTurnstile, submittedDevice)
@@ -103,10 +120,12 @@ fun AuthScreen(controller: RsyncController, state: AppState) {
     val onRegister: () -> Unit = {
         val submittedEmail = email
         val submittedPassword = password
-        val submittedTurnstile = turnstile
+        val submittedTurnstile = widgetToken ?: turnstile
         val submittedDevice = deviceName
         password = ""
         turnstile = ""
+        widgetToken = null
+        widgetResetKey++
         passwordVisible = false
         scope.launch {
             controller.register(submittedEmail, submittedPassword, submittedTurnstile, submittedDevice)
@@ -148,6 +167,9 @@ fun AuthScreen(controller: RsyncController, state: AppState) {
                         onDeviceNameChange = { deviceName = it },
                         turnstile = turnstile,
                         onTurnstileChange = { turnstile = it },
+                        widgetToken = widgetToken,
+                        onWidgetToken = { widgetToken = it },
+                        widgetResetKey = widgetResetKey,
                         onBaseUrlChange = { controller.setBaseUrl(it) },
                         onLogin = onLogin,
                         onRegister = onRegister,
@@ -179,6 +201,9 @@ fun AuthScreen(controller: RsyncController, state: AppState) {
                     onDeviceNameChange = { deviceName = it },
                     turnstile = turnstile,
                     onTurnstileChange = { turnstile = it },
+                    widgetToken = widgetToken,
+                    onWidgetToken = { widgetToken = it },
+                    widgetResetKey = widgetResetKey,
                     onBaseUrlChange = { controller.setBaseUrl(it) },
                     onLogin = onLogin,
                     onRegister = onRegister,
@@ -202,6 +227,9 @@ private fun AuthCard(
     onDeviceNameChange: (String) -> Unit,
     turnstile: String,
     onTurnstileChange: (String) -> Unit,
+    widgetToken: String?,
+    onWidgetToken: (String?) -> Unit,
+    widgetResetKey: Int,
     onBaseUrlChange: (String) -> Unit,
     onLogin: () -> Unit,
     onRegister: () -> Unit,
@@ -240,6 +268,14 @@ private fun AuthCard(
             style = MaterialTheme.typography.bodySmall,
             color = AppTheme.colors.textDim
         )
+        state.authNotice?.let { notice ->
+            Spacer(Modifier.height(AppTheme.spacing.md))
+            Text(
+                t(notice),
+                style = MaterialTheme.typography.bodySmall,
+                color = AppTheme.colors.accent
+            )
+        }
         if (state.offline) {
             Spacer(Modifier.height(AppTheme.spacing.md))
             Text(
@@ -323,45 +359,15 @@ private fun AuthCard(
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next)
         )
         Spacer(Modifier.height(AppTheme.spacing.md))
-        AppTextField(
-            value = turnstile,
-            onValueChange = onTurnstileChange,
-            label = t("turnstile"),
-            modifier = Modifier.fillMaxWidth(),
-            enabled = !state.busy,
-            leadingIcon = Icons.Rounded.Shield,
-            // A bearer-like token: mask it like a password. The app never
-            // writes secrets to the clipboard, so there is no clipboard
-            // residue to clear after submit.
-            visualTransformation = PasswordVisualTransformation(),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
-            keyboardActions = KeyboardActions(onDone = { submitLogin() })
+        TurnstileSection(
+            state = state,
+            manualToken = turnstile,
+            onManualTokenChange = onTurnstileChange,
+            widgetToken = widgetToken,
+            onWidgetToken = onWidgetToken,
+            widgetResetKey = widgetResetKey,
+            onSubmit = submitLogin
         )
-        Spacer(Modifier.height(AppTheme.spacing.xs))
-        Text(
-            t("turnstile_hint"),
-            style = MaterialTheme.typography.bodySmall,
-            color = AppTheme.colors.textDim
-        )
-        val uriHandler = LocalUriHandler.current
-        var siteKey by remember { mutableStateOf("") }
-        TextButton(onClick = {
-            runCatching { uriHandler.openUri(state.baseUrl.trimEnd('/') + "/login") }
-        }) { Text(t("turnstile_browser")) }
-        Text(
-            t("turnstile_paste_hint"),
-            style = MaterialTheme.typography.bodySmall,
-            color = AppTheme.colors.textDim
-        )
-        Spacer(Modifier.height(AppTheme.spacing.sm))
-        AppTextField(
-            value = siteKey,
-            onValueChange = { siteKey = it },
-            label = t("turnstile_site_key"),
-            modifier = Modifier.fillMaxWidth(),
-            enabled = !state.busy
-        )
-
         Spacer(Modifier.height(AppTheme.spacing.lg))
         ErrorBanner(message = localizedError(state.error), onDismiss = onDismissError, dismissLabel = t("dismiss"))
         AnimatedVisibility(
@@ -382,7 +388,7 @@ private fun AuthCard(
         Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.spacing.md)) {
             Button(
                 onClick = submitLogin,
-                enabled = !state.busy,
+                enabled = !state.busy && turnstileReady(state, widgetToken, turnstile),
                 modifier = Modifier.weight(1f).height(48.dp),
                 shape = MaterialTheme.shapes.small,
                 colors = ButtonDefaults.buttonColors(
@@ -394,7 +400,7 @@ private fun AuthCard(
             }
             OutlinedButton(
                 onClick = submitRegister,
-                enabled = !state.busy,
+                enabled = !state.busy && turnstileReady(state, widgetToken, turnstile),
                 modifier = Modifier.weight(1f).height(48.dp),
                 shape = MaterialTheme.shapes.small
             ) {
@@ -402,6 +408,124 @@ private fun AuthCard(
             }
         }
     }
+}
+
+/** Submit may proceed when a token exists or the server needs none. */
+private fun turnstileReady(state: AppState, widgetToken: String?, manualToken: String): Boolean =
+    !widgetToken.isNullOrBlank() || manualToken.isNotBlank() ||
+        (state.serverConfigStatus == ServerConfigStatus.LOADED && state.turnstileSiteKey == null)
+
+/**
+ * Verification area driven by the server's public config:
+ * site key + embeddable platform -> embedded widget; site key on
+ * desktop -> browser page + paste; no site key -> nothing to do;
+ * config unknown/failed -> manual token (never assume disabled).
+ * Manual entry stays available under "advanced" in widget mode.
+ */
+@Composable
+private fun TurnstileSection(
+    state: AppState,
+    manualToken: String,
+    onManualTokenChange: (String) -> Unit,
+    widgetToken: String?,
+    onWidgetToken: (String?) -> Unit,
+    widgetResetKey: Int,
+    onSubmit: () -> Unit
+) {
+    val uriHandler = LocalUriHandler.current
+    var showAdvanced by remember { mutableStateOf(false) }
+    val siteKey = state.turnstileSiteKey
+    when {
+        state.serverConfigStatus == ServerConfigStatus.LOADING ||
+            state.serverConfigStatus == ServerConfigStatus.UNKNOWN -> {
+            Text(
+                t("turnstile_loading"),
+                style = MaterialTheme.typography.bodySmall,
+                color = AppTheme.colors.textDim
+            )
+        }
+        state.serverConfigStatus == ServerConfigStatus.LOADED && siteKey == null -> {
+            Text(
+                t("turnstile_not_required"),
+                style = MaterialTheme.typography.bodySmall,
+                color = AppTheme.colors.textDim
+            )
+        }
+        state.serverConfigStatus == ServerConfigStatus.LOADED &&
+            siteKey != null && turnstileWidgetSupported -> {
+            TurnstileWidget(
+                siteKey = siteKey,
+                baseUrl = state.serverConfigBaseUrl.ifBlank { state.baseUrl },
+                resetKey = widgetResetKey,
+                onToken = onWidgetToken
+            )
+            Spacer(Modifier.height(AppTheme.spacing.xs))
+            Text(
+                t(if (widgetToken.isNullOrBlank()) "turnstile_widget_hint" else "turnstile_verified"),
+                style = MaterialTheme.typography.bodySmall,
+                color = if (widgetToken.isNullOrBlank()) {
+                    AppTheme.colors.textDim
+                } else {
+                    AppTheme.colors.accent
+                }
+            )
+            TextButton(onClick = { showAdvanced = !showAdvanced }) {
+                Text(t("turnstile_advanced"))
+            }
+            if (showAdvanced) {
+                ManualTurnstileField(manualToken, onManualTokenChange, state.busy, onSubmit)
+            }
+        }
+        else -> {
+            // Desktop with a site key, or config fetch failed: browser
+            // verification + paste is the supported path.
+            if (state.serverConfigStatus == ServerConfigStatus.FAILED) {
+                Text(
+                    t("turnstile_config_failed"),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppTheme.colors.warn
+                )
+                Spacer(Modifier.height(AppTheme.spacing.sm))
+            }
+            ManualTurnstileField(manualToken, onManualTokenChange, state.busy, onSubmit)
+            Spacer(Modifier.height(AppTheme.spacing.xs))
+            Text(
+                t("turnstile_hint"),
+                style = MaterialTheme.typography.bodySmall,
+                color = AppTheme.colors.textDim
+            )
+            TextButton(onClick = {
+                runCatching { uriHandler.openUri(state.baseUrl.trimEnd('/') + "/login") }
+            }) { Text(t("turnstile_browser")) }
+            Text(
+                t("turnstile_paste_hint"),
+                style = MaterialTheme.typography.bodySmall,
+                color = AppTheme.colors.textDim
+            )
+        }
+    }
+}
+
+@Composable
+private fun ManualTurnstileField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    busy: Boolean,
+    onSubmit: () -> Unit
+) {
+    AppTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = t("turnstile"),
+        modifier = Modifier.fillMaxWidth(),
+        enabled = !busy,
+        leadingIcon = Icons.Rounded.Shield,
+        // A bearer-like token: mask it like a password. It is cleared on
+        // submit and never persisted or logged.
+        visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+        keyboardActions = KeyboardActions(onDone = { onSubmit() })
+    )
 }
 
 @Composable

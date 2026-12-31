@@ -24,7 +24,7 @@ object L10n {
         "email" to "邮箱",
         "password" to "登录密码（至少 12 位）",
         "device_name" to "设备名称",
-        "turnstile" to "Turnstile Token（必填）",
+        "turnstile" to "Turnstile Token",
         "turnstile_hint" to "请填写服务端 Turnstile 验证 Token，留空无法登录或注册。",
         "offline_banner" to "当前离线：无法连接服务器，登录状态已保留。",
         "retry" to "重试连接",
@@ -200,8 +200,16 @@ object L10n {
         , "require_passphrase_start" to "每次启动需输入主口令"
         , "require_passphrase_start_note" to "开启后不在本机保存 Vault 密钥，每次启动打开空间都要输入主口令；已保存的密钥会被清除。"
         , "turnstile_browser" to "在浏览器打开服务器登录页完成验证"
-        , "turnstile_paste_hint" to "服务端未下发 Turnstile site key，客户端无法内嵌验证。请在浏览器完成验证后把 Token 粘贴到上方；自托管可填写自己的 site key 备查。"
+        , "turnstile_paste_hint" to "桌面端无法内嵌 Turnstile 验证。请在浏览器完成验证后把 Token 粘贴到上方。"
         , "turnstile_site_key" to "Turnstile site key（可选，高级）"
+        , "turnstile_loading" to "正在获取服务器验证配置…"
+        , "turnstile_widget_hint" to "请完成上方的人机验证后登录或注册。"
+        , "turnstile_verified" to "人机验证已完成。"
+        , "turnstile_not_required" to "该服务器未启用 Turnstile，可直接登录或注册。"
+        , "turnstile_config_failed" to "未能获取服务器验证配置（离线或旧版服务端），请手动填写 Token。"
+        , "turnstile_advanced" to "高级：手动填写 Token"
+        , "auth_verification_required" to "注册成功，请查收验证邮件并点击链接，验证后再登录。"
+        , "err_email_not_verified" to "邮箱尚未验证，请先点击验证邮件中的链接再登录。"
         , "err_recovery_not_supported" to "服务器不支持恢复信封，请升级服务端"
         , "err_recovery_verify_failed" to "恢复密钥校验失败：密钥不正确或信封已损坏"
         , "err_key_envelope_upgrade_unsupported" to "服务器不支持密钥信封升级，仍使用旧版信封"
@@ -226,7 +234,7 @@ object L10n {
         "email" to "Email",
         "password" to "Login password (min 12 chars)",
         "device_name" to "Device name",
-        "turnstile" to "Turnstile token (required)",
+        "turnstile" to "Turnstile token",
         "turnstile_hint" to "Enter the server Turnstile verification token; sign-in and registration require it.",
         "offline_banner" to "Offline: cannot reach the server. Your session is kept.",
         "retry" to "Retry",
@@ -402,8 +410,16 @@ object L10n {
         , "require_passphrase_start" to "Require master passphrase on every launch"
         , "require_passphrase_start_note" to "When on, vault keys are not stored on this device and opening a space after launch requires the master passphrase; stored keys are cleared."
         , "turnstile_browser" to "Open server sign-in page in browser to verify"
-        , "turnstile_paste_hint" to "The server does not publish a Turnstile site key, so verification cannot be embedded. Complete it in the browser and paste the token above; self-hosters may record their site key below."
+        , "turnstile_paste_hint" to "Turnstile cannot be embedded on desktop. Complete verification in the browser and paste the token above."
         , "turnstile_site_key" to "Turnstile site key (optional, advanced)"
+        , "turnstile_loading" to "Loading server verification config…"
+        , "turnstile_widget_hint" to "Complete the verification above to sign in or register."
+        , "turnstile_verified" to "Verification complete."
+        , "turnstile_not_required" to "This server does not use Turnstile; sign in or register directly."
+        , "turnstile_config_failed" to "Could not load the server verification config (offline or older server); enter a token manually."
+        , "turnstile_advanced" to "Advanced: enter token manually"
+        , "auth_verification_required" to "Registered. Check your email and click the verification link, then sign in."
+        , "err_email_not_verified" to "Email not verified yet; click the link in the verification email first."
         , "err_recovery_not_supported" to "Server does not support recovery envelopes; please upgrade the server"
         , "err_recovery_verify_failed" to "Recovery key verification failed: wrong key or damaged envelope"
         , "err_key_envelope_upgrade_unsupported" to "Server does not support key-envelope upgrade; still on the old envelope"

@@ -54,6 +54,12 @@ data class StoredTokens(
             "sessionId=$sessionId, origin=$origin)"
 }
 
+/** Result of [ApiClient.register]; see its doc for the two shapes. */
+sealed interface RegisterOutcome {
+    data class Authenticated(val auth: AuthResponse) : RegisterOutcome
+    data object VerificationRequired : RegisterOutcome
+}
+
 enum class ServerUrlError {
     EMPTY,
     INVALID_URL,
@@ -776,9 +782,28 @@ class ApiClient(
     }
 
     // -----------------------------------------------------------------------
-    // Auth
+    // Public server config / auth
     // -----------------------------------------------------------------------
 
+    /**
+     * `GET /config` — unauthenticated deployer config (Turnstile site key,
+     * email-verification flag). Never sends the stored Authorization
+     * header: this is also called while the user is still typing a server
+     * address on the auth screen. Older servers without the endpoint
+     * answer 404; callers degrade to the manual-token flow.
+     */
+    suspend fun fetchServerConfig(): ServerConfigDto {
+        val resp = send(HttpMethod.Get, "/config", accessToken = null)
+        if (!resp.status.isSuccess()) throw resp.toError()
+        return decode(resp)
+    }
+
+    /**
+     * Registers. With email verification enabled on the server the answer
+     * is `201 {"status":"verification_required"}` and NO session: that is
+     * [RegisterOutcome.VerificationRequired], and no tokens are stored.
+     * Otherwise registration logs in immediately, as before.
+     */
     suspend fun register(
         email: String,
         password: String,
@@ -786,17 +811,26 @@ class ApiClient(
         deviceId: String,
         deviceName: String,
         platform: String = com.rsync.shared.platformName()
-    ): AuthResponse {
+    ): RegisterOutcome {
         val resp = send(
             HttpMethod.Post, "/auth/register",
             apiJson.encodeToString(AuthRequest(email, password, turnstileToken, deviceId, deviceName, platform)),
             ContentType.Application.Json, accessToken = null
         )
         if (!resp.status.isSuccess()) throw resp.toAuthError()
-        val auth: AuthResponse = decode(resp)
+        val text = resp.readBodyLimited(MAX_JSON_RESPONSE_BYTES).decodeToString()
+        val status = try {
+            apiJson.decodeFromString(RegisterStatusResponse.serializer(), text).status
+        } catch (_: Exception) {
+            ""
+        }
+        if (status == "verification_required") {
+            return RegisterOutcome.VerificationRequired
+        }
+        val auth: AuthResponse = apiJson.decodeFromString(text)
         updateTokens(StoredTokens(auth.accessToken, auth.refreshToken, auth.sessionId))
         noteAccessExpiry(auth.accessExpiresIn)
-        return auth
+        return RegisterOutcome.Authenticated(auth)
     }
 
     suspend fun login(

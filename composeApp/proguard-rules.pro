@@ -47,3 +47,10 @@
 -keep class com.sun.jna.** { *; }
 -dontwarn com.sun.jna.**
 -dontwarn com.ionspin.kotlin.crypto.**
+
+# Turnstile WebView JS bridge: methods are invoked from JavaScript by
+# name through @JavascriptInterface; renaming breaks token delivery.
+-keep class com.rsync.app.TurnstileBridge { *; }
+-keepclassmembers class com.rsync.app.TurnstileBridge {
+    @android.webkit.JavascriptInterface <methods>;
+}

@@ -105,7 +105,24 @@ data class AppState(
     /** Known key_version / recovery-enrollment per vault id. */
     val vaultKeyInfo: Map<String, VaultKeyInfo> = emptyMap(),
     /** When true, vault keys are never persisted; passphrase required per launch. */
-    val requirePassphraseOnStart: Boolean = false
+    val requirePassphraseOnStart: Boolean = false,
+    /** Public-config fetch state for the address in [baseUrl]. */
+    val serverConfigStatus: ServerConfigStatus = ServerConfigStatus.UNKNOWN,
+    /** Normalized base URL [serverConfigStatus] refers to ("" = none yet). */
+    val serverConfigBaseUrl: String = "",
+    /**
+     * Turnstile site key from `GET /api/v1/config`; meaningful only when
+     * [serverConfigStatus] is LOADED. Null then means the deployer did
+     * not configure Turnstile. Public value, safe to render/log.
+     */
+    val turnstileSiteKey: String? = null,
+    /** Server requires email verification before a session exists. */
+    val emailVerificationEnabled: Boolean = false,
+    /**
+     * Non-error auth notice localization key (e.g. registration succeeded
+     * but the email must be verified first). Shown on the auth screen.
+     */
+    val authNotice: String? = null
 ) {
     val busy: Boolean get() = busyCount > 0
 }
@@ -123,6 +140,13 @@ interface RsyncController {
      */
     suspend fun lockVaults()
     fun setBaseUrl(url: String)
+    /**
+     * Fetches `GET /api/v1/config` for the address currently in state
+     * (cached per normalized address; failures degrade to manual token).
+     * Safe to call on entering the auth screen / after the address
+     * settles; never sends stored tokens.
+     */
+    suspend fun refreshServerConfig()
     suspend fun login(email: String, password: String, turnstileToken: String, deviceName: String)
     suspend fun register(email: String, password: String, turnstileToken: String, deviceName: String)
     suspend fun refreshVaults(silent: Boolean = false)

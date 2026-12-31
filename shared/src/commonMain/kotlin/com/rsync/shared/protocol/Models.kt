@@ -19,6 +19,26 @@ data class AuthRequest(
             "deviceId=$deviceId, deviceName=$deviceName, platform=$platform)"
 }
 
+/**
+ * Public deployer config from `GET /api/v1/config` (unauthenticated).
+ * [turnstileSiteKey] is public by design and null when the deployer has
+ * not configured Turnstile (local dev bypass, or a misconfiguration the
+ * server will still reject at login time). [emailVerificationEnabled]
+ * tells the client registration may return `verification_required`
+ * instead of a session.
+ */
+@Serializable
+data class ServerConfigDto(
+    val turnstileSiteKey: String? = null,
+    val emailVerificationEnabled: Boolean = false
+)
+
+/** Body of a registration that must verify its email before any session exists. */
+@Serializable
+data class RegisterStatusResponse(
+    val status: String = ""
+)
+
 @Serializable
 data class UserDto(
     val id: String,

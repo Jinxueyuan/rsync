@@ -12,6 +12,7 @@ import com.rsync.shared.network.ApiClient
 import com.rsync.shared.SecureStoreException
 import com.rsync.shared.crypto.CryptoException
 import com.rsync.shared.network.ApiException
+import com.rsync.shared.network.RegisterOutcome
 import com.rsync.shared.network.ServerUrlError
 import com.rsync.shared.network.ServerUrlException
 import com.rsync.shared.network.StoredTokens
@@ -152,6 +153,13 @@ class RsyncAppController(
             )
         }
     }
+
+    // Public-config fetch coalescing: one in-flight fetch per address,
+    // stale results for an address the user has since edited away are
+    // dropped by comparing against the address captured at fetch start.
+    private val configFetchMutex = kotlinx.coroutines.sync.Mutex()
+    @Volatile
+    private var configFetchedFor: String? = null
 
     // Coalesced file-list refreshes per vault (see scheduleFileListRefresh).
     private val fileRefreshJobs = ConcurrentHashMap<String, Job>()
@@ -522,8 +530,133 @@ class RsyncAppController(
     override fun setBaseUrl(url: String) {
         // Keep the raw text while typing (normalizing here would eat the
         // slashes of "https://"); it is validated on login/register and
-        // inline in the auth UI.
-        update { it.copy(baseUrl = url) }
+        // inline in the auth UI. A config fetched for a different
+        // normalized address no longer describes this form: mark it
+        // unknown so a stale site key is never rendered for a new server
+        // (the UI refetches once typing settles).
+        update { state ->
+            val normalized = try {
+                validateServerBaseUrl(url).normalizedUrl
+            } catch (_: ServerUrlException) {
+                null
+            }
+            if (normalized != null && normalized == state.serverConfigBaseUrl) {
+                state.copy(baseUrl = url)
+            } else {
+                state.copy(
+                    baseUrl = url,
+                    serverConfigStatus = ServerConfigStatus.UNKNOWN,
+                    turnstileSiteKey = null,
+                    emailVerificationEnabled = false
+                )
+            }
+        }
+    }
+
+    override suspend fun refreshServerConfig() {
+        if (closed.get()) return
+        val validated = try {
+            validateServerBaseUrl(_state.value.baseUrl)
+        } catch (_: ServerUrlException) {
+            return // Inline URL error in the UI carries this; nothing to fetch.
+        }
+        val target = validated.normalizedUrl
+        if (configFetchedFor == target &&
+            _state.value.serverConfigStatus == ServerConfigStatus.LOADED
+        ) {
+            return // Cached for this address.
+        }
+        configFetchMutex.lock()
+        try {
+            if (configFetchedFor == target &&
+                _state.value.serverConfigStatus == ServerConfigStatus.LOADED
+            ) {
+                return
+            }
+            update {
+                it.copy(
+                    serverConfigStatus = ServerConfigStatus.LOADING,
+                    serverConfigBaseUrl = target
+                )
+            }
+            // Throwaway client: fetching public config must not disturb
+            // the session client or clear tokens while the user is only
+            // exploring an address. fetchServerConfig sends no auth.
+            val probe = ApiClient(target)
+            try {
+                val config = withContext(Dispatchers.IO) { probe.fetchServerConfig() }
+                configFetchedFor = target
+                update { state ->
+                    // Drop the result if the form moved to another server
+                    // while the fetch was in flight.
+                    val current = try {
+                        validateServerBaseUrl(state.baseUrl).normalizedUrl
+                    } catch (_: ServerUrlException) {
+                        null
+                    }
+                    if (current != target) {
+                        state
+                    } else {
+                        // A present-but-malformed site key must not be
+                        // read as "Turnstile off": degrade to manual.
+                        if (config.turnstileSiteKey != null &&
+                            !isValidTurnstileSiteKey(config.turnstileSiteKey)
+                        ) {
+                            state.copy(
+                                serverConfigStatus = ServerConfigStatus.FAILED,
+                                serverConfigBaseUrl = target,
+                                turnstileSiteKey = null,
+                                emailVerificationEnabled = config.emailVerificationEnabled
+                            )
+                        } else {
+                            state.copy(
+                                serverConfigStatus = ServerConfigStatus.LOADED,
+                                serverConfigBaseUrl = target,
+                                turnstileSiteKey = config.turnstileSiteKey,
+                                emailVerificationEnabled = config.emailVerificationEnabled
+                            )
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Offline or an older server without /config: degrade to
+                // the manual-token flow instead of guessing Turnstile is
+                // off. Not cached, so a later retry can succeed.
+                update { state ->
+                    if (state.serverConfigBaseUrl == target) {
+                        state.copy(
+                            serverConfigStatus = ServerConfigStatus.FAILED,
+                            turnstileSiteKey = null,
+                            emailVerificationEnabled = false
+                        )
+                    } else {
+                        state
+                    }
+                }
+            } finally {
+                probe.close()
+            }
+        } finally {
+            configFetchMutex.unlock()
+        }
+    }
+
+    /**
+     * Token for a login/register submit: the widget/manual token when one
+     * was obtained, the placeholder when the server reported no site
+     * key, otherwise one config fetch attempt and then a hard error —
+     * never an empty token (the server rejects those unconditionally).
+     */
+    private suspend fun resolveSubmitTurnstileToken(entered: String): String {
+        resolveTurnstileToken(
+            entered, _state.value.serverConfigStatus, _state.value.turnstileSiteKey
+        )?.let { return it }
+        refreshServerConfig()
+        return resolveTurnstileToken(
+            entered, _state.value.serverConfigStatus, _state.value.turnstileSiteKey
+        ) ?: throw AppErrorException("err_turnstile_required")
     }
 
     /**
@@ -570,8 +703,7 @@ class RsyncAppController(
 
     override suspend fun login(email: String, password: String, turnstileToken: String, deviceName: String) {
         runBusy {
-            val token = turnstileToken.trim()
-            if (token.isEmpty()) throw AppErrorException("err_turnstile_required")
+            val token = resolveSubmitTurnstileToken(turnstileToken)
             // Remember whose stored keys are on disk before switching, so a
             // different account signing in cannot inherit them.
             val previousScope = accountScopeFor(
@@ -600,7 +732,7 @@ class RsyncAppController(
             }
             accountScope = newScope
             sessionRevokedHandling.set(false)
-            update { it.copy(email = resp.user.email, userId = resp.user.id, offline = false) }
+            update { it.copy(email = resp.user.email, userId = resp.user.id, offline = false, authNotice = null) }
             refreshVaultsInternal(client)
             update { it.copy(phase = AppPhase.VAULTS, selectedTab = MainTab.SPACES, offline = false) }
         }
@@ -608,8 +740,7 @@ class RsyncAppController(
 
     override suspend fun register(email: String, password: String, turnstileToken: String, deviceName: String) {
         runBusy {
-            val token = turnstileToken.trim()
-            if (token.isEmpty()) throw AppErrorException("err_turnstile_required")
+            val token = resolveSubmitTurnstileToken(turnstileToken)
             // Remember whose stored keys are on disk before switching, so a
             // different account signing in cannot inherit them.
             val previousScope = accountScopeFor(
@@ -617,13 +748,31 @@ class RsyncAppController(
                 secure.get("token_origin")?.let { serverOriginOrNull(it) } ?: ""
             )
             val client = ensureClient()
-            val resp = client.register(
+            val outcome = client.register(
                 email = email.trim(),
                 password = password,
                 turnstileToken = token,
                 deviceId = _state.value.deviceId,
                 deviceName = deviceName.ifBlank { "rsync " + platformName() }
             )
+            if (outcome is RegisterOutcome.VerificationRequired) {
+                // Account created, no session until the email link is
+                // clicked. Remember address+email for the sign-in that
+                // follows verification; store no tokens/user id.
+                secure.put("base_url", client.baseUrl)
+                secure.put("email", email.trim())
+                update {
+                    it.copy(
+                        phase = AppPhase.AUTH,
+                        email = email.trim(),
+                        emailVerificationEnabled = true,
+                        authNotice = "auth_verification_required",
+                        offline = false
+                    )
+                }
+                return@runBusy
+            }
+            val resp = (outcome as RegisterOutcome.Authenticated).auth
             // Token writes are queued asynchronously; land them before the
             // (possibly new) server address/email so a crash cannot pair
             // new tokens with the old origin binding.
@@ -638,7 +787,7 @@ class RsyncAppController(
             }
             accountScope = newScope
             sessionRevokedHandling.set(false)
-            update { it.copy(email = resp.user.email, userId = resp.user.id, offline = false) }
+            update { it.copy(email = resp.user.email, userId = resp.user.id, offline = false, authNotice = null) }
             refreshVaultsInternal(client)
             update { it.copy(phase = AppPhase.VAULTS, selectedTab = MainTab.SPACES, offline = false) }
         }
@@ -1366,6 +1515,7 @@ class RsyncAppController(
 
     /** Maps an API failure to a localization key by status/code family. */
     private fun apiErrorKey(e: ApiException): String = when {
+        e.code == "email_not_verified" -> "err_email_not_verified"
         e.code.contains("turnstile", ignoreCase = true) ||
             e.code.contains("captcha", ignoreCase = true) -> "err_turnstile_failed"
         e.status == 401 || e.status == 403 -> "err_auth_failed"
