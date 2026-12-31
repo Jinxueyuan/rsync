@@ -8,7 +8,10 @@ import com.rsync.shared.db.defaultDatabaseFilePath
 import com.rsync.shared.db.openSyncDatabase
 import com.rsync.shared.network.ApiClient
 import com.rsync.shared.network.ApiException
+import com.rsync.shared.network.ServerUrlException
 import com.rsync.shared.network.StoredTokens
+import com.rsync.shared.network.serverOriginOrNull
+import com.rsync.shared.network.validateServerBaseUrl
 import com.rsync.shared.protocol.PatchVaultRequest
 import com.rsync.shared.protocol.PurgeRequest
 import com.rsync.shared.protocol.SessionDto
@@ -52,39 +55,85 @@ class RsyncAppController(
             try {
                 E2eeEngine.ensureInitialized()
                 db = openSyncDatabase(databasePath)
-                val baseUrl = secure.get("base_url") ?: "http://127.0.0.1:8787"
+                val storedBaseUrl = secure.get("base_url")
+                val rawBaseUrl = storedBaseUrl ?: "http://127.0.0.1:8787"
                 val deviceId = secure.get("device_id") ?: newDeviceId().also {
                     secure.put("device_id", it)
                 }
+                val language = secure.get("language") ?: "zh"
+                // A stored address that is no longer acceptable (e.g. a
+                // remote http:// saved by an older build) must not receive
+                // the stored tokens: purge them and let the user fix the
+                // address on the auth screen instead of silently using it.
+                val validated = try {
+                    validateServerBaseUrl(rawBaseUrl)
+                } catch (e: ServerUrlException) {
+                    clearTokensSync()
+                    api = null
+                    update {
+                        it.copy(
+                            phase = AppPhase.AUTH,
+                            baseUrl = rawBaseUrl,
+                            deviceId = deviceId,
+                            language = language,
+                            unlockedVaultIds = loadUnlockedVaultIds(),
+                            error = e.message
+                        )
+                    }
+                    return@withContext
+                }
+                val baseUrl = validated.normalizedUrl
                 val access = secure.get("access_token")
                 val refresh = secure.get("refresh_token")
                 val sessionId = secure.get("session_id")
                 val client = ApiClient(baseUrl)
                 client.onTokensChanged = { t -> kotlinx.coroutines.runBlocking { persistTokens(t) } }
+                var authError: String? = null
                 if (access != null && refresh != null) {
-                    client.loadTokens(StoredTokens(access, refresh, sessionId))
-                    api = client
-                    try {
-                        val dash = client.dashboard()
-                        val unlocked = loadUnlockedVaultIds()
-                        update {
-                            it.copy(
-                                phase = AppPhase.VAULTS,
-                                baseUrl = baseUrl,
-                                deviceId = deviceId,
-                                email = secureGetSync("email") ?: "",
-                                language = secureGetSync("language") ?: "zh",
-                                vaults = dash.vaults,
-                                totalUsedBytes = dash.totalUsedBytes,
-                                quotaBytes = dash.quotaBytes,
-                                unlockedVaultIds = unlocked
-                            )
+                    val storedOrigin = secure.get("token_origin")
+                    val boundOrigin = when {
+                        // Legacy install: tokens were stored before origin
+                        // binding existed. Bind them to the currently stored
+                        // base_url rather than logging everyone out; from
+                        // now on the binding is recorded and enforced.
+                        storedOrigin.isNullOrBlank() -> validated.origin.also {
+                            secure.put("token_origin", it)
                         }
-                        return@withContext
-                    } catch (_: Exception) {
-                        client.clearTokens()
-                        clearTokensSync()
+                        else -> serverOriginOrNull(storedOrigin)
                     }
+                    if (boundOrigin != validated.origin) {
+                        // Tokens belong to a different server: clear them
+                        // without ever sending them to this origin.
+                        clearTokensSync()
+                        authError = "服务器地址已变更，已清除旧服务器的登录状态，请重新登录"
+                    } else {
+                        client.loadTokens(StoredTokens(access, refresh, sessionId, validated.origin))
+                        api = client
+                        try {
+                            val dash = client.dashboard()
+                            val unlocked = loadUnlockedVaultIds()
+                            update {
+                                it.copy(
+                                    phase = AppPhase.VAULTS,
+                                    baseUrl = baseUrl,
+                                    deviceId = deviceId,
+                                    email = secureGetSync("email") ?: "",
+                                    language = language,
+                                    vaults = dash.vaults,
+                                    totalUsedBytes = dash.totalUsedBytes,
+                                    quotaBytes = dash.quotaBytes,
+                                    unlockedVaultIds = unlocked
+                                )
+                            }
+                            return@withContext
+                        } catch (_: Exception) {
+                            client.clearTokens()
+                            clearTokensSync()
+                        }
+                    }
+                } else if (access != null || refresh != null || sessionId != null) {
+                    // Incomplete token set cannot be used; do not keep it.
+                    clearTokensSync()
                 }
                 api = client
                 update {
@@ -92,7 +141,9 @@ class RsyncAppController(
                         phase = AppPhase.AUTH,
                         baseUrl = baseUrl,
                         deviceId = deviceId,
-                        unlockedVaultIds = loadUnlockedVaultIds()
+                        language = language,
+                        unlockedVaultIds = loadUnlockedVaultIds(),
+                        error = authError
                     )
                 }
             } catch (e: Exception) {
@@ -117,34 +168,66 @@ class RsyncAppController(
         if (t.accessToken != null) secure.put("access_token", t.accessToken) else secure.remove("access_token")
         if (t.refreshToken != null) secure.put("refresh_token", t.refreshToken) else secure.remove("refresh_token")
         if (t.sessionId != null) secure.put("session_id", t.sessionId) else secure.remove("session_id")
+        // Record which origin issued the tokens alongside them.
+        if (t.origin != null) secure.put("token_origin", t.origin) else secure.remove("token_origin")
     }
 
     private suspend fun clearTokensSync() {
         secure.remove("access_token")
         secure.remove("refresh_token")
         secure.remove("session_id")
+        secure.remove("token_origin")
     }
 
     override fun setBaseUrl(url: String) {
-        update { it.copy(baseUrl = url.trim().trimEnd('/')) }
+        // Keep the raw text while typing (normalizing here would eat the
+        // slashes of "https://"); it is validated on login/register and
+        // inline in the auth UI.
+        update { it.copy(baseUrl = url) }
     }
 
+    /**
+     * Returns a client for the address currently in state, validating it
+     * first (invalid or remote-http addresses throw and surface as an error
+     * instead of being used silently). Switching to a different base URL
+     * clears the old server's tokens before any request is made. The new
+     * address itself is only persisted after a successful login/register.
+     */
     private suspend fun ensureClient(): ApiClient {
+        val validated = validateServerBaseUrl(_state.value.baseUrl)
+        if (_state.value.baseUrl != validated.normalizedUrl) {
+            update { it.copy(baseUrl = validated.normalizedUrl) }
+        }
         val current = api
-        val state = _state.value
-        if (current != null && current.baseUrl == state.baseUrl.trim().trimEnd('/')) return current
+        if (current != null && current.baseUrl == validated.normalizedUrl) return current
+        val storedBaseUrl = secure.get("base_url")
+        val storedNormalized = storedBaseUrl?.let {
+            try {
+                validateServerBaseUrl(it).normalizedUrl
+            } catch (_: ServerUrlException) {
+                null
+            }
+        }
+        val persistedOrigin = secure.get("token_origin")?.let { serverOriginOrNull(it) }
+        val hasPersistedTokens = secure.get("access_token") != null ||
+            secure.get("refresh_token") != null
+        if (current != null ||
+            (storedBaseUrl != null && storedNormalized != validated.normalizedUrl) ||
+            (hasPersistedTokens && persistedOrigin != validated.origin)
+        ) {
+            current?.clearTokens()
+            clearTokensSync()
+        }
         current?.close()
-        val client = ApiClient(state.baseUrl.trim().trimEnd('/'))
+        val client = ApiClient(validated.normalizedUrl)
         client.onTokensChanged = { t -> kotlinx.coroutines.runBlocking { persistTokens(t) } }
         api = client
-        secure.put("base_url", client.baseUrl)
         return client
     }
 
     override suspend fun login(email: String, password: String, turnstileToken: String, deviceName: String) {
         runBusy {
             val client = ensureClient()
-            secure.put("base_url", client.baseUrl)
             val resp = client.login(
                 email = email.trim(),
                 password = password,
@@ -152,6 +235,9 @@ class RsyncAppController(
                 deviceId = _state.value.deviceId,
                 deviceName = deviceName.ifBlank { "rsync desktop" }
             )
+            // Only persist the (possibly new) server address once login has
+            // actually succeeded against it.
+            secure.put("base_url", client.baseUrl)
             secure.put("email", resp.user.email)
             update { it.copy(email = resp.user.email) }
             refreshVaultsInternal(client)
@@ -162,7 +248,6 @@ class RsyncAppController(
     override suspend fun register(email: String, password: String, turnstileToken: String, deviceName: String) {
         runBusy {
             val client = ensureClient()
-            secure.put("base_url", client.baseUrl)
             val resp = client.register(
                 email = email.trim(),
                 password = password,
@@ -170,6 +255,9 @@ class RsyncAppController(
                 deviceId = _state.value.deviceId,
                 deviceName = deviceName.ifBlank { "rsync desktop" }
             )
+            // Only persist the (possibly new) server address once
+            // registration has actually succeeded against it.
+            secure.put("base_url", client.baseUrl)
             secure.put("email", resp.user.email)
             update { it.copy(email = resp.user.email) }
             refreshVaultsInternal(client)
@@ -207,10 +295,8 @@ class RsyncAppController(
                     keyEnvelope = envelope
                 )
             )
-            val recovery = E2eeEngine.generateRecoveryKey()
             storeVaultKey(vault.id, vaultKey)
             refreshVaultsInternal(client)
-            update { it.copy(recoveryKey = recovery) }
             log("已创建 Vault: ${vault.name}")
         }
     }
@@ -375,14 +461,6 @@ class RsyncAppController(
         // Engines keep running in the background; the vault list shows which ones
         // are syncing so the user can return to any of them.
         update { it.copy(phase = AppPhase.VAULTS, selectedVault = null) }
-    }
-
-    suspend fun regenerateRecoveryKey() {
-        update { it.copy(recoveryKey = E2eeEngine.generateRecoveryKey()) }
-    }
-
-    override fun dismissRecoveryKey() {
-        update { it.copy(recoveryKey = null) }
     }
 
     override fun clearError() {

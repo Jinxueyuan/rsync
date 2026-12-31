@@ -28,6 +28,29 @@ val hasReleaseSigning = listOf(
     releaseKeyPassword
 ).all { !it.isNullOrBlank() }
 
+// Names only (never values) of the missing release-signing inputs, for error
+// messages. A partially configured signing setup counts as not configured.
+val missingReleaseSigning = listOfNotNull(
+    if (releaseStorePath.isNullOrBlank()) "ANDROID_KEYSTORE_PATH (or key.properties: storeFile)" else null,
+    if (releaseStorePassword.isNullOrBlank()) "ANDROID_KEYSTORE_PASSWORD (or key.properties: storePassword)" else null,
+    if (releaseKeyAlias.isNullOrBlank()) "ANDROID_KEY_ALIAS (or key.properties: keyAlias)" else null,
+    if (releaseKeyPassword.isNullOrBlank()) "ANDROID_KEY_PASSWORD (or key.properties: keyPassword)" else null
+)
+val releaseStoreFile = releaseStorePath?.takeIf { it.isNotBlank() }?.let { rootProject.file(it) }
+
+// Explicit opt-in for local trial builds only: -PallowDebugSignedRelease=true
+// signs the release build with the debug key. Default off; never set this in
+// CI or for anything that will be distributed.
+val allowDebugSignedRelease =
+    findProperty("allowDebugSignedRelease")?.toString()?.toBoolean() == true
+if (allowDebugSignedRelease && !hasReleaseSigning) {
+    logger.warn(
+        "WARNING: -PallowDebugSignedRelease=true is set and no release signing " +
+            "is configured, so the release build will be signed with the DEBUG " +
+            "key. Do not distribute this APK."
+    )
+}
+
 kotlin {
     androidTarget {
         compilerOptions {
@@ -94,12 +117,15 @@ android {
     }
     buildTypes {
         getByName("release") {
-            // Use the configured release keystore when available; otherwise sign with the debug
-            // keystore so tag builds always produce an installable release APK.
-            signingConfig = if (hasReleaseSigning) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
+            // Fail closed: never silently fall back to the debug key. Without
+            // release signing (and without the explicit local-trial opt-in)
+            // the signing config is left unset and verifyReleaseSigning
+            // fails assembleRelease/bundleRelease before packaging; even if
+            // that check were skipped with -x, the result would be an
+            // unsigned APK, not a debug-signed one masquerading as release.
+            when {
+                hasReleaseSigning -> signingConfig = signingConfigs.getByName("release")
+                allowDebugSignedRelease -> signingConfig = signingConfigs.getByName("debug")
             }
         }
     }
@@ -110,6 +136,49 @@ android {
     packaging {
         resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
     }
+}
+
+// Guards release packaging only: debug builds, unit tests, IDE sync and the
+// desktop distributable are unaffected. Wired as a dependency of the Android
+// release assemble/bundle/package tasks below, so it runs before packaging.
+val verifyReleaseSigning = tasks.register("verifyReleaseSigning") {
+    group = "verification"
+    description = "Fails the Android release build unless release signing is " +
+        "configured (or debug signing was explicitly opted into for local trials)."
+    doLast {
+        when {
+            hasReleaseSigning -> {
+                if (releaseStoreFile == null || !releaseStoreFile.isFile) {
+                    throw GradleException(
+                        "Release signing is configured but the keystore file " +
+                            "does not exist: ${releaseStoreFile?.absolutePath}. " +
+                            "Check ANDROID_KEYSTORE_PATH / key.properties storeFile."
+                    )
+                }
+            }
+            allowDebugSignedRelease -> {
+                println(
+                    "WARNING: building a DEBUG-signed release APK because " +
+                        "-PallowDebugSignedRelease=true was passed. " +
+                        "Do not distribute this APK."
+                )
+            }
+            else -> throw GradleException(
+                "Refusing to build an Android release APK without release " +
+                    "signing (it would otherwise fall back to the debug key). " +
+                    "Missing: ${missingReleaseSigning.joinToString(", ")}. " +
+                    "Configure them via environment variables or key.properties " +
+                    "(see key.properties.example), or pass " +
+                    "-PallowDebugSignedRelease=true for a local trial build " +
+                    "signed with the debug key."
+            )
+        }
+    }
+}
+tasks.matching {
+    it.name in setOf("assembleRelease", "bundleRelease", "packageRelease", "installRelease")
+}.configureEach {
+    dependsOn(verifyReleaseSigning)
 }
 
 compose.desktop {

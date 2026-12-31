@@ -56,7 +56,7 @@ flowchart LR
 
 ### 3.1 密钥层级与派生规则
 
-1. **主口令与恢复密钥**：用户在 KMP 终端创建首个 Vault 时设置独立 E2EE 主口令，终端同时生成 256-bit 随机 Recovery Key（以 Base32 分组展示供用户离线备份）。服务端不具备重置或恢复 E2EE 密钥的能力。
+1. **主口令（暂无恢复密钥）**：用户在 KMP 终端创建首个 Vault 时设置独立 E2EE 主口令。当前协议每 Vault 只有一条 passphrase envelope，尚不支持恢复密钥 envelope；主口令丢失后 Vault 无法找回，服务端也不具备重置或恢复 E2EE 密钥的能力。旧版本展示的恢复密钥从未绑定 VaultKey，不能用于恢复。
 2. **MasterKey 派生**：终端使用 **Argon2id** 固定参数（`m_kib = 65536`、`t = 3`、`p = 1`、32 字节 CSPRNG `kdf_salt`）从主口令派生 32 字节 `MasterKey`。
 3. **VaultKey 封装**：每个 Vault 在终端本地生成独立的 32 字节 CSPRNG `VaultKey`，使用 `XChaCha20-Poly1305`（24 字节随机 `wrap_nonce`，密钥为 `MasterKey`）封装为 `wrapped_vault_key` 存入 D1。新设备登录后拉取密钥信封并在本地输入主口令解封 `VaultKey`，AEAD Tag 校验失败即判定口令错误。
 4. **子密钥隔离派生（HKDF-SHA256）**：终端从 `VaultKey` 派生三把专用子密钥：

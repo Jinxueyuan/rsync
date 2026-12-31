@@ -171,7 +171,12 @@ class WsClient(
                     }
                 }
             } catch (e: ApiException) {
-                if (e.code == "session_revoked" || e.status == 401 && e.code != "unauthorized") {
+                if (e.code == "insecure_ws_url") {
+                    // Server handed out a non-wss / cross-origin WS URL; retrying
+                    // will not fix it, so stop instead of looping forever.
+                    onStatus("error:insecure_ws_url")
+                    shouldStop = true
+                } else if (e.code == "session_revoked" || e.status == 401 && e.code != "unauthorized") {
                     onSessionRevoked()
                     shouldStop = true
                 } else if (e.code == "unauthorized") {

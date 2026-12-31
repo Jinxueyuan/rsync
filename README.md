@@ -28,7 +28,7 @@ rsync/
 - **Sync engine**: local disk + Room snapshot + remote change deltas; 400ms debounced recursive directory watcher (WatchService with polling fallback for Android), startup full scan, missing-blob batching, 4-way concurrent chunk uploads, cross-version chunk dedup at the same chunk index, optimistic commit with `stale_revision`/`missing_blobs`/`path_conflict` handling, three-way line merge for text files, deterministic `<stem>.conflict-<device_id>-<timestamp><ext>` conflict copies, atomic temp-dir writes, and 500ms write suppression loop prevention.
 - **Realtime channel**: WebSocket Hibernation client with `sync.v1, sync.auth.<token>` subprotocol handshake, `hello`/`hello_ack`, exact 30s heartbeat frames with 10s ack timeout, 840s `reauthenticate`, close-code handling (`1000/1001`, `1012`, `4401/4403`), and exponential backoff `1s→2s→4s→8s→16s→30s` with ±20% jitter.
 - **Local storage**: Room KMP database with `local_sync_state`, `pending_transfers`, `vault_cursors`; ancestor text snapshots stored encrypted for three-way merge.
-- **UI**: Compose Multiplatform Material 3 UI with platform-adaptive navigation (Windows left rail, Android bottom bar): auth, vault dashboard with quota bar and create/unlock/policy/purge/delete actions, realtime sync view with folder switch/file list/events, device session management, recovery key display.
+- **UI**: Compose Multiplatform Material 3 UI with platform-adaptive navigation (Windows left rail, Android bottom bar): auth, vault dashboard with quota bar and create/unlock/policy/purge/delete actions, realtime sync view with folder switch/file list/events, device session management.
 
 ## Build & test
 
@@ -79,4 +79,4 @@ The test registers a user, creates a Vault with a real key envelope, unlocks it 
 
 - The E2EE master passphrase is independent from the server login password. Only ciphertext envelopes and encrypted metadata leave the device.
 - Default vault root is `~/RsyncVaults/<vaultId>` (on Android under the app files directory); it can be changed from the sync screen.
-- The bundled recovery key is shown once at Vault creation for offline backup; the server cannot reset or recover E2EE keys.
+- There is currently no recovery key: if the master passphrase is lost, the Vault cannot be recovered. The server cannot reset or recover E2EE keys. (Recovery keys shown by older versions were never bound to the VaultKey and cannot recover anything.)

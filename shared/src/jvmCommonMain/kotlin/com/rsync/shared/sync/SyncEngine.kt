@@ -1,5 +1,6 @@
 package com.rsync.shared.sync
 
+import com.rsync.shared.crypto.Digest
 import com.rsync.shared.crypto.E2eeEngine
 import com.rsync.shared.crypto.EncryptedMetaPlain
 import com.rsync.shared.db.ChunkRef
@@ -67,9 +68,47 @@ class SyncEngine(
     private var wsClient: WsClient? = null
     private val tmpDir = File(rootDir, ".sync-tmp")
 
+    // Pull/commit coordination (all mutated only while syncMutex is held):
+    // pullDepth > 0 while a pullChangesInternal loop is on the stack;
+    // deferPullDepth > 0 during a batch (startup scan / watcher batch) whose
+    // commits share one pull at the end instead of pulling per commit.
+    private var pullDepth = 0
+    private var deferPullDepth = 0
+    private var deferredPullCursor: Long? = null
+
+    /**
+     * Sentinel proving this root directory is the folder previously synced for
+     * this vault. Lives under .rsync-state/ (already skipped by scan/watcher).
+     * Written only after a scan whose result looks plausible (see
+     * scanLocalGuarded); a missing sentinel plus an empty root while the DB
+     * tracks many files means "wrong/unmounted/wiped folder", not "user
+     * deleted everything", so delete propagation is aborted.
+     */
+    private val sentinelFile: File
+        get() = File(
+            File(rootDir, ".rsync-state"),
+            "vault-" + vaultId.replace(Regex("[^A-Za-z0-9._-]"), "_") + ".sentinel"
+        )
+
     suspend fun start() {
         E2eeEngine.ensureInitialized()
-        rootDir.mkdirs()
+        // Never recreate a missing root when the DB already tracks files:
+        // an unmounted drive / moved folder would otherwise reappear as an
+        // empty directory and the startup scan would propagate a mass delete.
+        // (Callers that pre-create the directory are still covered by the
+        // sentinel + bulk-delete guards in scanLocalGuarded.)
+        val trackedActive = dao.statesForVault(vaultId).count { !it.isDeleted }
+        if (!rootDir.isDirectory) {
+            if (trackedActive > 0) {
+                onEvent("root_missing:${rootDir.path}:tracked=$trackedActive")
+                return
+            }
+            rootDir.mkdirs()
+        }
+        if (!rootDir.isDirectory || !rootDir.canRead()) {
+            onEvent("root_unreadable:${rootDir.path}:tracked=$trackedActive")
+            return
+        }
         tmpDir.mkdirs()
         syncMutex.withLock {
             pullChangesInternal(forceFileId = null)
@@ -132,6 +171,8 @@ class SyncEngine(
     private suspend fun handleLocalPaths(paths: Set<String>) {
         syncMutex.withLock {
             E2eeEngine.ensureInitialized()
+            deferPullDepth++
+            try {
             for (raw in paths) {
                 val path = normalizeOrNull(raw) ?: continue
                 if (skipInternal(path)) continue
@@ -151,6 +192,10 @@ class SyncEngine(
                     }
                 }
             }
+            } finally {
+                deferPullDepth--
+                if (deferPullDepth == 0) flushDeferredPullAfterCommit()
+            }
         }
     }
 
@@ -169,15 +214,75 @@ class SyncEngine(
     // -----------------------------------------------------------------------
 
     private suspend fun scanLocalInternal() {
-        if (!rootDir.exists()) return
+        deferPullDepth++
+        try {
+            scanLocalGuarded()
+        } finally {
+            deferPullDepth--
+            if (deferPullDepth == 0) flushDeferredPullAfterCommit()
+        }
+    }
+
+    /**
+     * Startup scan with mass-delete protection. Delete propagation (tracked
+     * file missing on disk -> commit delete) is aborted for this scan, while
+     * uploads of present files still proceed, when any of these hold:
+     *  - the directory walk reported errors (unreadable subtree): missing
+     *    files may simply be invisible, not deleted;
+     *  - the sentinel exists but names a different vault (wrong folder);
+     *  - no sentinel, an empty root, and >10 tracked files: the classic
+     *    unmounted/wiped/wrong-folder case. Stock users upgrading (no
+     *    sentinel yet) with a non-empty, plausible scan get the sentinel
+     *    written below and sync normally; an empty root with <=10 tracked
+     *    files is treated as a legitimate delete-all / first sync;
+     *  - pending deletes exceed max(10, tracked/2): a bulk disappearance is
+     *    far more likely to be a mount/permission accident than intent.
+     *    Trade-off: a genuine bulk delete done while the app was closed
+     *    will not propagate from the startup scan (event
+     *    scan_delete_aborted:... is emitted); deleting while running, or in
+     *    smaller batches, still propagates. The sentinel is only written
+     *    after a plausible scan, so an aborted scan re-evaluates next start
+     *    instead of blessing a wrong folder.
+     */
+    private suspend fun scanLocalGuarded() {
+        if (!rootDir.isDirectory) {
+            onEvent("scan_delete_aborted:root_missing:${rootDir.path}")
+            return
+        }
         val diskPaths = mutableSetOf<String>()
-        rootDir.walkTopDown().forEach { file ->
-            if (file.isFile) {
-                val rel = relativePath(file)
-                if (!skipInternal(rel)) {
-                    normalizeOrNull(rel)?.let { diskPaths.add(it) }
+        val walkErrors = mutableListOf<String>()
+        rootDir.walkTopDown()
+            .onFail { file, e -> walkErrors.add("${file.path}:${e.message}") }
+            .forEach { file ->
+                if (file.isFile) {
+                    val rel = relativePath(file)
+                    if (!skipInternal(rel)) {
+                        normalizeOrNull(rel)?.let { diskPaths.add(it) }
+                    }
                 }
             }
+        val activeStates = dao.statesForVault(vaultId).filter { !it.isDeleted }
+        val pendingDeletes = activeStates.filter { it.path !in diskPaths }
+        val deleteThreshold = maxOf(10, activeStates.size / 2)
+        val sentinel = readSentinel()
+        var abortReason: String? = when {
+            walkErrors.isNotEmpty() ->
+                "walk_error:${walkErrors.first()}:errors=${walkErrors.size}"
+            sentinel != null && sentinel != vaultId ->
+                "sentinel_mismatch"
+            sentinel == null && diskPaths.isEmpty() && activeStates.size > 10 ->
+                "empty_root_without_sentinel:tracked=${activeStates.size}"
+            pendingDeletes.size > deleteThreshold ->
+                "bulk_delete:pending=${pendingDeletes.size}:tracked=${activeStates.size}:threshold=$deleteThreshold"
+            else -> null
+        }
+        if (abortReason == null && sentinel == null && !writeSentinel()) {
+            // Cannot prove this folder on the next start; do not propagate
+            // deletes from a scan we cannot bless.
+            abortReason = "sentinel_write_failed"
+        }
+        if (abortReason != null) {
+            onEvent("scan_delete_aborted:$abortReason")
         }
         for (path in diskPaths) {
             try {
@@ -186,16 +291,67 @@ class SyncEngine(
                 onEvent("upload_failed:$path:${e.message}")
             }
         }
-        val states = dao.statesForVault(vaultId)
-        for (state in states) {
-            if (!state.isDeleted && state.path !in diskPaths) {
-                try {
-                    handleLocalDeleteInternal(state.path)
-                } catch (e: Exception) {
-                    onEvent("delete_failed:${state.path}:${e.message}")
-                }
+        if (abortReason != null) return
+        for (state in pendingDeletes) {
+            try {
+                handleLocalDeleteInternal(state.path)
+            } catch (e: Exception) {
+                onEvent("delete_failed:${state.path}:${e.message}")
             }
         }
+    }
+
+    /** Returns the vaultId recorded in the sentinel, or null if absent/unreadable-as-absent. */
+    private fun readSentinel(): String? {
+        val file = sentinelFile
+        if (!file.isFile) return null
+        return try {
+            file.readText().trim().ifEmpty { "" }
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun writeSentinel(): Boolean = try {
+        sentinelFile.parentFile?.mkdirs()
+        sentinelFile.writeText(vaultId + "\n")
+        sentinelFile.isFile
+    } catch (_: Exception) {
+        false
+    }
+
+    /**
+     * True when the file on disk holds content that was never synced for
+     * [state]: whole-file hash compared against the synced snapshot hash
+     * (mtime/size only as a fallback for legacy states without a hash, and
+     * an unreadable file counts as dirty so it is preserved, not deleted).
+     */
+    private fun isLocalDirty(state: LocalSyncState, file: File): Boolean {
+        if (!file.exists() || !file.isFile) return false
+        if (state.wholePlainSha256.isNotEmpty()) {
+            return try {
+                Digest.sha256Hex(file.readBytes()) != state.wholePlainSha256
+            } catch (_: Exception) {
+                true
+            }
+        }
+        return file.lastModified() != state.localMtimeMs ||
+            file.length() != state.localSizeBytes
+    }
+
+    /** Saves [content] as a conflict copy next to [normalizedPath] and uploads it as a new file. */
+    private suspend fun saveConflictCopy(normalizedPath: String, content: ByteArray): String {
+        val conflictPath = uniqueConflictPath(normalizedPath)
+        writeRawFile(fileFor(conflictPath), content)
+        suppress(conflictPath)
+        try {
+            handleLocalUpsertInternal(conflictPath, forceReencrypt = false)
+        } catch (e: Exception) {
+            // The copy stays on disk; the next scan/watcher pass uploads it.
+            onEvent("conflict_upload_failed:$conflictPath:${e.message}")
+        }
+        onEvent("conflict:$normalizedPath -> $conflictPath")
+        return conflictPath
     }
 
     private fun chunkBytes(bytes: ByteArray): List<ByteArray> {
@@ -341,7 +497,6 @@ class SyncEngine(
             dao.deleteTransfer(transferId)
         }
         val result = response.results.firstOrNull() ?: return
-        advanceCursor(response.cursor)
         val baseSnapshot = if (bytes.size <= 512 * 1024 && ThreeWayMerge.isProbablyText(bytes)) {
             E2eeEngine.encryptBaseSnapshot(contentKey, vaultId, fileId, bytes)
         } else {
@@ -366,6 +521,9 @@ class SyncEngine(
         )
         dao.upsertState(newState)
         onEvent("uploaded:$normalized")
+        // State first (so our own echo is recognised by versionId), then pull
+        // up to the commit cursor instead of jumping straight to it.
+        pullAfterCommit(response.cursor)
     }
 
     private suspend fun handleLocalDeleteInternal(path: String) {
@@ -401,7 +559,6 @@ class SyncEngine(
                 throw e
             }
             val result = response.results.firstOrNull() ?: return
-            advanceCursor(response.cursor)
             dao.upsertState(
                 state.copy(
                     isDeleted = true,
@@ -412,6 +569,7 @@ class SyncEngine(
                 )
             )
             onEvent("deleted:$path")
+            pullAfterCommit(response.cursor)
         } finally {
             dao.deleteTransfer(transferId)
         }
@@ -436,20 +594,23 @@ class SyncEngine(
         }
         pullChangesInternal(forceFileId = fileId)
         val refreshed = dao.stateFor(fileId)
-        val target = fileFor(normalizedPath)
         if (refreshed == null || refreshed.isDeleted) {
             // Remote deleted the file while it was modified locally; local edit wins via upsert.
-            writeAtomic(normalizedPath, target, localContent)
+            writeAtomic(normalizedPath, fileFor(normalizedPath), localContent)
             handleLocalUpsertInternal(normalizedPath, forceReencrypt = false)
             return
         }
+        // The remote version may live at a renamed path; merge/resurrect
+        // there instead of recreating the old path.
+        val effectivePath = refreshed.path
+        val target = fileFor(effectivePath)
         if (!target.exists()) {
-            writeAtomic(normalizedPath, target, localContent)
-            handleLocalUpsertInternal(normalizedPath, forceReencrypt = false)
+            writeAtomic(effectivePath, target, localContent)
+            handleLocalUpsertInternal(effectivePath, forceReencrypt = false)
             return
         }
         val remoteContent = target.readBytes()
-        resolveConflictContent(normalizedPath, fileId, localContent, remoteContent, base)
+        resolveConflictContent(effectivePath, fileId, localContent, remoteContent, base)
     }
 
     private suspend fun resolvePathConflict(normalizedPath: String, localContent: ByteArray) {
@@ -528,56 +689,125 @@ class SyncEngine(
     // -----------------------------------------------------------------------
 
     private suspend fun pullChangesInternal(forceFileId: String?) {
-        var cursor = dao.cursorFor(vaultId)?.lastCursor ?: 0L
-        var safety = 0
-        while (safety++ < 1000) {
-            val response = api.changes(vaultId, cursor, 100)
-            for (change in response.changes) {
-                try {
-                    applyRemoteChange(change, forceFileId)
-                } catch (e: Exception) {
-                    onEvent("apply_failed:${change.fileId}:${e.message}")
-                    throw e
+        pullDepth++
+        try {
+            var cursor = dao.cursorFor(vaultId)?.lastCursor ?: 0L
+            var safety = 0
+            while (safety++ < 1000) {
+                val response = api.changes(vaultId, cursor, 100)
+                for (change in response.changes) {
+                    try {
+                        applyRemoteChange(change, forceFileId)
+                    } catch (e: Exception) {
+                        onEvent("apply_failed:${change.fileId}:${e.message}")
+                        throw e
+                    }
+                    // Monotonic: a nested pull (conflict resolution) may
+                    // already have advanced the stored cursor further; never
+                    // move it backwards over applied changes.
+                    cursor = maxOf(cursor, change.cursor)
+                    advanceCursorMonotonic(cursor)
                 }
-                cursor = change.cursor
-                dao.upsertCursor(VaultCursor(vaultId, cursor, nowMillis()))
-            }
-            if (!response.hasMore) {
-                if (response.latestCursor > cursor) {
-                    cursor = response.latestCursor
-                    dao.upsertCursor(VaultCursor(vaultId, cursor, nowMillis()))
+                if (!response.hasMore || response.changes.isEmpty()) {
+                    if (response.latestCursor > cursor) {
+                        cursor = response.latestCursor
+                        advanceCursorMonotonic(cursor)
+                    }
+                    break
                 }
-                break
             }
-            if (response.changes.isEmpty()) {
-                if (response.latestCursor > cursor) {
-                    cursor = response.latestCursor
-                    dao.upsertCursor(VaultCursor(vaultId, cursor, nowMillis()))
-                }
-                break
-            }
+        } finally {
+            pullDepth--
         }
     }
 
-    private suspend fun advanceCursor(cursor: Long) {
+    private suspend fun advanceCursorMonotonic(cursor: Long) {
         val current = dao.cursorFor(vaultId)?.lastCursor ?: 0L
         if (cursor > current) {
             dao.upsertCursor(VaultCursor(vaultId, cursor, nowMillis()))
         }
     }
 
+    /**
+     * After a successful commit, pull instead of jumping the cursor to the
+     * commit response cursor. Server semantics (rsync-server coordinator):
+     * the changelog cursor is a per-vault AUTOINCREMENT, globally monotonic
+     * across devices, and the commit response cursor is the rowid of *our*
+     * changelog row. Another device's commit that landed after our last
+     * pull but before ours therefore has a smaller cursor; advancing
+     * straight to our cursor would skip it forever. Pulling applies those
+     * intervening changes in order; our own echo is skipped in
+     * applyRemoteChange by matching versionId/revision against local state.
+     * A failed pull leaves the cursor behind (nothing is skipped) and the
+     * next pull/WS/start retries; the commit itself already succeeded, so
+     * the failure is reported as an event, not thrown as an upload failure.
+     */
+    private suspend fun pullAfterCommit(commitCursor: Long) {
+        if (pullDepth > 0) {
+            // A pull loop is already on the stack (this commit came from
+            // conflict resolution while applying a change). That loop keeps
+            // fetching past the change being applied, and the cursor is
+            // never advanced over the intervening rows, so nothing is
+            // skipped even if this commit is only picked up by a later pull.
+            return
+        }
+        if (deferPullDepth > 0) {
+            deferredPullCursor = maxOf(deferredPullCursor ?: commitCursor, commitCursor)
+            return
+        }
+        try {
+            pullChangesInternal(forceFileId = null)
+        } catch (e: Exception) {
+            onEvent("pull_after_commit_failed:$commitCursor:${e.message}")
+        }
+    }
+
+    private suspend fun flushDeferredPullAfterCommit() {
+        val cursor = deferredPullCursor ?: return
+        deferredPullCursor = null
+        pullAfterCommit(cursor)
+    }
+
     private suspend fun applyRemoteChange(change: ChangeItem, forceFileId: String?) {
+        val existingById = dao.stateFor(change.fileId)
+        // Already-applied change (typically our own commit echo seen by the
+        // pull-after-commit): the local state already records this exact
+        // version, so re-applying would at best re-download and at worst
+        // treat a newer local edit as a conflict against ourselves.
+        if (existingById != null && existingById.versionId.isNotEmpty() &&
+            existingById.versionId == change.versionId &&
+            existingById.revision >= change.revision
+        ) {
+            return
+        }
         val normalizedPath = E2eeEngine.decryptPath(pathKey, vaultId, change.fileId, change.encryptedPath)
         val target = fileFor(normalizedPath)
-        val existingById = dao.stateFor(change.fileId)
         val stateAtPath = dao.stateForPath(vaultId, normalizedPath)
 
         if (change.op == "delete" || change.deletedAt != null) {
             val owner = existingById ?: if (stateAtPath?.fileId == change.fileId) stateAtPath else null
             if (owner != null) {
-                if (target.exists() && (stateAtPath == null || stateAtPath.fileId == change.fileId)) {
-                    suppress(normalizedPath)
-                    target.delete()
+                // Preserve unsynced local edits before honouring the remote
+                // delete: a dirty file is first saved (and uploaded) as a
+                // conflict copy, then the original is removed. When this
+                // pull is forced by stale-conflict resolution the caller
+                // already holds the local content and resurrects it, so
+                // copying here would duplicate it.
+                val preserveDirty = forceFileId != change.fileId
+                val conflictCopies = mutableListOf<Pair<String, ByteArray>>()
+                val savedHashes = mutableSetOf<String>()
+                for (candidate in listOf(owner.path, normalizedPath).distinct()) {
+                    if (candidate != owner.path && stateAtPath?.fileId != change.fileId) continue
+                    val candidateFile = fileFor(candidate)
+                    if (!candidateFile.exists() || !candidateFile.isFile) continue
+                    if (preserveDirty && isLocalDirty(owner, candidateFile)) {
+                        val bytes = candidateFile.readBytes()
+                        if (savedHashes.add(Digest.sha256Hex(bytes))) {
+                            conflictCopies.add(candidate to bytes)
+                        }
+                    }
+                    suppress(candidate)
+                    candidateFile.delete()
                 }
                 dao.upsertState(
                     owner.copy(
@@ -594,28 +824,28 @@ class SyncEngine(
                         updatedAt = nowMillis()
                     )
                 )
+                for ((candidate, bytes) in conflictCopies) {
+                    saveConflictCopy(candidate, bytes)
+                }
             }
             return
         }
 
         val meta = E2eeEngine.decryptMeta(pathKey, vaultId, change.fileId, change.encryptedMeta)
         val remoteContent = downloadAndDecrypt(change, meta)
-        val oldPathForFile = existingById?.path
-
+        // Remote rename: the tracked local file still lives at oldPath. A
+        // clean old file is simply removed once the new path is written
+        // (move semantics, watcher suppressed); only a dirty old file goes
+        // through conflict handling, reading its content from the old path.
+        val oldPath = existingById?.path?.takeIf { it != normalizedPath }
         val trackedDirty = existingById != null && run {
-            val samePath = existingById.path == normalizedPath
-            val fileExists = target.exists() && target.isFile
-            if (!samePath) {
-                true // remote renamed while local snapshot points elsewhere
-            } else if (existingById.isDeleted) {
-                fileExists && !isSuppressed(normalizedPath)
-            } else if (!fileExists) {
-                false
-            } else if (isSuppressed(normalizedPath)) {
-                false
-            } else {
-                target.lastModified() != existingById.localMtimeMs ||
-                    target.length() != existingById.localSizeBytes
+            when {
+                oldPath != null -> isLocalDirty(existingById, fileFor(oldPath))
+                existingById.isDeleted ->
+                    target.exists() && target.isFile && !isSuppressed(normalizedPath)
+                !target.exists() || !target.isFile -> false
+                isSuppressed(normalizedPath) -> false
+                else -> isLocalDirty(existingById, target)
             }
         }
         val otherTrackedAtPath = stateAtPath != null && stateAtPath.fileId != change.fileId
@@ -623,7 +853,21 @@ class SyncEngine(
             target.exists() && target.isFile
 
         if (forceFileId != change.fileId && (trackedDirty || otherTrackedAtPath)) {
-            val localContent = if (target.exists() && target.isFile) target.readBytes() else null
+            val localContent = when {
+                trackedDirty && oldPath != null ->
+                    fileFor(oldPath).takeIf { it.exists() && it.isFile }?.readBytes()
+                target.exists() && target.isFile -> target.readBytes()
+                else -> null
+            }
+            // A different tracked file displaced at the destination (when
+            // the conflict content came from the old path) is preserved too.
+            val displacedContent = if (otherTrackedAtPath && trackedDirty && oldPath != null &&
+                target.exists() && target.isFile
+            ) {
+                target.readBytes()
+            } else {
+                null
+            }
             val base = existingById?.baseContentEncrypted?.let {
                 try {
                     E2eeEngine.decryptBaseSnapshot(contentKey, vaultId, change.fileId, it)
@@ -635,8 +879,17 @@ class SyncEngine(
             val newState = buildRemoteState(change, normalizedPath, meta, remoteContent)
             dao.upsertState(newState)
             if (localContent != null) {
-                val conflictFileId = if (ExistingConflictIsSameFile(existingById, change.fileId)) change.fileId else change.fileId
-                resolveConflictContent(normalizedPath, conflictFileId, localContent, remoteContent, base)
+                resolveConflictContent(normalizedPath, change.fileId, localContent, remoteContent, base)
+            }
+            if (oldPath != null) {
+                val oldFile = fileFor(oldPath)
+                if (oldFile.exists()) {
+                    suppress(oldPath)
+                    oldFile.delete()
+                }
+            }
+            if (displacedContent != null && !displacedContent.contentEquals(remoteContent)) {
+                saveConflictCopy(normalizedPath, displacedContent)
             }
             return
         }
@@ -651,10 +904,10 @@ class SyncEngine(
 
         // Write the decrypted remote file atomically and suppress watcher echo for 500ms.
         writeAtomic(normalizedPath, target, remoteContent)
-        if (oldPathForFile != null && oldPathForFile != normalizedPath) {
-            val oldFile = fileFor(oldPathForFile)
+        if (oldPath != null) {
+            val oldFile = fileFor(oldPath)
             if (oldFile.exists()) {
-                suppress(oldPathForFile)
+                suppress(oldPath)
                 oldFile.delete()
             }
         }
@@ -663,17 +916,9 @@ class SyncEngine(
         onEvent("downloaded:$normalizedPath")
 
         if (pendingConflictLocal != null) {
-            val conflictPath = uniqueConflictPath(normalizedPath)
-            val conflictFile = fileFor(conflictPath)
-            writeRawFile(conflictFile, pendingConflictLocal)
-            suppress(conflictPath)
-            handleLocalUpsertInternal(conflictPath, forceReencrypt = false)
-            onEvent("conflict:$normalizedPath -> $conflictPath")
+            saveConflictCopy(normalizedPath, pendingConflictLocal)
         }
     }
-
-    private fun ExistingConflictIsSameFile(existing: LocalSyncState?, fileId: String): Boolean =
-        existing?.fileId == fileId
 
     private fun buildRemoteState(
         change: ChangeItem,

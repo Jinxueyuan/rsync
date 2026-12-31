@@ -71,25 +71,6 @@ object E2eeEngine {
 
     fun generateVaultKey(): ByteArray = randomBytes(32)
 
-    /** Generates a 256-bit recovery key formatted as grouped Base32 for offline backup. */
-    fun generateRecoveryKey(): String {
-        val bytes = randomBytes(32)
-        val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
-        var buffer = 0
-        var bits = 0
-        val sb = StringBuilder()
-        for (b in bytes) {
-            buffer = (buffer shl 8) or (b.toInt() and 0xff)
-            bits += 8
-            while (bits >= 5) {
-                bits -= 5
-                sb.append(alphabet[(buffer ushr bits) and 31])
-            }
-        }
-        val raw = sb.toString()
-        return raw.chunked(8).joinToString("-")
-    }
-
     fun createKeyEnvelope(passphrase: String, vaultKey: ByteArray): KeyEnvelopeDto {
         require(vaultKey.size == 32) { "VaultKey must be 32 bytes" }
         val params = KdfParamsDto()

@@ -64,6 +64,9 @@ import com.rsync.app.ui.BrandMark
 import com.rsync.app.ui.ErrorBanner
 import com.rsync.shared.app.AppState
 import com.rsync.shared.app.RsyncController
+import com.rsync.shared.network.ServerUrlError
+import com.rsync.shared.network.ServerUrlException
+import com.rsync.shared.network.validateServerBaseUrl
 import kotlinx.coroutines.launch
 
 /**
@@ -175,6 +178,23 @@ private fun AuthCard(
     onRegister: () -> Unit,
     onDismissError: () -> Unit
 ) {
+    var urlCheckAttempted by remember { mutableStateOf(false) }
+    val urlError = remember(state.baseUrl) {
+        try {
+            validateServerBaseUrl(state.baseUrl)
+            null
+        } catch (e: ServerUrlException) {
+            e
+        }
+    }
+    val submitLogin: () -> Unit = {
+        urlCheckAttempted = true
+        onLogin()
+    }
+    val submitRegister: () -> Unit = {
+        urlCheckAttempted = true
+        onRegister()
+    }
     AppCard(
         modifier = Modifier.widthIn(max = 460.dp).fillMaxWidth(),
         contentPadding = PaddingValues(AppTheme.spacing.xl)
@@ -221,7 +241,7 @@ private fun AuthCard(
             },
             visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
-            keyboardActions = KeyboardActions(onDone = { onLogin() })
+            keyboardActions = KeyboardActions(onDone = { submitLogin() })
         )
 
         Spacer(Modifier.height(AppTheme.spacing.lg))
@@ -234,6 +254,23 @@ private fun AuthCard(
             leadingIcon = Icons.Rounded.Dns,
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next)
         )
+        Spacer(Modifier.height(AppTheme.spacing.xs))
+        if (urlCheckAttempted && urlError != null) {
+            Text(
+                t(
+                    if (urlError.code == ServerUrlError.HTTPS_REQUIRED) "server_url_https_required"
+                    else "server_url_invalid"
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                color = AppTheme.colors.danger
+            )
+        } else {
+            Text(
+                t("server_addr_hint"),
+                style = MaterialTheme.typography.bodySmall,
+                color = AppTheme.colors.textDim
+            )
+        }
         Spacer(Modifier.height(AppTheme.spacing.md))
         AppTextField(
             value = deviceName,
@@ -253,7 +290,7 @@ private fun AuthCard(
             enabled = !state.busy,
             leadingIcon = Icons.Rounded.Shield,
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-            keyboardActions = KeyboardActions(onDone = { onLogin() })
+            keyboardActions = KeyboardActions(onDone = { submitLogin() })
         )
 
         Spacer(Modifier.height(AppTheme.spacing.lg))
@@ -275,7 +312,7 @@ private fun AuthCard(
         Spacer(Modifier.height(AppTheme.spacing.lg))
         Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.spacing.md)) {
             Button(
-                onClick = onLogin,
+                onClick = submitLogin,
                 enabled = !state.busy,
                 modifier = Modifier.weight(1f).height(48.dp),
                 shape = MaterialTheme.shapes.small,
@@ -287,7 +324,7 @@ private fun AuthCard(
                 Text(t("login"), style = MaterialTheme.typography.labelLarge)
             }
             OutlinedButton(
-                onClick = onRegister,
+                onClick = submitRegister,
                 enabled = !state.busy,
                 modifier = Modifier.weight(1f).height(48.dp),
                 shape = MaterialTheme.shapes.small

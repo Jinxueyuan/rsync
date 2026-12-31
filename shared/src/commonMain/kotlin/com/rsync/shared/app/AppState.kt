@@ -37,7 +37,6 @@ data class AppState(
     val audit: List<String> = emptyList(),
     val error: String? = null,
     val busy: Boolean = false,
-    val recoveryKey: String? = null,
     val unlockedVaultIds: Set<String> = emptySet(),
     val language: String = "zh"
 )
@@ -57,7 +56,6 @@ interface RsyncController {
     fun stopVault(vaultId: String)
     fun setActiveVault(vaultId: String)
     fun backToVaults()
-    fun dismissRecoveryKey()
     fun clearError()
     suspend fun purgeHistory(vault: VaultDto, mode: String, days: Int? = null, keepCount: Int? = null, dryRun: Boolean = true)
     suspend fun updatePolicy(vault: VaultDto, retentionDays: Int, maxVersions: Int)

@@ -7,7 +7,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -27,9 +26,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CleaningServices
-import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Edit
@@ -60,8 +57,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -85,7 +80,7 @@ import com.rsync.shared.app.RsyncController
 import com.rsync.shared.protocol.VaultDto
 import kotlinx.coroutines.launch
 
-/** Spaces dashboard: recovery key, quota meter, space creation and the per-space cards. */
+/** Spaces dashboard: quota meter, space creation and the per-space cards. */
 @Composable
 fun VaultsScreen(controller: RsyncController, state: AppState, onOpenSync: () -> Unit) {
     val scope = rememberCoroutineScope()
@@ -98,19 +93,6 @@ fun VaultsScreen(controller: RsyncController, state: AppState, onOpenSync: () ->
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(AppTheme.spacing.lg)
     ) {
-        AnimatedVisibility(
-            visible = state.recoveryKey != null,
-            enter = fadeIn(tween(AppTheme.motion.normal)) + expandVertically(tween(AppTheme.motion.normal)),
-            exit = fadeOut(tween(AppTheme.motion.fast)) + shrinkVertically(tween(AppTheme.motion.fast))
-        ) {
-            state.recoveryKey?.let { recovery ->
-                RecoveryKeyCard(
-                    recovery = recovery,
-                    onDismiss = { controller.dismissRecoveryKey() }
-                )
-            }
-        }
-
         AppCard {
             SectionHeader(title = t("total_capacity"))
             Spacer(Modifier.height(AppTheme.spacing.md))
@@ -265,60 +247,6 @@ fun VaultsScreen(controller: RsyncController, state: AppState, onOpenSync: () ->
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun RecoveryKeyCard(recovery: String, onDismiss: () -> Unit) {
-    val clipboard = LocalClipboardManager.current
-    var copied by remember { mutableStateOf(false) }
-    AppCard(
-        containerColor = AppTheme.colors.warnSoft,
-        borderColor = AppTheme.colors.warn.copy(alpha = 0.4f)
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Rounded.Key, contentDescription = null, tint = AppTheme.colors.warn, modifier = Modifier.size(20.dp))
-            Spacer(Modifier.width(AppTheme.spacing.sm))
-            Text(
-                t("recovery_title"),
-                style = MaterialTheme.typography.titleSmall,
-                color = AppTheme.colors.warn
-            )
-        }
-        Spacer(Modifier.height(AppTheme.spacing.md))
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(MaterialTheme.shapes.small)
-                .background(AppTheme.colors.surfaceSunken)
-                .border(1.dp, AppTheme.colors.border, MaterialTheme.shapes.small)
-                .padding(AppTheme.spacing.md)
-        ) {
-            Text(recovery, style = monoStyle(14.sp), color = AppTheme.colors.textMain)
-        }
-        Spacer(Modifier.height(AppTheme.spacing.sm))
-        Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.spacing.sm)) {
-            TextButton(onClick = {
-                clipboard.setText(AnnotatedString(recovery))
-                copied = true
-            }) {
-                Icon(
-                    if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                    tint = AppTheme.colors.accent
-                )
-                Spacer(Modifier.width(AppTheme.spacing.xs))
-                Text(
-                    if (copied) t("copied") else t("copy"),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = AppTheme.colors.accent
-                )
-            }
-            TextButton(onClick = onDismiss) {
-                Text(t("ive_backed_up"), style = MaterialTheme.typography.labelMedium, color = AppTheme.colors.textDim)
             }
         }
     }
