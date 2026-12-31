@@ -136,6 +136,7 @@ object L10n {
         , "status_failed" to "失败：{0}"
         , "no_files_title" to "暂无文件"
         , "no_events_title" to "暂无事件"
+        , "viewing" to "当前查看"
     )
 
     private val en = mapOf(
@@ -263,6 +264,7 @@ object L10n {
         , "status_failed" to "Failed: {0}"
         , "no_files_title" to "No files yet"
         , "no_events_title" to "No events yet"
+        , "viewing" to "Viewing"
     )
 
     private val all = mapOf("zh" to zh, "en" to en)

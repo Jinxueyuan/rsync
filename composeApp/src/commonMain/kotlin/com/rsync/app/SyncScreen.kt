@@ -1,6 +1,7 @@
 package com.rsync.app
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CloudOff
@@ -25,22 +27,13 @@ import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.History
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -49,7 +42,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rsync.app.ui.AppCard
 import com.rsync.app.ui.AppTheme
-import com.rsync.app.ui.AppTextField
 import com.rsync.app.ui.EmptyStateView
 import com.rsync.app.ui.SectionHeader
 import com.rsync.app.ui.StatusChip
@@ -63,17 +55,15 @@ import com.rsync.shared.app.SyncFileEntry
 import kotlinx.coroutines.launch
 
 /**
- * Realtime sync view: quota meter, open spaces with on/off switches, active vault detail with a
- * file list and the live event stream. Wide windows place files and events side by side.
+ * Realtime sync view: quota meter, open spaces with on/off switches, and the active vault's file
+ * list and live event stream. Wide windows place files and events side by side.
  */
 @Composable
 fun SyncScreen(controller: RsyncController, state: AppState, onOpenSpaces: () -> Unit) {
     val scope = rememberCoroutineScope()
     val activeId = state.activeVaultId ?: state.selectedVault?.id
     val vault = state.selectedVault
-    val activeStatus = activeId?.let { state.syncStatuses[it] } ?: state.syncStatus
     val vaultFiles = state.files.filter { it.vaultId == activeId }
-    var folder by remember(state.activeVaultId, state.folderPath) { mutableStateOf(state.folderPath) }
 
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
@@ -92,52 +82,22 @@ fun SyncScreen(controller: RsyncController, state: AppState, onOpenSpaces: () ->
             )
         }
 
-        AppCard {
-            SectionHeader(
-                title = t("syncing_spaces"),
-                subtitle = if (state.openVaults.isEmpty()) t("no_syncing") else null
+        SectionHeader(
+            title = t("syncing_spaces"),
+            subtitle = if (state.openVaults.isEmpty()) t("no_syncing") else null
+        )
+        state.openVaults.forEach { open ->
+            OpenVaultCard(
+                name = open.name,
+                statusRaw = state.syncStatuses[open.id] ?: "",
+                active = open.id == activeId,
+                busy = state.busy,
+                onToggle = { checked ->
+                    if (checked) scope.launch { controller.retryVault(open.id) }
+                    else controller.stopVault(open.id)
+                },
+                onSelect = { controller.setActiveVault(open.id) }
             )
-            state.openVaults.forEach { open ->
-                val status = state.syncStatuses[open.id] ?: ""
-                val stopped = status == "stopped"
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(top = AppTheme.spacing.md),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            open.name,
-                            style = MaterialTheme.typography.titleSmall,
-                            color = AppTheme.colors.textMain,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            if (stopped) t("sync_off") else statusLabel(status),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (stopped) AppTheme.colors.textDim else AppTheme.colors.accent,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    Switch(
-                        checked = !stopped,
-                        onCheckedChange = { checked ->
-                            if (checked) scope.launch { controller.retryVault(open.id) }
-                            else controller.stopVault(open.id)
-                        },
-                        enabled = !state.busy,
-                        colors = SwitchDefaults.colors(
-                            checkedTrackColor = AppTheme.colors.accent,
-                            checkedThumbColor = AppTheme.colors.onAccent,
-                            uncheckedTrackColor = AppTheme.colors.surfaceAlt,
-                            uncheckedThumbColor = AppTheme.colors.textDim,
-                            uncheckedBorderColor = AppTheme.colors.borderStrong
-                        )
-                    )
-                }
-            }
         }
 
         if (activeId == null || vault == null) {
@@ -153,95 +113,119 @@ fun SyncScreen(controller: RsyncController, state: AppState, onOpenSpaces: () ->
             return@Column
         }
 
-        AppCard {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        vault.name,
-                        style = MaterialTheme.typography.headlineSmall,
-                        color = AppTheme.colors.textMain,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Spacer(Modifier.height(AppTheme.spacing.xs))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        StatusChip(
-                            text = statusLabel(activeStatus),
-                            tone = if (activeStatus == "stopped") Tone.Neutral else Tone.Accent,
-                            leadingIcon = if (activeStatus == "stopped") Icons.Rounded.CloudOff else Icons.Rounded.CloudSync
-                        )
-                        Spacer(Modifier.width(AppTheme.spacing.sm))
-                        Text(
-                            state.deviceId,
-                            style = monoStyle(11.sp),
-                            color = AppTheme.colors.textFaint,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-                OutlinedButton(
-                    onClick = { controller.stopVault(activeId) },
-                    shape = MaterialTheme.shapes.small,
-                    modifier = Modifier.height(40.dp)
-                ) {
-                    Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(AppTheme.spacing.xs))
-                    Text(t("stop"), style = MaterialTheme.typography.labelMedium)
-                }
-                Spacer(Modifier.width(AppTheme.spacing.sm))
-                Button(
-                    onClick = { scope.launch { controller.retryVault(activeId) } },
-                    enabled = !state.busy,
-                    shape = MaterialTheme.shapes.small,
-                    modifier = Modifier.height(40.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = AppTheme.colors.accent,
-                        contentColor = AppTheme.colors.onAccent
-                    )
-                ) {
-                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(AppTheme.spacing.xs))
-                    Text(t("resync"), style = MaterialTheme.typography.labelMedium)
-                }
-            }
-            Spacer(Modifier.height(AppTheme.spacing.lg))
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(AppTheme.spacing.sm),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                AppTextField(
-                    value = folder,
-                    onValueChange = { folder = it },
-                    label = t("sync_root"),
-                    modifier = Modifier.weight(1f),
-                    leadingIcon = Icons.Rounded.FolderOpen
-                )
-                OutlinedButton(
-                    onClick = { scope.launch { controller.changeFolder(activeId, folder) } },
-                    enabled = !state.busy,
-                    shape = MaterialTheme.shapes.small,
-                    modifier = Modifier.height(48.dp)
-                ) {
-                    Text(t("change_dir"), style = MaterialTheme.typography.labelMedium)
-                }
-            }
-        }
-
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             if (maxWidth >= 760.dp) {
                 Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.spacing.lg)) {
-                    FilesCard(vaultFiles, Modifier.weight(2f))
+                    FilesCard(vault.name, vaultFiles, Modifier.weight(2f))
                     EventsCard(state, Modifier.weight(1f))
                 }
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(AppTheme.spacing.lg)) {
-                    FilesCard(vaultFiles, Modifier.fillMaxWidth())
+                    FilesCard(vault.name, vaultFiles, Modifier.fillMaxWidth())
                     EventsCard(state, Modifier.fillMaxWidth())
                 }
             }
         }
     }
+}
+
+/**
+ * One syncing space: name, on/off switch and a status strip along the bottom edge. Tapping the
+ * card makes it the active space whose files and events are shown below.
+ */
+@Composable
+private fun OpenVaultCard(
+    name: String,
+    statusRaw: String,
+    active: Boolean,
+    busy: Boolean,
+    onToggle: (Boolean) -> Unit,
+    onSelect: () -> Unit
+) {
+    val colors = AppTheme.colors
+    val stopped = statusRaw == "stopped"
+    val tone = statusTone(statusRaw)
+    val toneColor = when (tone) {
+        Tone.Accent, Tone.Success -> colors.accent
+        Tone.Warn -> colors.warn
+        Tone.Danger -> colors.danger
+        Tone.Info -> colors.info
+        Tone.Neutral -> colors.textDim
+    }
+    val toneContainer = when (tone) {
+        Tone.Accent, Tone.Success -> colors.accentSoft
+        Tone.Warn -> colors.warnSoft
+        Tone.Danger -> colors.dangerSoft
+        Tone.Info -> colors.infoSoft
+        Tone.Neutral -> colors.surfaceAlt
+    }
+    AppCard(
+        modifier = Modifier.fillMaxWidth().clickable(enabled = !busy) { onSelect() },
+        contentPadding = PaddingValues(start = AppTheme.spacing.lg, end = AppTheme.spacing.md, top = AppTheme.spacing.md, bottom = AppTheme.spacing.md),
+        borderColor = if (active) colors.accent.copy(alpha = 0.55f) else colors.border,
+        footer = {
+            Column {
+                Box(Modifier.fillMaxWidth().height(2.dp).background(toneColor))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(toneContainer)
+                        .padding(horizontal = AppTheme.spacing.lg, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(Modifier.size(6.dp).clip(CircleShape).background(toneColor))
+                    Spacer(Modifier.width(AppTheme.spacing.xs))
+                    Text(
+                        statusLabel(statusRaw),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = toneColor,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (active) {
+                        Text(
+                            t("viewing"),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = toneColor,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                name,
+                style = MaterialTheme.typography.titleSmall,
+                color = colors.textMain,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Switch(
+                checked = !stopped,
+                onCheckedChange = onToggle,
+                enabled = !busy,
+                colors = SwitchDefaults.colors(
+                    checkedTrackColor = colors.accent,
+                    checkedThumbColor = colors.onAccent,
+                    uncheckedTrackColor = colors.surfaceAlt,
+                    uncheckedThumbColor = colors.textDim,
+                    uncheckedBorderColor = colors.borderStrong
+                )
+            )
+        }
+    }
+}
+
+/** Color tone for a raw engine status. */
+private fun statusTone(raw: String): Tone = when {
+    raw.isBlank() || raw == "stopped" -> Tone.Neutral
+    raw.contains("failed") || raw.startsWith("conflict") || raw.startsWith("delete_conflict") -> Tone.Danger
+    raw == "preparing" || raw == "ws:connecting" -> Tone.Warn
+    else -> Tone.Accent
 }
 
 /**
@@ -273,11 +257,11 @@ private fun statusLabel(raw: String): String {
 }
 
 @Composable
-private fun FilesCard(files: List<SyncFileEntry>, modifier: Modifier = Modifier) {
+private fun FilesCard(vaultName: String, files: List<SyncFileEntry>, modifier: Modifier = Modifier) {
     AppCard(modifier = modifier, contentPadding = PaddingValues(AppTheme.spacing.lg)) {
         SectionHeader(
             title = t("files_title"),
-            subtitle = t("files_n", files.count { !it.deleted }) + " · " + t("trash_n", files.count { it.deleted }),
+            subtitle = "$vaultName · " + t("files_n", files.count { !it.deleted }) + " · " + t("trash_n", files.count { it.deleted }),
             action = {
                 StatusChip(
                     text = "${files.size}",

@@ -90,6 +90,7 @@ fun AppCard(
     contentPadding: androidx.compose.foundation.layout.PaddingValues = androidx.compose.foundation.layout.PaddingValues(AppTheme.spacing.lg),
     borderColor: Color = AppTheme.colors.border,
     containerColor: Color = AppTheme.colors.surface,
+    footer: (@Composable () -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit
 ) {
     Surface(
@@ -98,7 +99,10 @@ fun AppCard(
         color = containerColor,
         border = BorderStroke(1.dp, borderColor)
     ) {
-        Column(modifier = Modifier.padding(contentPadding), content = content)
+        Column {
+            Column(modifier = Modifier.padding(contentPadding), content = content)
+            if (footer != null) footer()
+        }
     }
 }
 

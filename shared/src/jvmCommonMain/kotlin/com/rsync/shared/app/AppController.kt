@@ -327,7 +327,8 @@ class RsyncAppController(
 
     override suspend fun changeFolder(vaultId: String, newPath: String) {
         val vault = _state.value.vaults.firstOrNull { it.id == vaultId } ?: return
-        val key = vaultKeys[vaultId] ?: return
+        // A vault unlocked earlier (key stored locally) can change its root without being open.
+        val key = vaultKeys[vaultId] ?: loadVaultKey(vaultId) ?: return
         val path = newPath.trim()
         if (path.isEmpty()) return
         runBusy {

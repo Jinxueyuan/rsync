@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
@@ -342,6 +343,9 @@ private fun VaultCard(
     var advanced by remember(vault.id) { mutableStateOf(false) }
     var confirmDelete by remember(vault.id) { mutableStateOf(false) }
     var confirmPurge by remember(vault.id) { mutableStateOf(false) }
+    var folder by remember(vault.id, state.folderPaths[vault.id]) {
+        mutableStateOf(state.folderPaths[vault.id] ?: "")
+    }
 
     if (confirmDelete) {
         ConfirmDialog(
@@ -513,6 +517,30 @@ private fun VaultCard(
                     )
                 ) {
                     Text(if (syncing) t("view_sync") else t("unlock_open"), style = MaterialTheme.typography.labelLarge)
+                }
+            }
+        }
+
+        if (unlocked || syncing) {
+            Spacer(Modifier.height(AppTheme.spacing.md))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(AppTheme.spacing.sm),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                AppTextField(
+                    value = folder,
+                    onValueChange = { folder = it },
+                    label = t("sync_root"),
+                    modifier = Modifier.weight(1f),
+                    leadingIcon = Icons.Rounded.FolderOpen
+                )
+                OutlinedButton(
+                    onClick = { scope.launch { controller.changeFolder(vault.id, folder) } },
+                    enabled = !state.busy && folder.isNotBlank(),
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.height(48.dp)
+                ) {
+                    Text(t("change_dir"), style = MaterialTheme.typography.labelMedium)
                 }
             }
         }
