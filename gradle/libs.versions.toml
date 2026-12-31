@@ -2,7 +2,7 @@
 # Bump versions here only; module build files reference the aliases below.
 [versions]
 kotlin = "2.3.21"
-agp = "8.13.2"
+agp = "9.5.3"
 compose-multiplatform = "1.10.3"
 ksp = "2.3.16"
 coroutines = "1.10.2"
