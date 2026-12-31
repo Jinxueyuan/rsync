@@ -86,7 +86,9 @@ private fun widgetHtml(siteKey: String): String {
     """.trimIndent()
 }
 
-@SuppressLint("SetJavaScriptEnabled")
+// RememberReturnType is a lint false positive here: the remember call
+// returns the MutableList<WebView> holder, not Unit.
+@SuppressLint("SetJavaScriptEnabled", "RememberReturnType")
 @Composable
 actual fun TurnstileWidget(
     siteKey: String,
@@ -100,7 +102,7 @@ actual fun TurnstileWidget(
     // and bound to the hostname, so reusing a view across servers or
     // submits risks handing back a token for the wrong origin.
     val webViews: MutableList<WebView> =
-        remember(siteKey, baseUrl, resetKey) { mutableListOf() }
+        remember(siteKey, baseUrl, resetKey) { ArrayList<WebView>() }
     DisposableEffect(siteKey, baseUrl, resetKey) {
         onDispose {
             webViews.forEach { view ->
