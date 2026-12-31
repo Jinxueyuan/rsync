@@ -86,7 +86,7 @@ import kotlinx.coroutines.launch
 
 /** Spaces dashboard: recovery key, quota meter, space creation and the per-space cards. */
 @Composable
-fun VaultsScreen(controller: RsyncController, state: AppState) {
+fun VaultsScreen(controller: RsyncController, state: AppState, onOpenSync: () -> Unit) {
     val scope = rememberCoroutineScope()
     var newName by remember { mutableStateOf("") }
     var newPassphrase by remember { mutableStateOf("") }
@@ -245,7 +245,8 @@ fun VaultsScreen(controller: RsyncController, state: AppState) {
                 state = state,
                 passphrase = passphrases[vault.id] ?: "",
                 onPassphraseChange = { passphrases = passphrases + (vault.id to it) },
-                controller = controller
+                controller = controller,
+                onOpenSync = onOpenSync
             )
         }
 
@@ -328,7 +329,8 @@ private fun VaultCard(
     state: AppState,
     passphrase: String,
     onPassphraseChange: (String) -> Unit,
-    controller: RsyncController
+    controller: RsyncController,
+    onOpenSync: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
     var retention by remember(vault.id, vault.retentionDays) { mutableStateOf(vault.retentionDays.toString()) }
@@ -461,6 +463,7 @@ private fun VaultCard(
                     scope.launch {
                         if (syncing) controller.setActiveVault(vault.id)
                         else controller.openWithStoredKey(vault)
+                        onOpenSync()
                     }
                 },
                 enabled = !state.busy,
@@ -498,6 +501,7 @@ private fun VaultCard(
                         scope.launch {
                             if (syncing) controller.setActiveVault(vault.id)
                             else controller.unlockAndOpen(vault, passphrase)
+                            onOpenSync()
                         }
                     },
                     enabled = !state.busy,

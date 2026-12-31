@@ -140,7 +140,7 @@ private fun MainShell(controller: RsyncController, state: AppState) {
                 ) { current ->
                     when (current) {
                         0 -> SyncScreen(controller, state, onOpenSpaces = { tab = 1 })
-                        1 -> VaultsScreen(controller, state)
+                        1 -> VaultsScreen(controller, state, onOpenSync = { tab = 0 })
                         2 -> SessionsScreen(controller, state)
                         else -> SettingsScreen(controller, state)
                     }
