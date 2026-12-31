@@ -99,16 +99,17 @@ actual fun TurnstileWidget(
     // A fresh WebView per (siteKey, origin, reset): tokens are single-use
     // and bound to the hostname, so reusing a view across servers or
     // submits risks handing back a token for the wrong origin.
-    val webView = remember(siteKey, baseUrl, resetKey) { mutableListOf<WebView>() }
+    val webViews: MutableList<WebView> =
+        remember(siteKey, baseUrl, resetKey) { mutableListOf() }
     DisposableEffect(siteKey, baseUrl, resetKey) {
         onDispose {
-            webView.forEach { view ->
+            webViews.forEach { view ->
                 view.stopLoading()
                 view.removeJavascriptInterface("RsyncTurnstile")
                 view.webViewClient = WebViewClient()
                 view.destroy()
             }
-            webView.clear()
+            webViews.clear()
         }
     }
     AndroidView(
@@ -146,7 +147,7 @@ actual fun TurnstileWidget(
                     TurnstileBridge { token -> currentOnToken.value(token) },
                     "RsyncTurnstile"
                 )
-                webView += this
+                webViews += this
                 // Base URL = server origin (already validated https or
                 // loopback by the controller), so the widget hostname
                 // matches the site key allowlist and siteverify's
