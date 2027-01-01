@@ -2,6 +2,8 @@ package com.rsync.app
 
 import android.annotation.SuppressLint
 import android.graphics.Color
+import android.os.Handler
+import android.os.Looper
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -25,20 +27,25 @@ actual val turnstileWidgetSupported: Boolean = true
  * the only remote script is Cloudflare's. Keep the class/method names
  * stable for R8 (see proguard-rules.pro).
  */
-class TurnstileBridge(private val onToken: (String?) -> Unit) {
+class TurnstileBridge(private val tokenCallback: (String?) -> Unit) {
+    // The callback property must not be named onToken: inside the
+    // @JavascriptInterface methods, `onToken(...)` resolves to the
+    // member function itself, so the bridge recursed until stack
+    // overflow on the WebView JS thread and the token never reached
+    // Compose state (widget showed success, submit stayed disabled).
     @JavascriptInterface
     fun onToken(token: String?) {
-        onToken(token?.takeIf { it.isNotBlank() })
+        tokenCallback(token?.takeIf { it.isNotBlank() })
     }
 
     @JavascriptInterface
     fun onExpired() {
-        onToken(null)
+        tokenCallback(null)
     }
 
     @JavascriptInterface
     fun onError() {
-        onToken(null)
+        tokenCallback(null)
     }
 }
 
@@ -146,7 +153,13 @@ actual fun TurnstileWidget(
                     }
                 }
                 addJavascriptInterface(
-                    TurnstileBridge { token -> currentOnToken.value(token) },
+                    TurnstileBridge { token ->
+                        // Bridge methods run on the WebView JS thread;
+                        // deliver to Compose state on the main thread.
+                        Handler(Looper.getMainLooper()).post {
+                            currentOnToken.value(token)
+                        }
+                    },
                     "RsyncTurnstile"
                 )
                 webViews += this
