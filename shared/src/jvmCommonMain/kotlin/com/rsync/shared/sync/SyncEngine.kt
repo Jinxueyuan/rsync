@@ -755,6 +755,39 @@ class SyncEngine(
      * scan requested during the initial pull+scan is dropped because
      * that startup pass already covers it.
      */
+    /**
+     * Pull remote changes now and wait until they are applied.
+     *
+     * Needed after this device itself mutates server state outside the
+     * engine (recycle-bin restore): the server broadcasts
+     * `cursor_advanced` excluding the originating device_id, so no WS
+     * push ever arrives for our own restore, and the periodic fallback
+     * only runs every 5 minutes while WS looks healthy. Without an
+     * explicit pull the restored file would not reappear locally for
+     * minutes. Returns false when the pull could not run (engine not
+     * running / vault deleted / rate-limit pause — the queued pull
+     * consumer still retries in the pause case).
+     */
+    suspend fun pullNow(): Boolean {
+        if (lifecycle != Lifecycle.RUNNING || vaultDeleted) return false
+        if (apiPaused()) {
+            requestPull()
+            return false
+        }
+        syncMutex.withLock {
+            if (vaultDeleted || lifecycle != Lifecycle.RUNNING) return false
+            try {
+                pullChangesInternal(forceFileId = null)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!noteApiError(e)) onEvent("pull_failed:${e.message}")
+                return false
+            }
+        }
+        return true
+    }
+
     fun syncNow() {
         if (lifecycle != Lifecycle.RUNNING || vaultDeleted) return
         onEvent("sync_now:$vaultName")

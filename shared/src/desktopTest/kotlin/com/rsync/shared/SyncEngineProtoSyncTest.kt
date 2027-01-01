@@ -941,4 +941,39 @@ class SyncEngineProtoSyncTest {
         )
         assertTrue(server.blobs.isEmpty(), "no chunks uploaded")
     }
+
+    @Test
+    fun pullNowAppliesOwnRestoreChangeWithoutWsPush() = runFixture {
+        // Regression: recycle-bin restore initiated by THIS device.
+        // The server broadcasts cursor_advanced excluding the
+        // originating device_id, so no WS push arrives; the controller
+        // must pull explicitly or the file stays missing until the
+        // 5-minute periodic fallback. Local state is the tombstone
+        // left by the delete, cursor already past the delete row.
+        seedState(
+            "fil_a", "a.txt", "hello\n".encodeToByteArray(),
+            disk = null, revision = 2L, versionId = "ver_delete",
+            isDeleted = true
+        )
+        db.syncDao().upsertCursor(VaultCursor(vaultId, 10L, 1L))
+        engine.start()
+        assertFalse(File(root, "a.txt").exists(), "still deleted before restore")
+        // Restore lands server-side as a new version / changelog row.
+        server.changes.add(
+            remoteUpsert(
+                11L, "fil_a", "a.txt", "hello\n".encodeToByteArray(),
+                revision = 3L
+            ).copy(op = "restore")
+        )
+        assertTrue(engine.pullNow(), "pullNow ran")
+        assertEquals(
+            "hello\n", File(root, "a.txt").readText(),
+            "restored file downloaded to mirror; events=${eventSnapshot()}"
+        )
+        val state = db.syncDao().stateFor("fil_a")
+        assertNotNull(state)
+        assertFalse(state.isDeleted, "tombstone cleared by restore")
+        assertEquals(3L, state.revision)
+        assertEquals(11L, db.syncDao().cursorFor(vaultId)?.lastCursor)
+    }
 }

@@ -1958,6 +1958,15 @@ class RsyncAppController(
                 )
             }
             log("已从回收站恢复: ${renameTo ?: entry.path ?: fileId}")
+            // The server broadcasts cursor_advanced excluding the
+            // originating device, so our own restore never triggers a
+            // WS pull; without pulling explicitly here the file would
+            // only reappear at the periodic fallback (up to 5 minutes
+            // while WS is healthy). Pull now, then kick the SAF bridge
+            // so the restored file is exported to the user's folder
+            // immediately instead of at its next periodic round.
+            engines[vaultId]?.pullNow()
+            bridges[vaultId]?.syncNow()
             refreshVaultsInternal(client)
         }
     }
