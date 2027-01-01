@@ -57,7 +57,7 @@ jobs:
           if-no-files-found: ignore
 
   windows-desktop:
-    name: Build Windows desktop app (debug distributable)
+    name: Build Windows desktop app (installer + portable)
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -73,14 +73,14 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
 
-      # Debug distributable: unsigned, no ProGuard, no release signing
-      # secrets involved. Unzip and run rsync.exe; SmartScreen will warn
-      # because the binary is unsigned.
-      - name: Build Windows debug desktop distributable
+      # Debug builds: unsigned, no ProGuard, no release signing secrets
+      # involved. Portable = unzip and run rsync.exe; installer = MSI.
+      # SmartScreen will warn because the binaries are unsigned.
+      - name: Build Windows portable distributable and MSI installer
         shell: pwsh
-        run: .\gradlew.bat :composeApp:createDistributable --no-daemon
+        run: .\gradlew.bat :composeApp:createDistributable :composeApp:packageMsi --no-daemon
 
-      - name: Archive debug desktop distributable
+      - name: Archive portable distributable and collect MSI
         shell: pwsh
         run: |
           $appRoot = "composeApp/build/compose/binaries"
@@ -89,12 +89,24 @@ jobs:
             Select-Object -First 1 -ExpandProperty FullName
           if (-not $appDir) { throw "Compose desktop debug app output not found" }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Compress-Archive -Path $appDir -DestinationPath "dist/rsync-windows-debug.zip" -Force
+          Compress-Archive -Path $appDir -DestinationPath "dist/rsync-windows-portable.zip" -Force
+          $msi = Get-ChildItem -Path $appRoot -Recurse -Filter "*.msi" |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $msi) { throw "MSI installer output not found" }
+          Copy-Item $msi "dist/rsync-windows-installer.msi"
 
-      - name: Upload Windows artifact
+      - name: Upload Windows portable artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: rsync-windows
-          path: dist/rsync-windows-debug.zip
+          name: rsync-windows-portable
+          path: dist/rsync-windows-portable.zip
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rsync-windows-installer
+          path: dist/rsync-windows-installer.msi
           if-no-files-found: error
           retention-days: 14
