@@ -1,7 +1,7 @@
 package com.rsync.shared.network
 
 import com.rsync.shared.apiJson
-import com.rsync.shared.protocol.CommitRequest
+import com.rsync.shared.protocol.RestoreRequest
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.HttpClientEngineBase
 import io.ktor.client.engine.HttpClientEngineConfig
@@ -160,13 +160,18 @@ class ApiClientP2Test {
 
     @Test
     fun nonIdempotentPostNotReplayedAfter401() = runBlocking<Unit> {
+        // Restore has no idempotency key (unlike commit, which the server
+        // deduplicates by idempotency_key and ApiClient therefore does
+        // replay — see ApiClientHardeningTest), so it must not be resent
+        // automatically after a 401 refresh.
         val fake = FakeApi { req ->
             when {
                 req.path.endsWith("/auth/login") -> 200 to loginBody()
                 req.path.endsWith("/auth/refresh") -> 200 to refreshBody()
-                req.path.endsWith("/commits") ->
+                req.path.endsWith("/restore") ->
                     if (req.auth == "Bearer access2") {
-                        200 to """{"cursor":1,"results":[]}"""
+                        200 to """{"file_id":"fil_1","restored_from_version_id":"ver_1",""" +
+                            """"new_version_id":"ver_2","new_revision":2,"cursor":1}"""
                     } else {
                         401 to unauthorizedBody()
                     }
@@ -176,37 +181,20 @@ class ApiClientP2Test {
         val client = ApiClient("https://example.com", fake.httpClient())
         try {
             client.login("a@example.com", "pw", "turnstile", "dev_1", "pc")
+            val request = RestoreRequest(
+                targetVersionId = "ver_1", expectedRevision = 1, deviceId = "dev_1"
+            )
             val error = assertFailsWith<ApiException> {
-                client.commit(
-                    "vlt_1",
-                    CommitRequest(
-                        "dev_1",
-                        listOf(
-                            com.rsync.shared.protocol.CommitMutation(
-                                op = "delete", fileId = "fil_1", baseRevision = 1
-                            )
-                        )
-                    )
-                )
+                client.restore("vlt_1", "fil_1", request)
             }
             assertEquals(401, error.status)
             assertEquals("unauthorized", error.code)
             // Token was refreshed, but the mutation was NOT replayed.
             assertEquals(1, fake.count("/auth/refresh"))
-            assertEquals(1, fake.count("/commits"))
+            assertEquals(1, fake.count("/restore"))
             // The caller's next attempt uses the fresh token and succeeds.
-            client.commit(
-                    "vlt_1",
-                    CommitRequest(
-                        "dev_1",
-                        listOf(
-                            com.rsync.shared.protocol.CommitMutation(
-                                op = "delete", fileId = "fil_1", baseRevision = 1
-                            )
-                        )
-                    )
-                )
-            assertEquals(2, fake.count("/commits"))
+            client.restore("vlt_1", "fil_1", request)
+            assertEquals(2, fake.count("/restore"))
         } finally {
             client.close()
         }

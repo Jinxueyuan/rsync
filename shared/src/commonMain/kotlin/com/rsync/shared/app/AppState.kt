@@ -175,10 +175,12 @@ data class AppState(
      */
     val deletedVaultIds: Set<String> = emptySet(),
     /**
-     * True when a step-up operation (history purge) still failed with
-     * `step_up_required` after a refresh attempt: the UI should guide
-     * the user to sign in again, then retry the purge. Cleared on a
-     * successful purge or a fresh login.
+     * True when a step-up operation (history purge, vault deletion)
+     * still failed with `step_up_required` after a refresh attempt:
+     * the UI should guide the user to sign in again, then retry the
+     * operation (nothing was executed server-side, and for vault
+     * deletion no local state was torn down either). Cleared on a
+     * successful purge/deletion or a fresh login.
      */
     val stepUpRequired: Boolean = false,
     /**
@@ -308,6 +310,13 @@ interface RsyncController {
      */
     suspend fun emptyTrash(vaultId: String)
     suspend fun updatePolicy(vault: VaultDto, retentionDays: Int, maxVersions: Int)
+    /**
+     * Deletes the vault server-side, then tears down local engine/key/
+     * state. Step-up gated: if the server still refuses with
+     * `step_up_required` after ApiClient's refresh + retry,
+     * [AppState.stepUpRequired] is set, `err_step_up_required` is
+     * surfaced for re-login guidance, and no local state is touched.
+     */
     suspend fun deleteVault(vault: VaultDto)
     suspend fun loadSessions(silent: Boolean = false)
     suspend fun revokeSession(sessionId: String)

@@ -15,9 +15,12 @@ import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.cancel
 import io.ktor.utils.io.readAvailable
 import kotlin.concurrent.Volatile
+import kotlin.random.Random
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.io.IOException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -617,6 +620,127 @@ internal const val MAX_MISSING_BLOBS_DETAILS = 4096
 /** Upper bound accepted for a server-claimed `Retry-After` (seconds). */
 internal const val MAX_RETRY_AFTER_SECONDS = 86_400L
 
+/** Total attempts for one [ApiClient.commit] call (initial + retries). */
+internal const val COMMIT_MAX_ATTEMPTS = 3
+
+/** First commit-retry backoff; doubles per failed attempt (250ms, 500ms). */
+internal const val COMMIT_RETRY_BASE_DELAY_MILLIS = 250L
+
+/**
+ * Cap on how long a commit retry waits out a `429` `Retry-After`. The
+ * protocol asks clients to honor the header, but a commit call must not
+ * block sync for minutes on a bogus/hostile value: past the cap we retry
+ * anyway and let a repeated 429 surface after [COMMIT_MAX_ATTEMPTS].
+ */
+internal const val COMMIT_RETRY_AFTER_MAX_MILLIS = 5_000L
+
+/**
+ * True when a failed commit attempt may be retried with the *same*
+ * idempotency key/body: transport failures (no definitive answer — the
+ * commit may or may not have landed, which is exactly what the key
+ * deduplicates) and transient HTTP statuses (`408`/`429`/`5xx`).
+ * `4xx` business errors (stale revision, path conflict, missing blobs,
+ * auth, step-up, ...) are definitive and never retried here; the caller
+ * decides the next move. [CancellationException] is never retryable.
+ */
+internal fun isRetryableCommitError(error: Exception): Boolean = when (error) {
+    is CancellationException -> false
+    is ApiException ->
+        error.status == 408 || error.status == 429 || error.status in 500..599
+    is IOException -> true
+    else -> false
+}
+
+/**
+ * Backoff before the next commit attempt after attempt [failedAttempt]
+ * (1-based) failed with [error]: short exponential backoff, raised to
+ * the server's `Retry-After` on `429` (clamped to
+ * [COMMIT_RETRY_AFTER_MAX_MILLIS]).
+ */
+internal fun commitRetryDelayMillis(failedAttempt: Int, error: Exception): Long {
+    val backoff = COMMIT_RETRY_BASE_DELAY_MILLIS shl (failedAttempt - 1).coerceIn(0, 4)
+    val retryAfterMillis = (error as? ApiException)
+        ?.takeIf { it.status == 429 }
+        ?.details?.retryAfterSeconds
+        ?.let { seconds ->
+            // Clamp before multiplying so a huge value cannot overflow.
+            seconds.coerceIn(0, COMMIT_RETRY_AFTER_MAX_MILLIS / 1000) * 1000
+        }
+    return maxOf(backoff, retryAfterMillis ?: 0L)
+}
+
+private const val CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+/**
+ * Generates a commit idempotency key: a 26-char ULID (48-bit millis +
+ * 80 random bits), same shape as [newUlid] but without its libsodium
+ * dependency — `newUlid` draws from `E2eeEngine.randomBytes`, which
+ * throws until the crypto engine is initialized, and the network layer
+ * must not fail a commit (e.g. a delete-only one) on crypto init state.
+ * The key needs uniqueness, not secrecy: it is scoped by `device_id`,
+ * retained 10 minutes, and only ever deduplicates the owner's own
+ * retries, so [Random.Default] is sufficient.
+ */
+internal fun newIdempotencyKey(ms: Long): String {
+    val bytes = ByteArray(16)
+    bytes[0] = ((ms ushr 40) and 0xff).toByte()
+    bytes[1] = ((ms ushr 32) and 0xff).toByte()
+    bytes[2] = ((ms ushr 24) and 0xff).toByte()
+    bytes[3] = ((ms ushr 16) and 0xff).toByte()
+    bytes[4] = ((ms ushr 8) and 0xff).toByte()
+    bytes[5] = (ms and 0xff).toByte()
+    Random.Default.nextBytes(bytes, 6, 16)
+    // Encode 128 bits into 26 Crockford base32 chars (as in newUlid).
+    val chars = CharArray(26)
+    var bitPos = 0
+    for (i in 25 downTo 0) {
+        var value = 0
+        for (b in 0 until 5) {
+            val byteIndex = bitPos / 8
+            val bitIndex = 7 - (bitPos % 8)
+            val bit = if (byteIndex < bytes.size) {
+                (bytes[byteIndex].toInt() ushr bitIndex) and 1
+            } else {
+                0
+            }
+            value = (value shl 1) or bit
+            bitPos++
+        }
+        chars[i] = CROCKFORD[value]
+    }
+    return chars.concatToString()
+}
+
+/**
+ * Normalizes one `/changes` row from an older server build.
+ *
+ * Current servers null the whole snapshot (`encrypted_path` /
+ * `path_hash` / `encrypted_meta` / `ciphertext_bytes` / `chunks`) when
+ * the version a changelog row points at was purged. Older builds erased
+ * the string fields to `""` instead and left `ciphertext_bytes` /
+ * `chunks = []` behind, which downstream would read as a real (empty)
+ * file snapshot. Map empty strings back to null, and when both path and
+ * meta are gone the byte/chunk fields are erased too — while a
+ * legitimately empty file (non-empty path/meta, `chunks = []`,
+ * `ciphertext_bytes = 0`) passes through untouched.
+ */
+internal fun ChangeItem.normalizedErasedSnapshot(): ChangeItem {
+    val path = encryptedPath?.takeIf { it.isNotEmpty() }
+    val hash = pathHash?.takeIf { it.isNotEmpty() }
+    val meta = encryptedMeta?.takeIf { it.isNotEmpty() }
+    val erased = path == null && meta == null
+    if (path == encryptedPath && hash == pathHash && meta == encryptedMeta && !erased) {
+        return this
+    }
+    return copy(
+        encryptedPath = path,
+        pathHash = hash,
+        encryptedMeta = meta,
+        ciphertextBytes = if (erased) null else ciphertextBytes,
+        chunks = if (erased) null else chunks
+    )
+}
+
 private suspend fun HttpResponse.toError(): ApiException {
     val text = try {
         readBodyLimited(MAX_ERROR_RESPONSE_BYTES, truncate = true).decodeToString()
@@ -664,7 +788,9 @@ class ApiClient(
     baseUrl: String,
     val http: HttpClient = createHttpClient(),
     /** Injectable clock for token-expiry logic (tests). */
-    private val clock: () -> Long = { nowMillis() }
+    private val clock: () -> Long = { nowMillis() },
+    /** Injectable sleep for commit-retry backoff (tests). */
+    private val commitRetrySleeper: suspend (Long) -> Unit = { delay(it) }
 ) {
     /** Validated/normalized base URL; construction rejects remote http etc. */
     val serverUrl: ValidatedServerUrl = validateServerBaseUrl(baseUrl)
@@ -708,7 +834,8 @@ class ApiClient(
     /**
      * When the current access token was issued (epoch millis, local
      * clock at login/register/refresh), for step-up age checks:
-     * `history/purge` requires token age <= 600s (protocol §1.4).
+     * `history/purge` and `DELETE /vaults/{id}` require token age
+     * <= 600s (protocol §1.4).
      * In-memory only; unknown (null) after a restart, in which case
      * step-up operations refresh first instead of guessing.
      */
@@ -810,29 +937,6 @@ class ApiClient(
     }
 
     /**
-     * Authenticated request with proactive + reactive token refresh.
-     *
-     * Proactive: if the access token is known to expire within
-     * [REFRESH_SKEW_MILLIS], refresh before sending instead of eating a
-     * 401 round-trip (and, for non-idempotent requests, a failure).
-     *
-     * Reactive (401 `unauthorized`): the current server rejects expired
-     * tokens in its auth layer before the handler runs, so resending is
-     * safe today — but the server has no idempotency-key support, so we
-     * do not rely on that for non-idempotent requests: only idempotent
-     * methods (GET/PUT/DELETE/PATCH; PUT here is content-addressed blob
-     * upload) and POSTs explicitly marked [idempotentPost] (read-only
-     * missing-blobs check, sync-token issuance) are resent after refresh.
-     * Other POSTs (create vault, commit, restore, purge) refresh the
-     * token so the caller's next attempt succeeds, then surface the 401
-     * instead of silently replaying a mutation.
-     *
-     * Step-up (403 `step_up_required`, token age > 600s on
-     * `history/purge`): refresh once and retry once, per protocol.
-     * Terminal errors (`session_revoked`, `vault_deleted`) clear/notify
-     * via [noteTerminalError] on every path.
-     */
-    /**
      * Terminal-error bookkeeping shared by every authenticated REST
      * call: `session_revoked` clears the login state and notifies
      * [onSessionRevoked]; `vault_deleted` notifies [onVaultDeleted]
@@ -860,6 +964,34 @@ class ApiClient(
         return segments[1].takeIf { isValidId(it) }
     }
 
+    /**
+     * Authenticated request with proactive + reactive token refresh.
+     *
+     * Proactive: if the access token is known to expire within
+     * [REFRESH_SKEW_MILLIS], refresh before sending instead of eating a
+     * 401 round-trip (and, for non-idempotent requests, a failure).
+     *
+     * Reactive (401 `unauthorized`): the current server rejects expired
+     * tokens in its auth layer before the handler runs, so resending is
+     * safe today — but we do not rely on that alone for mutations: only
+     * idempotent methods (GET/PUT/DELETE/PATCH; PUT here is
+     * content-addressed blob upload) and POSTs explicitly marked
+     * [idempotentPost] are resent after refresh. The marked POSTs are
+     * the read-only missing-blobs check, sync-token issuance, and
+     * commit — the server deduplicates commits by `idempotency_key`
+     * (protocol §4.4) and [commit] always sends one, so replaying the
+     * identical body cannot double-apply. Other POSTs (create vault,
+     * restore, purge) refresh the token so the caller's next attempt
+     * succeeds, then surface the 401 instead of silently replaying a
+     * mutation.
+     *
+     * Step-up (403 `step_up_required`, token age > 600s on
+     * `history/purge` and `DELETE /vaults/{id}`): refresh once and
+     * retry once, per protocol; a second `step_up_required` surfaces
+     * unchanged for the caller to guide re-login.
+     * Terminal errors (`session_revoked`, `vault_deleted`) clear/notify
+     * via [noteTerminalError] on every path.
+     */
     private suspend fun authorize(
         method: HttpMethod,
         path: String,
@@ -893,7 +1025,7 @@ class ApiClient(
             // Peek at the error without consuming a success body: only
             // step_up_required is recoverable here. The server rejects
             // it in the auth layer before the handler runs (token age
-            // > 600s on history/purge), and the protocol prescribes
+            // > 600s on history/purge / DELETE vault), and the protocol prescribes
             // "refresh, then retry" — so replaying even a POST is safe
             // and required. Exactly one refresh+retry; a second
             // step_up_required surfaces to the caller for re-login
@@ -925,6 +1057,38 @@ class ApiClient(
             throw e
         } catch (_: Exception) {
             // Reactive 401 handling in authorize() is the backstop.
+        }
+    }
+
+    /**
+     * Pre-refresh ahead of a step-up operation (`history/purge`,
+     * `DELETE /vaults/{id}`; server requires token age <= 600s,
+     * protocol §1.4). When the token age is unknown (restored session)
+     * or at/past [STEP_UP_REFRESH_AGE_MILLIS] and a refresh token is
+     * available, refresh *before* sending so the common case never eats
+     * the 403; [authorize] still refreshes+retries once if the server
+     * disagrees (clock skew), and a `step_up_required` that survives
+     * that surfaces unchanged for re-login guidance.
+     *
+     * A non-terminal refresh failure (5xx, transport error, ...) does
+     * not abort the operation: the current token may still be inside
+     * the window, so fall through and let the attempt decide. Only a
+     * dead session (`session_revoked` / 401 from refresh) is terminal
+     * and rethrown immediately.
+     */
+    private suspend fun refreshForStepUp() {
+        val age = accessTokenAgeMillis()
+        if (tokens.refreshToken == null) return
+        if (age != null && age < STEP_UP_REFRESH_AGE_MILLIS) return
+        try {
+            refreshAccessToken(tokens.accessToken)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ApiException) {
+            if (e.isSessionRevoked || e.status == 401) throw e
+            // Transient: fall through to the operation itself.
+        } catch (_: IOException) {
+            // Transient transport failure: same fall-through.
         }
     }
 
@@ -1240,8 +1404,20 @@ class ApiClient(
         return vault
     }
 
+    /**
+     * `DELETE /vaults/{id}` — step-up gated like `history/purge`: the
+     * server requires an access token issued <= 600s ago and answers
+     * 403 `step_up_required` otherwise (protocol §3.4). Pre-refreshes
+     * when the token age is unknown or near the window (see
+     * [refreshForStepUp]); [authorize] refreshes+retries once on a
+     * 403 step-up, and a surviving `step_up_required` is thrown as-is
+     * for the caller to guide the user through re-login.
+     */
     suspend fun deleteVault(vaultId: String) {
-        authorize(HttpMethod.Delete, "/vaults/${idSegment("vaultId", vaultId)}").discardBody()
+        // Validate before any refresh side effect.
+        val segment = idSegment("vaultId", vaultId)
+        refreshForStepUp()
+        authorize(HttpMethod.Delete, "/vaults/$segment").discardBody()
     }
 
     suspend fun createSyncToken(vaultId: String): SyncTokenResponse {
@@ -1309,6 +1485,30 @@ class ApiClient(
         return resp.readBodyLimited(MAX_BLOB_RESPONSE_BYTES)
     }
 
+    /**
+     * `POST /vaults/{id}/commits` with idempotency-key deduplication
+     * (protocol §4.4).
+     *
+     * When [CommitRequest.idempotencyKey] is null/empty a fresh ULID key
+     * is generated for this call; a supplied key must be 1..128 chars.
+     * The request is serialized exactly once and the identical body
+     * (hence identical key) is reused for every retry of this call, so
+     * the server returns the original result instead of applying the
+     * mutations twice or answering a spurious `409 stale_revision`.
+     * Each new `commit()` call without a supplied key gets a new key —
+     * a caller retrying at a higher level must supply/reuse its own key
+     * if it wants deduplication across calls.
+     *
+     * Weak-network retries: transport failures and `408`/`429`/`5xx`
+     * are retried up to [COMMIT_MAX_ATTEMPTS] total attempts with short
+     * backoff (`429` honors `Retry-After`, clamped — see
+     * [commitRetryDelayMillis]). `4xx` business errors surface
+     * immediately. The POST is marked idempotent for [authorize], so a
+     * 401 refresh also replays the same body instead of failing the
+     * call. Note older servers ignore the unknown `idempotency_key`
+     * field: retries there can still hit `stale_revision`, which the
+     * caller's normal pull-and-merge path already handles.
+     */
     suspend fun commit(vaultId: String, request: CommitRequest): CommitResponse {
         // Protocol: mutations 1..50, chunks per mutation <= 65536.
         require(request.mutations.size in 1..50) { "mutations must contain 1..50 items" }
@@ -1318,11 +1518,35 @@ class ApiClient(
             mutation.pathHash?.let { requireSha256Hex("pathHash", it) }
             mutation.chunks?.forEach { requireSha256Hex("chunk hash", it) }
         }
-        val resp = authorize(
-            HttpMethod.Post, "/vaults/${idSegment("vaultId", vaultId)}/commits",
-            apiJson.encodeToString(request), ContentType.Application.Json
-        )
-        return decode(resp)
+        val suppliedKey = request.idempotencyKey
+        require(suppliedKey == null || suppliedKey.length <= 128) {
+            "idempotencyKey must be between 1 and 128 characters"
+        }
+        val effective = if (suppliedKey.isNullOrEmpty()) {
+            request.copy(idempotencyKey = newIdempotencyKey(clock()))
+        } else {
+            request
+        }
+        // Serialize once: every attempt of this call sends byte-identical
+        // body/key, which is what makes the retries safe.
+        val body = apiJson.encodeToString(effective)
+        val path = "/vaults/${idSegment("vaultId", vaultId)}/commits"
+        var attempt = 0
+        while (true) {
+            attempt++
+            try {
+                val resp = authorize(
+                    HttpMethod.Post, path, body, ContentType.Application.Json,
+                    idempotentPost = true
+                )
+                return decode(resp)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (attempt >= COMMIT_MAX_ATTEMPTS || !isRetryableCommitError(e)) throw e
+                commitRetrySleeper(commitRetryDelayMillis(attempt, e))
+            }
+        }
     }
 
     suspend fun changes(vaultId: String, afterCursor: Long, limit: Int = 100): ChangesResponse {
@@ -1333,6 +1557,35 @@ class ApiClient(
             HttpMethod.Get,
             "/vaults/${idSegment("vaultId", vaultId)}/changes?after_cursor=$afterCursor&limit=$limit"
         )
+        val page: ChangesResponse = decode(resp)
+        // Tolerate older servers' erased snapshots ("" / [] instead of
+        // nulls) so callers only ever see the current null shape; see
+        // normalizedErasedSnapshot. Legit empty files are untouched.
+        return page.copy(changes = page.changes.map { it.normalizedErasedSnapshot() })
+    }
+
+    /**
+     * `GET /vaults/{id}/snapshot` (protocol §4.6): one page of the
+     * vault's currently active files for first sync / full resync after
+     * `410 cursor_expired`. Pass the previous page's
+     * [SnapshotResponse.nextAfterFileId] as [afterFileId] while
+     * [SnapshotResponse.hasMore]; afterwards continue from the first
+     * page's `snapshotCursor` via [changes]. Protocol: limit 1..200
+     * (default 100); the server 400s outside.
+     */
+    suspend fun snapshot(
+        vaultId: String,
+        afterFileId: String? = null,
+        limit: Int = 100
+    ): SnapshotResponse {
+        require(limit in 1..200) { "limit must be between 1 and 200" }
+        val query = buildString {
+            append("/vaults/${idSegment("vaultId", vaultId)}/snapshot?limit=$limit")
+            if (afterFileId != null) {
+                append("&after_file_id=${encodePathSegment(requireValidId("afterFileId", afterFileId))}")
+            }
+        }
+        val resp = authorize(HttpMethod.Get, query)
         return decode(resp)
     }
 
@@ -1416,21 +1669,7 @@ class ApiClient(
     suspend fun purge(vaultId: String, request: PurgeRequest): PurgeResponse {
         request.fileId?.let { requireValidId("fileId", it) }
         request.versionIds?.forEach { requireValidId("versionId", it) }
-        val age = accessTokenAgeMillis()
-        if (tokens.refreshToken != null &&
-            (age == null || age >= STEP_UP_REFRESH_AGE_MILLIS)
-        ) {
-            try {
-                refreshAccessToken(tokens.accessToken)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: ApiException) {
-                if (e.isSessionRevoked || e.status == 401) throw e
-                // Transient refresh failure: fall through and let the
-                // purge attempt (and authorize's step-up retry) decide;
-                // the current token may still be inside the window.
-            }
-        }
+        refreshForStepUp()
         val resp = authorize(
             HttpMethod.Post, "/vaults/${idSegment("vaultId", vaultId)}/history/purge",
             apiJson.encodeToString(request), ContentType.Application.Json
@@ -1451,7 +1690,7 @@ class ApiClient(
         /** Refresh this long before the access token actually expires. */
         const val REFRESH_SKEW_MILLIS = 60_000L
 
-        /** Server step-up window for `history/purge`: token age <= 600s. */
+        /** Server step-up window (`history/purge`, vault delete): token age <= 600s. */
         const val STEP_UP_MAX_TOKEN_AGE_MILLIS = 600_000L
 
         /**

@@ -14,6 +14,8 @@ import com.rsync.shared.protocol.ChangesResponse
 import com.rsync.shared.protocol.CommitResponse
 import com.rsync.shared.protocol.CommitResultItem
 import com.rsync.shared.protocol.MissingBlobsResponse
+import com.rsync.shared.protocol.SnapshotFileItem
+import com.rsync.shared.protocol.SnapshotResponse
 import com.rsync.shared.protocol.SyncTokenResponse
 import com.rsync.shared.sync.SyncEngine
 import com.rsync.shared.sync.chunkCountForSize
@@ -54,9 +56,11 @@ import kotlin.test.assertTrue
 
 /**
  * Protocol-alignment (sync engine) regression tests: cursor_expired /
- * cursor-ahead full resync, purged-snapshot changes, remote case-variant
- * preservation, and the encrypted_meta size cap precheck. WS reauth
- * scheduling is covered in SyncEngineP1Test.wsReauthDelayFollowsServerExpiry.
+ * cursor-ahead full resync (snapshot §4.6 with changelog-replay
+ * fallback for older servers), purged-snapshot changes, remote
+ * case-variant preservation, and the encrypted_meta size cap precheck.
+ * WS reauth scheduling is covered in
+ * SyncEngineP1Test.wsReauthDelayFollowsServerExpiry.
  */
 class SyncEngineProtoSyncTest {
 
@@ -75,6 +79,28 @@ class SyncEngineProtoSyncTest {
         /** When set, latest_cursor is reported as this regardless of rows. */
         @Volatile var forcedLatestCursor: Long? = null
         @Volatile var commitCursor: Long = 100L
+
+        // Snapshot (§4.6) fake. Disabled by default: the route answers
+        // 404 (or [snapshotErrorStatus]), like an older server, so
+        // pre-snapshot resync tests exercise the replay fallback.
+        val snapshotFiles = Collections.synchronizedList(mutableListOf<SnapshotFileItem>())
+        val snapshotRequests =
+            Collections.synchronizedList(mutableListOf<String?>())
+        @Volatile var snapshotEnabled: Boolean = false
+        @Volatile var snapshotErrorStatus: Int = 404
+
+        /** Server-side page cap, below the client's requested limit. */
+        @Volatile var snapshotPageSize: Int = Int.MAX_VALUE
+
+        /**
+         * snapshot_cursor per page: consumed head-first while more
+         * than one remains, so a test can advance the cursor between
+         * pages like a commit landing during pagination.
+         */
+        val snapshotCursors = Collections.synchronizedList(mutableListOf<Long>())
+
+        /** Broken server: empty page claiming has_more, no next id. */
+        @Volatile var snapshotBrokenEmptyHasMore: Boolean = false
 
         fun httpClient(): HttpClient {
             @OptIn(io.ktor.utils.io.InternalAPI::class)
@@ -144,6 +170,58 @@ class SyncEngineProtoSyncTest {
                                     )
                                 )
                             )
+                        }
+                    }
+                    path.endsWith("/snapshot") -> {
+                        val after = data.url.parameters["after_file_id"]
+                        snapshotRequests.add(after)
+                        when {
+                            !snapshotEnabled -> respondJson(
+                                data, HttpStatusCode.fromValue(snapshotErrorStatus),
+                                """{"error":{"code":"not_found","message":"no snapshot"}}"""
+                            )
+                            snapshotBrokenEmptyHasMore -> respondJson(
+                                data, HttpStatusCode.OK,
+                                apiJson.encodeToString(
+                                    SnapshotResponse(
+                                        snapshotCursor = 10L,
+                                        hasMore = true,
+                                        nextAfterFileId = null,
+                                        files = emptyList()
+                                    )
+                                )
+                            )
+                            else -> {
+                                val limit =
+                                    data.url.parameters["limit"]?.toIntOrNull() ?: 100
+                                val remaining = synchronized(snapshotFiles) {
+                                    snapshotFiles.sortedBy { it.fileId }
+                                        .filter { after == null || it.fileId > after }
+                                }
+                                val pageSize =
+                                    minOf(limit, snapshotPageSize).coerceAtLeast(1)
+                                val page = remaining.take(pageSize)
+                                val hasMore = remaining.size > page.size
+                                val cursor = synchronized(snapshotCursors) {
+                                    if (snapshotCursors.size > 1) {
+                                        snapshotCursors.removeAt(0)
+                                    } else {
+                                        snapshotCursors.firstOrNull() ?: 0L
+                                    }
+                                }
+                                respondJson(
+                                    data, HttpStatusCode.OK,
+                                    apiJson.encodeToString(
+                                        SnapshotResponse(
+                                            snapshotCursor = cursor,
+                                            hasMore = hasMore,
+                                            nextAfterFileId =
+                                                if (hasMore) page.last().fileId else null,
+                                            files = page
+                                        )
+                                    )
+                                )
+                            }
                         }
                     }
                     path.endsWith("/blobs/missing") -> {
@@ -272,6 +350,28 @@ class SyncEngineProtoSyncTest {
             )
         }
 
+        /** Snapshot row (§4.6) for a remote file; registers its blobs. */
+        fun snapshotItem(
+            fileId: String,
+            path: String,
+            content: ByteArray,
+            revision: Long = 1L,
+            versionId: String = "ver_snap_$fileId"
+        ): SnapshotFileItem {
+            val change = remoteUpsert(0L, fileId, path, content, revision)
+            return SnapshotFileItem(
+                fileId = fileId,
+                versionId = versionId,
+                revision = revision,
+                encryptedPath = change.encryptedPath!!,
+                pathHash = change.pathHash!!,
+                encryptedMeta = change.encryptedMeta!!,
+                ciphertextBytes = change.ciphertextBytes!!,
+                chunks = change.chunks!!,
+                updatedAt = change.updatedAt
+            )
+        }
+
         /** Changelog row whose snapshot was purged server-side (all nulls). */
         fun purgedChange(
             cursor: Long,
@@ -380,6 +480,20 @@ class SyncEngineProtoSyncTest {
             events.any { it.startsWith("full_resync_completed") },
             "resync completed: $events"
         )
+        // Fake snapshot route is disabled (404, older server): the
+        // resync must degrade to changelog replay, which is why the
+        // absent gone.txt above is kept rather than deleted.
+        assertTrue(
+            events.any {
+                it.startsWith("full_resync_snapshot_unavailable:status=404")
+            },
+            "snapshot 404 degraded to replay: $events"
+        )
+        assertEquals(
+            listOf<String?>(null),
+            synchronized(server.snapshotRequests) { server.snapshotRequests.toList() },
+            "snapshot attempted once before degrading"
+        )
         assertEquals(
             "remote new\n", File(root, "a.txt").readText(),
             "remote latest applied; events=$events"
@@ -422,6 +536,280 @@ class SyncEngineProtoSyncTest {
         )
         assertEquals("rebuilt\n", File(root, "a.txt").readText(), "events=$events")
         assertEquals(5L, db.syncDao().cursorFor(vaultId)?.lastCursor)
+    }
+
+    @Test
+    fun snapshotPaginationCatchUpAndOldFileOutsideChangelog() = runFixture {
+        seedState("fil_a", "a.txt", "old\n".encodeToByteArray())
+        db.syncDao().upsertCursor(VaultCursor(vaultId, 50L, 1L))
+        server.expireAfterCursorAtLeast = 50L
+        // Two snapshot pages (server cap 1/page); snapshot_cursor
+        // advances 10 -> 11 between pages, as if a commit landed
+        // during pagination. fil_old has no changelog row at all
+        // (created before the retention window): only the snapshot
+        // can bring it back.
+        server.snapshotEnabled = true
+        server.snapshotPageSize = 1
+        server.snapshotCursors.addAll(listOf(10L, 11L))
+        server.snapshotFiles.add(
+            snapshotItem(
+                "fil_a", "a.txt", "snap a\n".encodeToByteArray(),
+                revision = 2L, versionId = "ver_snap_a"
+            )
+        )
+        server.snapshotFiles.add(
+            snapshotItem("fil_old", "old.txt", "old file\n".encodeToByteArray())
+        )
+        // The commit that landed during pagination, after the first
+        // page's snapshot_cursor.
+        server.changes.add(
+            remoteUpsert(11L, "fil_a", "a.txt", "caught up\n".encodeToByteArray(), revision = 3L)
+        )
+        engine.start()
+        val events = eventSnapshot()
+        assertEquals(
+            listOf<String?>(null, "fil_a"),
+            synchronized(server.snapshotRequests) { server.snapshotRequests.toList() },
+            "paginated by file_id; events=$events"
+        )
+        assertTrue(
+            events.any {
+                it.startsWith(
+                    "full_resync_snapshot_collected:files=2:snapshot_cursor=10"
+                )
+            },
+            "first-page cursor recorded: $events"
+        )
+        assertTrue(
+            events.any { it.startsWith("full_resync_snapshot_completed") },
+            "snapshot resync completed: $events"
+        )
+        assertEquals(
+            "caught up\n", File(root, "a.txt").readText(),
+            "changes catch-up from first-page cursor applied; events=$events"
+        )
+        assertEquals(
+            "old file\n", File(root, "old.txt").readText(),
+            "file absent from changelog restored from snapshot"
+        )
+        assertTrue(
+            synchronized(server.changesRequests) { server.changesRequests.contains(10L) },
+            "catch-up pulled after first-page snapshot_cursor: ${server.changesRequests}"
+        )
+        assertEquals(11L, db.syncDao().cursorFor(vaultId)?.lastCursor)
+    }
+
+    @Test
+    fun snapshotCursorAheadRewindsStoredCursor() = runFixture {
+        seedState("fil_a", "a.txt", "old\n".encodeToByteArray())
+        db.syncDao().upsertCursor(VaultCursor(vaultId, 999L, 1L))
+        server.forcedLatestCursor = 5L
+        server.snapshotEnabled = true
+        server.snapshotCursors.add(5L)
+        server.snapshotFiles.add(
+            snapshotItem(
+                "fil_a", "a.txt", "rebuilt\n".encodeToByteArray(),
+                revision = 2L, versionId = "ver_snap_a"
+            )
+        )
+        engine.start()
+        val events = eventSnapshot()
+        assertTrue(
+            events.any { it.startsWith("full_resync_started:cursor_ahead") },
+            "resync started: $events"
+        )
+        assertEquals("rebuilt\n", File(root, "a.txt").readText(), "events=$events")
+        assertEquals(
+            5L, db.syncDao().cursorFor(vaultId)?.lastCursor,
+            "stored cursor rewound to snapshot_cursor, not monotonic-kept at 999"
+        )
+    }
+
+    @Test
+    fun snapshotAbsentCleanDeletedTombstoneAndUntrackedKept() = runFixture {
+        seedState(
+            "fil_keep", "keep.txt", "keep\n".encodeToByteArray(),
+            versionId = "ver_keep"
+        )
+        seedState(
+            "fil_gone", "gone.txt", "gone\n".encodeToByteArray(),
+            revision = 3L, versionId = "ver_gone"
+        )
+        seedState(
+            "fil_tomb", "tomb.txt", "tomb\n".encodeToByteArray(),
+            disk = null, revision = 2L, isDeleted = true
+        )
+        File(root, "untracked.txt").writeBytes("mine\n".encodeToByteArray())
+        db.syncDao().upsertCursor(VaultCursor(vaultId, 50L, 1L))
+        server.expireAfterCursorAtLeast = 50L
+        server.snapshotEnabled = true
+        server.snapshotCursors.add(10L)
+        server.snapshotFiles.add(
+            snapshotItem(
+                "fil_keep", "keep.txt", "keep\n".encodeToByteArray(),
+                versionId = "ver_keep"
+            )
+        )
+        engine.start()
+        val events = eventSnapshot()
+        assertFalse(
+            File(root, "gone.txt").exists(),
+            "clean absent file deleted; events=$events"
+        )
+        val gone = db.syncDao().stateFor("fil_gone")
+        assertNotNull(gone, "tombstone row retained")
+        assertTrue(gone.isDeleted, "absent clean file tombstoned")
+        assertEquals(3L, gone.revision, "revision retained on tombstone")
+        assertEquals("", gone.versionId, "versionId cleared so reappearance applies")
+        assertTrue(
+            db.syncDao().stateFor("fil_tomb")?.isDeleted == true,
+            "pre-existing tombstone absent from snapshot stays tombstone"
+        )
+        assertEquals(
+            "mine\n", File(root, "untracked.txt").readText(),
+            "untracked local file untouched"
+        )
+        assertEquals("keep\n", File(root, "keep.txt").readText())
+        assertTrue(
+            events.any { it == "full_resync_snapshot_absent_deleted:gone.txt" },
+            "absence deletion visible: $events"
+        )
+        assertEquals(10L, db.syncDao().cursorFor(vaultId)?.lastCursor)
+    }
+
+    @Test
+    fun snapshotAbsentDirtyPreservedAsConflictCopy() = runFixture {
+        seedState(
+            "fil_keep", "keep.txt", "keep\n".encodeToByteArray(),
+            versionId = "ver_keep"
+        )
+        seedState("fil_dirty", "dirty.txt", "synced\n".encodeToByteArray())
+        File(root, "dirty.txt").writeBytes("local edit\n".encodeToByteArray())
+        File(root, "dirty.txt").setLastModified(System.currentTimeMillis() + 60_000)
+        db.syncDao().upsertCursor(VaultCursor(vaultId, 50L, 1L))
+        server.expireAfterCursorAtLeast = 50L
+        server.snapshotEnabled = true
+        server.snapshotCursors.add(10L)
+        server.snapshotFiles.add(
+            snapshotItem(
+                "fil_keep", "keep.txt", "keep\n".encodeToByteArray(),
+                versionId = "ver_keep"
+            )
+        )
+        engine.start()
+        val events = eventSnapshot()
+        assertFalse(
+            File(root, "dirty.txt").exists(),
+            "original path removed after preservation; events=$events"
+        )
+        val conflictCopies = root.listFiles().orEmpty()
+            .filter { it.name.contains(".conflict-") }
+        assertTrue(
+            conflictCopies.any { it.readText() == "local edit\n" },
+            "dirty absent content preserved as conflict copy: " +
+                "${root.listFiles()?.map { it.name }} events=$events"
+        )
+        assertTrue(
+            db.syncDao().stateFor("fil_dirty")?.isDeleted == true,
+            "dirty absent file tombstoned after preservation"
+        )
+        assertTrue(
+            events.any {
+                it.startsWith("full_resync_snapshot_absent_dirty_preserved:dirty.txt")
+            },
+            "dirty preservation visible: $events"
+        )
+        assertEquals(10L, db.syncDao().cursorFor(vaultId)?.lastCursor)
+    }
+
+    @Test
+    fun snapshot405DegradesToChangelogReplay() = runFixture {
+        seedState("fil_a", "a.txt", "old\n".encodeToByteArray())
+        db.syncDao().upsertCursor(VaultCursor(vaultId, 50L, 1L))
+        server.expireAfterCursorAtLeast = 50L
+        server.snapshotErrorStatus = 405
+        server.changes.add(
+            remoteUpsert(60L, "fil_a", "a.txt", "replayed\n".encodeToByteArray(), revision = 2L)
+        )
+        engine.start()
+        val events = eventSnapshot()
+        assertTrue(
+            events.any {
+                it.startsWith("full_resync_snapshot_unavailable:status=405")
+            },
+            "snapshot 405 degraded: $events"
+        )
+        assertEquals("replayed\n", File(root, "a.txt").readText(), "events=$events")
+        assertEquals(60L, db.syncDao().cursorFor(vaultId)?.lastCursor)
+    }
+
+    @Test
+    fun snapshotEmptyMassDeleteGuardKeepsLocalFiles() = runFixture {
+        for (i in 1..11) {
+            seedState(
+                "fil_%02d".format(i), "file$i.txt",
+                "content $i\n".encodeToByteArray()
+            )
+        }
+        db.syncDao().upsertCursor(VaultCursor(vaultId, 50L, 1L))
+        server.expireAfterCursorAtLeast = 50L
+        server.snapshotEnabled = true
+        server.snapshotCursors.add(10L)
+        // Snapshot is empty: a wrong/rebuilt-empty server must not
+        // wipe 11 clean tracked files.
+        engine.start()
+        val events = eventSnapshot()
+        for (i in 1..11) {
+            assertTrue(
+                File(root, "file$i.txt").isFile,
+                "file$i.txt kept by guard; events=$events"
+            )
+        }
+        assertTrue(
+            events.any {
+                it.startsWith("full_resync_snapshot_mass_delete_guard:absent=11")
+            },
+            "guard visible: $events"
+        )
+        assertFalse(
+            events.any { it.startsWith("full_resync_snapshot_absent_deleted") },
+            "nothing deleted under guard: $events"
+        )
+        assertEquals(
+            10L, db.syncDao().cursorFor(vaultId)?.lastCursor,
+            "cursor still advances past the guarded snapshot"
+        )
+    }
+
+    @Test
+    fun snapshotBrokenPaginationAbortsWithoutDeletingOrMovingCursor() = runFixture {
+        seedState("fil_gone", "gone.txt", "kept\n".encodeToByteArray())
+        db.syncDao().upsertCursor(VaultCursor(vaultId, 50L, 1L))
+        server.expireAfterCursorAtLeast = 50L
+        server.snapshotEnabled = true
+        server.snapshotBrokenEmptyHasMore = true
+        engine.start()
+        val events = eventSnapshot()
+        assertEquals(
+            "kept\n", File(root, "gone.txt").readText(),
+            "partial/broken snapshot deletes nothing; events=$events"
+        )
+        assertFalse(
+            db.syncDao().stateFor("fil_gone")?.isDeleted == true,
+            "state not tombstoned"
+        )
+        assertEquals(
+            50L, db.syncDao().cursorFor(vaultId)?.lastCursor,
+            "cursor untouched so next pull re-enters resync"
+        )
+        assertTrue(
+            events.any { it.startsWith("full_resync_snapshot_failed") },
+            "failure visible: $events"
+        )
+        assertFalse(
+            events.any { it.startsWith("full_resync_snapshot_completed") },
+            "no completion on broken pagination: $events"
+        )
     }
 
     @Test

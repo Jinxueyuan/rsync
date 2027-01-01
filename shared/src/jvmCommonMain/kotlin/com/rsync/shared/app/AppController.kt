@@ -2016,7 +2016,32 @@ class RsyncAppController(
     override suspend fun deleteVault(vault: VaultDto) {
         runBusy {
             val client = api ?: throw AppErrorException("err_not_logged_in")
-            client.deleteVault(vault.id)
+            // DELETE /vaults/:id is step-up gated like history/purge
+            // (token age <= 600 s). ApiClient pre-refreshes and retries
+            // once on 403 step_up_required, so a refusal reaching here
+            // means refresh could not help: flag it for re-login
+            // guidance and surface err_step_up_required. The vault was
+            // NOT deleted server-side, so nothing local may be torn
+            // down — engine, key and state all stay exactly as they
+            // were, and the user can retry after signing in again.
+            // Converting to AppErrorException (as purgeWithStepUpRetry
+            // does) also keeps runBusy from mapping the ApiException a
+            // second time via apiErrorKey.
+            try {
+                client.deleteVault(vault.id)
+            } catch (e: ApiException) {
+                if (e.code == "step_up_required") {
+                    update { it.copy(stepUpRequired = true) }
+                    throw AppErrorException("err_step_up_required")
+                }
+                throw e
+            } catch (e: AppErrorException) {
+                if (e.key == "err_step_up_required") {
+                    update { it.copy(stepUpRequired = true) }
+                }
+                throw e
+            }
+            update { it.copy(stepUpRequired = false) }
             stopBridge(vault.id)
             engines.remove(vault.id)?.stop()
             vaultKeys.remove(vault.id)?.fill(0)
@@ -2453,7 +2478,6 @@ class RsyncAppController(
         e.code == "session_revoked" -> "err_session_expired"
         e.code == "email_not_verified" -> "err_email_not_verified"
         e.code == "registration_closed" -> "err_registration_closed"
-        e.code == "step_up_required" -> "err_step_up_required"
         e.code == "path_conflict" -> "err_restore_path_conflict"
         e.code.contains("turnstile", ignoreCase = true) ||
             e.code.contains("captcha", ignoreCase = true) -> "err_turnstile_failed"

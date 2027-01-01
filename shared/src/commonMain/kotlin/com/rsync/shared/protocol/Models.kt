@@ -230,10 +230,21 @@ data class CommitMutation(
     val chunks: List<String>? = null
 )
 
+/**
+ * `POST /vaults/{id}/commits` body. [idempotencyKey] is the optional
+ * client retry key (protocol §4.4: 1..128 chars, scoped by `device_id`,
+ * retained 10 minutes): a retry carrying the same key returns the
+ * original commit result instead of a spurious `409 stale_revision`.
+ * [com.rsync.shared.network.ApiClient.commit] fills in a fresh key when
+ * this is null/empty and reuses it across its internal retries, so
+ * callers normally leave it unset; a caller that retries a whole
+ * `commit()` call itself must supply (and reuse) its own key.
+ */
 @Serializable
 data class CommitRequest(
     val deviceId: String,
-    val mutations: List<CommitMutation>
+    val mutations: List<CommitMutation>,
+    val idempotencyKey: String? = null
 )
 
 @Serializable
@@ -278,6 +289,43 @@ data class ChangesResponse(
     val latestCursor: Long = 0,
     val hasMore: Boolean = false,
     val changes: List<ChangeItem> = emptyList()
+)
+
+/**
+ * One active file in a `GET /vaults/{id}/snapshot` page (protocol
+ * §4.6): the file's current version snapshot, same encrypted fields as
+ * an upsert [ChangeItem] but non-null — soft-deleted files are excluded
+ * and purged history never appears here, so there is no erased-snapshot
+ * shape to tolerate. A legitimately empty file has `chunks = []` (and
+ * `ciphertextBytes = 0`) with non-empty path/meta.
+ */
+@Serializable
+data class SnapshotFileItem(
+    val fileId: String,
+    val versionId: String,
+    val revision: Long,
+    val encryptedPath: String,
+    val pathHash: String,
+    val encryptedMeta: String,
+    val ciphertextBytes: Long,
+    val chunks: List<String>,
+    val updatedAt: Long = 0
+)
+
+/**
+ * `GET /vaults/{id}/snapshot` page (protocol §4.6), for first sync on a
+ * new device or full resync after `410 cursor_expired`. Page with
+ * [nextAfterFileId] as the next `after_file_id` while [hasMore];
+ * [snapshotCursor] is the changelog cursor at page time — after the
+ * last page, continue from the *first* page's [snapshotCursor] via
+ * `/changes` so commits that landed during paging are not missed.
+ */
+@Serializable
+data class SnapshotResponse(
+    val snapshotCursor: Long = 0,
+    val hasMore: Boolean = false,
+    val nextAfterFileId: String? = null,
+    val files: List<SnapshotFileItem> = emptyList()
 )
 
 @Serializable

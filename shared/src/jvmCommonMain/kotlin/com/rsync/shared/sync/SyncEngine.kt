@@ -16,6 +16,7 @@ import com.rsync.shared.platform.WsClient
 import com.rsync.shared.protocol.ChangeItem
 import com.rsync.shared.protocol.CommitMutation
 import com.rsync.shared.protocol.CommitRequest
+import com.rsync.shared.protocol.SnapshotFileItem
 import com.rsync.shared.protocol.newFileId
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -416,6 +417,13 @@ class SyncEngine(
     // deferPullDepth > 0 during a batch (startup scan / watcher batch) whose
     // commits share one pull at the end instead of pulling per commit.
     private var pullDepth = 0
+    // fullResyncDepth > 0 while a full resync is on the stack. The
+    // stored cursor stays expired/ahead until a snapshot resync
+    // completes (so a crash re-triggers it), which means a nested
+    // pull from conflict resolution during apply would otherwise
+    // recurse into another full resync; pullChangesInternal defers
+    // the resync trigger instead while this is > 0.
+    private var fullResyncDepth = 0
     private var deferPullDepth = 0
     private var deferredPullCursor: Long? = null
 
@@ -457,8 +465,11 @@ class SyncEngine(
     // Poison-change bookkeeping: transient failures retry across pulls
     // up to MAX_CHANGE_ATTEMPTS, then the change is skipped (cursor
     // advances past it) and recorded here + via onEvent so the skip is
-    // visible instead of silently wedging every later change.
-    private val changeFailureCounts = ConcurrentHashMap<Long, Int>()
+    // visible instead of silently wedging every later change. Keyed by
+    // "cursor:fileId": snapshot resync applies synthetic changes that
+    // all share cursor 0 (see applySnapshotResync), so the cursor alone
+    // would merge every snapshot file's failure budget into one.
+    private val changeFailureCounts = ConcurrentHashMap<String, Int>()
     internal val skippedChanges: MutableList<String> =
         Collections.synchronizedList(mutableListOf())
 
@@ -2316,6 +2327,19 @@ class SyncEngine(
                     // the 180-day changelog retention window. Retrying
                     // the same cursor would fail forever; the protocol
                     // answer is a full resync from cursor 0.
+                    if (e.code == "cursor_expired" && fullResyncDepth > 0) {
+                        // Nested pull (conflict resolution) during a
+                        // resync whose stored cursor is still expired:
+                        // defer to the resync already on the stack
+                        // instead of recursing into another one. The
+                        // caller proceeds against local state, which
+                        // preserves its content as merge/conflict copy.
+                        onEvent(
+                            "pull_resync_deferred_during_full_resync:" +
+                                "cursor_expired:cursor=$cursor"
+                        )
+                        return
+                    }
                     if (allowResync && e.code == "cursor_expired") {
                         fullResync(forceFileId, "cursor_expired:cursor=$cursor")
                         return
@@ -2326,6 +2350,14 @@ class SyncEngine(
                     // Cursor ahead of the server (vault rebuilt / server
                     // restored to an earlier point): incremental pull
                     // can never converge from here. Full resync.
+                    if (fullResyncDepth > 0) {
+                        onEvent(
+                            "pull_resync_deferred_during_full_resync:" +
+                                "cursor_ahead:cursor=$cursor" +
+                                ":latest=${response.latestCursor}"
+                        )
+                        return
+                    }
                     if (allowResync) {
                         fullResync(
                             forceFileId,
@@ -2397,9 +2429,10 @@ class SyncEngine(
         change: ChangeItem,
         apply: suspend () -> Unit
     ) {
+        val failureKey = "${change.cursor}:${change.fileId}"
         try {
             apply()
-            changeFailureCounts.remove(change.cursor)
+            changeFailureCounts.remove(failureKey)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -2407,7 +2440,7 @@ class SyncEngine(
             // bookkeeping first: never count these as poison changes.
             if (noteApiError(e)) throw e
             if (e is ApiException && (e.code == "rate_limited" || e.status == 429)) throw e
-            val attempts = changeFailureCounts.merge(change.cursor, 1, Int::plus) ?: 1
+            val attempts = changeFailureCounts.merge(failureKey, 1, Int::plus) ?: 1
             if (isTransient(e) && attempts < MAX_CHANGE_ATTEMPTS) {
                 onEvent(
                     "apply_failed_retry:cursor=${change.cursor}:fileId=${change.fileId}" +
@@ -2415,7 +2448,7 @@ class SyncEngine(
                 )
                 throw e
             }
-            changeFailureCounts.remove(change.cursor)
+            changeFailureCounts.remove(failureKey)
             val record = "cursor=${change.cursor}:fileId=${change.fileId}" +
                 ":attempts=$attempts:${e.message}"
             skippedChanges.add(record)
@@ -2424,10 +2457,379 @@ class SyncEngine(
     }
 
     /**
-     * Full resync after cursor_expired / cursor-ahead: replay the
-     * retained changelog from cursor 0 and reconcile against local
-     * state, instead of wedging on a cursor the server can no longer
-     * serve incrementally.
+     * Full resync after cursor_expired / cursor-ahead. Prefers the
+     * snapshot endpoint (protocol §4.6): it lists every currently
+     * active file, so absence is authoritative and long-unchanged
+     * files outside the changelog retention window are still seen.
+     * Only a 404/405 from the snapshot route (an older server without
+     * the endpoint; terminal codes such as vault_deleted /
+     * session_revoked never degrade) falls back to replaying the
+     * retained changelog in [fullResyncReplay]. Any other snapshot
+     * failure — network, 5xx, or a page sequence that fails validation
+     * in [collectSnapshot] — aborts the resync with the stored cursor
+     * untouched, so the next pull re-enters resync instead of acting
+     * on a partial snapshot.
+     */
+    private suspend fun fullResync(forceFileId: String?, reason: String) {
+        fullResyncDepth++
+        try {
+            fullResyncInternal(forceFileId, reason)
+        } finally {
+            fullResyncDepth--
+        }
+    }
+
+    private suspend fun fullResyncInternal(forceFileId: String?, reason: String) {
+        onEvent("full_resync_started:$reason")
+        val collected = try {
+            collectSnapshot()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ApiException) {
+            if ((e.status == 404 || e.status == 405) &&
+                e.code != "vault_deleted" && e.code != "session_revoked"
+            ) {
+                onEvent(
+                    "full_resync_snapshot_unavailable:status=${e.status}:code=${e.code}"
+                )
+                null
+            } else {
+                noteApiError(e)
+                onEvent(
+                    "full_resync_snapshot_failed:status=${e.status}:code=${e.code}"
+                )
+                throw e
+            }
+        } catch (e: Exception) {
+            onEvent("full_resync_snapshot_failed:${e.message}")
+            throw e
+        }
+        if (collected == null) {
+            fullResyncReplay(forceFileId)
+            return
+        }
+        applySnapshotResync(forceFileId, collected.first, collected.second)
+    }
+
+    /**
+     * Collects the complete snapshot (protocol §4.6) before anything
+     * is applied or deleted: a partial snapshot must never act as
+     * authoritative absence. Pages are keyed by file_id in dictionary
+     * order; the sequence is validated strictly — file_ids strictly
+     * increasing across page boundaries (which also rejects
+     * duplicates), `next_after_file_id` present exactly when
+     * `has_more` and equal to the page's last file_id, no empty page
+     * claiming `has_more`, page size within the requested limit, and
+     * `snapshot_cursor` never regressing. Any violation throws and
+     * the caller aborts without touching local state or the cursor.
+     * Returns the first page's snapshot_cursor (the catch-up point
+     * for /changes, per §4.6) with every collected file.
+     */
+    private suspend fun collectSnapshot(): Pair<Long, List<SnapshotFileItem>> {
+        val files = mutableListOf<SnapshotFileItem>()
+        val seen = mutableSetOf<String>()
+        var afterFileId: String? = null
+        var snapshotCursor: Long? = null
+        var pages = 0
+        while (true) {
+            if (++pages > SNAPSHOT_MAX_PAGES) {
+                throw IllegalStateException(
+                    "snapshot pagination exceeded $SNAPSHOT_MAX_PAGES pages"
+                )
+            }
+            val page = api.snapshot(vaultId, afterFileId, SNAPSHOT_PAGE_LIMIT)
+            if (page.snapshotCursor < 0) {
+                throw IllegalStateException(
+                    "snapshot_cursor negative: ${page.snapshotCursor}"
+                )
+            }
+            val firstCursor = snapshotCursor
+            if (firstCursor == null) {
+                snapshotCursor = page.snapshotCursor
+            } else if (page.snapshotCursor < firstCursor) {
+                throw IllegalStateException(
+                    "snapshot_cursor regressed: $firstCursor -> ${page.snapshotCursor}"
+                )
+            }
+            if (page.files.size > SNAPSHOT_PAGE_LIMIT) {
+                throw IllegalStateException(
+                    "snapshot page size ${page.files.size} exceeds limit " +
+                        SNAPSHOT_PAGE_LIMIT
+                )
+            }
+            var previousFileId = afterFileId
+            for (item in page.files) {
+                if (item.fileId.isEmpty()) {
+                    throw IllegalStateException("snapshot file with empty file_id")
+                }
+                if (previousFileId != null && item.fileId <= previousFileId) {
+                    throw IllegalStateException(
+                        "snapshot file_id not strictly increasing: " +
+                            "$previousFileId -> ${item.fileId}"
+                    )
+                }
+                if (!seen.add(item.fileId)) {
+                    throw IllegalStateException(
+                        "snapshot duplicate file_id: ${item.fileId}"
+                    )
+                }
+                previousFileId = item.fileId
+                files.add(item)
+            }
+            if (!page.hasMore) {
+                if (page.nextAfterFileId != null) {
+                    throw IllegalStateException(
+                        "snapshot next_after_file_id set on final page: " +
+                            page.nextAfterFileId
+                    )
+                }
+                break
+            }
+            if (page.files.isEmpty()) {
+                throw IllegalStateException(
+                    "snapshot empty page with has_more after $afterFileId"
+                )
+            }
+            val next = page.nextAfterFileId
+                ?: throw IllegalStateException(
+                    "snapshot has_more without next_after_file_id"
+                )
+            if (next != page.files.last().fileId) {
+                throw IllegalStateException(
+                    "snapshot next_after_file_id $next != last file_id " +
+                        page.files.last().fileId
+                )
+            }
+            afterFileId = next
+        }
+        val cursor = snapshotCursor
+            ?: throw IllegalStateException("snapshot produced no pages")
+        onEvent(
+            "full_resync_snapshot_collected:files=${files.size}" +
+                ":snapshot_cursor=$cursor:pages=$pages"
+        )
+        return cursor to files
+    }
+
+    /**
+     * Applies a fully collected snapshot. Each file goes through the
+     * same [applyResyncChange] conflict preservation as changelog
+     * replay (dirty local content merges / conflict-copies, a clean
+     * ahead/divergent local version is preserved before the snapshot
+     * version takes the path), as a synthetic upsert with cursor 0:
+     * the stored cursor must not move while applying, because it is
+     * either expired or ahead of the server and therefore re-triggers
+     * a full resync on the next pull if this one crashes or fails
+     * partway. (A synthetic cursor of snapshot_cursor would advance
+     * the stored cursor on the first applied file and strand the
+     * rest.) Only after every file and the absence reconciliation
+     * complete is the cursor set — directly via upsertCursor, since
+     * the cursor-ahead case must move it backwards — to the first
+     * page's snapshot_cursor, then /changes catches up whatever
+     * landed during pagination. The catch-up pull runs with
+     * allowResync=false: this resync is already on the stack (inside
+     * the outer pull, pullDepth > 0), and a still-expired/ahead
+     * catch-up must surface to the next ordinary pull rather than
+     * recurse into another resync here.
+     */
+    private suspend fun applySnapshotResync(
+        forceFileId: String?,
+        snapshotCursor: Long,
+        items: List<SnapshotFileItem>
+    ) {
+        // Absence may only judge files tracked before this resync:
+        // conflict copies / case-collision states created while
+        // applying are not in the snapshot but must never be deleted
+        // as "absent".
+        val preExistingIds = dao.stateSummariesForVault(vaultId)
+            .map { it.fileId }.toSet()
+        val snapshotIds = items.map { it.fileId }.toSet()
+        for (item in items) {
+            val change = ChangeItem(
+                cursor = 0L,
+                op = "upsert",
+                fileId = item.fileId,
+                versionId = item.versionId,
+                revision = item.revision,
+                encryptedPath = item.encryptedPath,
+                pathHash = item.pathHash,
+                encryptedMeta = item.encryptedMeta,
+                ciphertextBytes = item.ciphertextBytes,
+                chunks = item.chunks,
+                deletedAt = null,
+                updatedAt = item.updatedAt
+            )
+            applyWithPoisonPolicy(change) {
+                applyResyncChange(change, forceFileId)
+            }
+        }
+        val (absentDeleted, absentDirtyPreserved) =
+            reconcileAbsentAfterSnapshot(
+                preExistingIds, snapshotIds, forceFileId,
+                snapshotEmpty = items.isEmpty()
+            )
+        dao.upsertCursor(VaultCursor(vaultId, snapshotCursor, nowMillis()))
+        onEvent(
+            "full_resync_snapshot_applied:files=${items.size}" +
+                ":absent_deleted=$absentDeleted" +
+                ":absent_dirty_preserved=$absentDirtyPreserved" +
+                ":snapshot_cursor=$snapshotCursor"
+        )
+        pullChangesInternal(forceFileId, allowResync = false)
+        onEvent(
+            "full_resync_snapshot_completed:files=${items.size}" +
+                ":snapshot_cursor=$snapshotCursor"
+        )
+    }
+
+    /**
+     * Reconciles pre-existing tracked files absent from a complete
+     * snapshot. Absence is authoritative here (unlike changelog
+     * replay): the file was deleted remotely or never existed on
+     * this server fork. A clean file is deleted locally and its
+     * state row kept as a tombstone — revision and encrypted fields
+     * retained so the path slot stays claimed and a later stale
+     * upsert is recognised, but versionId cleared so the same
+     * version reappearing in a future snapshot (server restored
+     * back) is applied instead of early-returning as already-applied
+     * over a missing file. A dirty file's content is never deleted
+     * outright: it is first saved (and uploaded) as a conflict copy
+     * under a new fileId, mirroring the remote-delete path in
+     * [applyRemoteChange], and only then is the original removed
+     * and tombstoned. Keeping it in place instead would wedge: its
+     * next upload commits against a base_revision the server has
+     * moved past (remote delete) or never had (fork), and the
+     * stale-conflict pull cannot re-deliver a delete already behind
+     * the snapshot cursor. The forced file is the exception: the
+     * stale-conflict caller holds its own snapshot and decides, so
+     * it is kept untouched. Existing tombstones and untracked local
+     * files are never touched.
+     *
+     * Mass-delete guard: an empty snapshot while more than
+     * [SNAPSHOT_EMPTY_ABSENT_GUARD_THRESHOLD] tracked files are
+     * absent is far more likely a wrong/rebuilt-empty server than a
+     * genuine delete-all, so the whole absence phase is skipped
+     * (snapshot files still apply and the cursor still advances;
+     * kept clean files are not re-uploaded, so nothing resurrects
+     * server-side). Trade-off, as with the scan bulk-delete guard: a
+     * genuine delete-all of many files while this device was away
+     * past cursor expiry leaves the local copies in place until the
+     * user deletes them locally.
+     *
+     * Returns (clean deleted, dirty preserved) counts. A per-file
+     * failure is reported and that file kept; it does not abort the
+     * resync or block the cursor.
+     */
+    private suspend fun reconcileAbsentAfterSnapshot(
+        preExistingIds: Set<String>,
+        snapshotIds: Set<String>,
+        forceFileId: String?,
+        snapshotEmpty: Boolean
+    ): Pair<Int, Int> {
+        val candidates = dao.stateSummariesForVault(vaultId).filter {
+            !it.isDeleted && it.fileId in preExistingIds && it.fileId !in snapshotIds
+        }
+        if (candidates.isEmpty()) return 0 to 0
+        if (snapshotEmpty &&
+            candidates.size > SNAPSHOT_EMPTY_ABSENT_GUARD_THRESHOLD
+        ) {
+            onEvent(
+                "full_resync_snapshot_mass_delete_guard:absent=${candidates.size}" +
+                    ":threshold=$SNAPSHOT_EMPTY_ABSENT_GUARD_THRESHOLD" +
+                    ":kept=${candidates.size}"
+            )
+            return 0 to 0
+        }
+        var deleted = 0
+        var dirtyPreserved = 0
+        for (summary in candidates) {
+            // Re-read: applying the snapshot may have taken over this
+            // path (dedup removes the row) or tombstoned the file.
+            val state = dao.stateFor(summary.fileId) ?: continue
+            if (state.isDeleted) continue
+            try {
+                val file = fileFor(state.path)
+                when {
+                    state.fileId == forceFileId ->
+                        onEvent(
+                            "full_resync_snapshot_absent_force_kept:${state.path}"
+                        )
+                    file.exists() && !file.isFile ->
+                        // Directory/symlink at the tracked path is not
+                        // ours to remove; leave state and content for
+                        // scan/watcher to sort out.
+                        onEvent(
+                            "full_resync_snapshot_absent_nonregular_kept:${state.path}"
+                        )
+                    isLocalDirty(state, file) -> {
+                        val snapshot = snapshotLocalFile(file)
+                        val conflictPath = try {
+                            saveConflictCopyFromFile(state.path, snapshot)
+                        } finally {
+                            snapshot.delete()
+                        }
+                        suppress(state.path)
+                        file.delete()
+                        if (file.exists()) {
+                            throw IllegalStateException(
+                                "could not delete absent dirty file ${state.path}"
+                            )
+                        }
+                        tombstoneAbsentAfterSnapshot(state)
+                        dirtyPreserved++
+                        onEvent(
+                            "full_resync_snapshot_absent_dirty_preserved:" +
+                                "${state.path} -> $conflictPath"
+                        )
+                    }
+                    else -> {
+                        if (file.isFile) {
+                            suppress(state.path)
+                            file.delete()
+                            if (file.exists()) {
+                                throw IllegalStateException(
+                                    "could not delete absent clean file ${state.path}"
+                                )
+                            }
+                        }
+                        tombstoneAbsentAfterSnapshot(state)
+                        deleted++
+                        onEvent(
+                            "full_resync_snapshot_absent_deleted:${state.path}"
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (noteApiError(e)) throw e
+                onEvent(
+                    "full_resync_snapshot_absent_failed:${state.path}:${e.message}"
+                )
+            }
+        }
+        return deleted to dirtyPreserved
+    }
+
+    /** Tombstone for a snapshot-absent file; see [reconcileAbsentAfterSnapshot]. */
+    private suspend fun tombstoneAbsentAfterSnapshot(state: LocalSyncState) {
+        dao.upsertState(
+            state.copy(
+                isDeleted = true,
+                versionId = "",
+                baseContentEncrypted = null,
+                localMtimeMs = 0,
+                localSizeBytes = 0,
+                updatedAt = nowMillis()
+            )
+        )
+    }
+
+    /**
+     * Changelog-replay full resync, for servers without the snapshot
+     * endpoint: replay the retained changelog from cursor 0 and
+     * reconcile against local state, instead of wedging on a cursor
+     * the server can no longer serve incrementally.
      *
      * Only the latest change per fileId is applied (in cursor order):
      * replaying every intermediate version would downgrade clean files
@@ -2441,12 +2843,12 @@ class SyncEngine(
      * Tracked files absent from the replay are kept, never deleted:
      * absence does not prove remote deletion, because a file created
      * before the retention window and unchanged since has no retained
-     * changelog row at all, and the protocol has no snapshot/list
-     * endpoint to distinguish that from a long-ago delete. Keeping
-     * them risks a stale local copy surviving a remote delete, but
-     * deleting them would destroy the only local copy of a live file.
-     * Dirty absent files stay dirty and upload via scan/watcher,
-     * hitting the stale-revision conflict flow if the remote moved.
+     * changelog row at all, and without a snapshot there is no way to
+     * distinguish that from a long-ago delete. Keeping them risks a
+     * stale local copy surviving a remote delete, but deleting them
+     * would destroy the only local copy of a live file. Dirty absent
+     * files stay dirty and upload via scan/watcher, hitting the
+     * stale-revision conflict flow if the remote moved.
      *
      * The stored cursor is reset to 0 only after the full changelog
      * has been collected, then advanced as each latest change applies,
@@ -2456,8 +2858,7 @@ class SyncEngine(
      * 0), the failure is surfaced once per pull via event + throw
      * rather than looping.
      */
-    private suspend fun fullResync(forceFileId: String?, reason: String) {
-        onEvent("full_resync_started:$reason")
+    private suspend fun fullResyncReplay(forceFileId: String?) {
         val latestByFile = linkedMapOf<String, ChangeItem>()
         var cursor = 0L
         var latestCursor = 0L
@@ -2569,7 +2970,7 @@ class SyncEngine(
 
     /**
      * Reconciles tracked files the resync replay never mentioned.
-     * They are kept (see [fullResync] for why absence is not proof of
+     * They are kept (see [fullResyncReplay] for why absence is not proof of
      * deletion); unsynced local edits among them are reported so the
      * preservation is visible, and remain for scan/watcher to upload.
      */
@@ -3178,5 +3579,14 @@ class SyncEngine(
         // 409 conflict on blob upload = GC claim in progress; brief
         // in-place retries before giving up to the pause machinery.
         const val MAX_BLOB_UPLOAD_CONFLICT_RETRIES = 3
+        // Snapshot pagination (protocol §4.6: limit 1..200). The page
+        // cap is a runaway-server backstop only; strictly increasing
+        // file_ids already guarantee progress per page.
+        const val SNAPSHOT_PAGE_LIMIT = 200
+        const val SNAPSHOT_MAX_PAGES = 100_000
+        // Empty snapshot + more than this many absent tracked files
+        // skips absence deletion (see reconcileAbsentAfterSnapshot);
+        // matches the scan guard's empty-root threshold.
+        const val SNAPSHOT_EMPTY_ABSENT_GUARD_THRESHOLD = 10
     }
 }
