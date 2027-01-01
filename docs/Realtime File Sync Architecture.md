@@ -46,9 +46,9 @@ flowchart LR
 | **全局元数据与看板库** | Cloudflare D1 | 存储用户账号、可吊销设备会话、Vault 密钥信封及各 DO 异步回写的容量统计汇总 |
 | **密文块对象存储** | Cloudflare R2 | 按密文块 SHA-256 哈希（`ciphertext_sha256`）存储加密分块，免费额度 10 GB 存储、零出站流量费 |
 | **Web 看板前端** | Vite 6 + React 19 + TypeScript + Tailwind CSS | 构建产物输出至 Workers Static Assets 同域托管，静态页面请求免费且不计入每日 Worker 请求配额 |
-| **跨平台终端** | Kotlin Multiplatform + Compose Multiplatform 1.13+ + Material 3 | Android 与 Windows（Desktop JVM）共享业务状态机、加密层、网络层与 UI 组件 |
-| **终端网络与本地库** | Ktor Client（Android: OkHttp / Windows: CIO）+ `kotlinx.serialization` + Room KMP + Koin | 维护 1 条 WebSocket 连接与最多 4 路并发块传输队列，本地 Room KMP 持久化三方同步快照 |
-| **终端加密库** | `ionspin/kotlin-multiplatform-libsodium` | 统一提供 `Argon2id`、`HKDF-SHA256`、`XChaCha20-Poly1305`、`HMAC-SHA256`、`SHA-256` |
+| **跨平台终端** | Kotlin Multiplatform + Compose Multiplatform（版本以 `gradle/libs.versions.toml` 为准，当前 1.10.3）+ Material 3 | Android 与 Windows（Desktop JVM）共享业务状态机、加密层、网络层与 UI 组件 |
+| **终端网络与本地库** | Ktor Client（Android: OkHttp / Windows: CIO）+ `kotlinx.serialization` + Room KMP（无 DI 框架） | 维护 1 条 WebSocket 连接与最多 4 路并发块传输队列，本地 Room KMP 持久化三方同步快照 |
+| **终端加密库** | `ionspin/kotlin-multiplatform-libsodium` | 仅提供 `XChaCha20-Poly1305` 与 CSPRNG；`Argon2id`/`BLAKE2b`/`SHA-256`/`HMAC`/`HKDF` 为纯 Kotlin 实现（Argon2id 因 32 字节盐超出 libsodium 高层 API 的 16 字节） |
 
 ---
 
@@ -56,13 +56,14 @@ flowchart LR
 
 ### 3.1 密钥层级与派生规则
 
-1. **主口令（暂无恢复密钥）**：用户在 KMP 终端创建首个 Vault 时设置独立 E2EE 主口令。当前协议每 Vault 只有一条 passphrase envelope，尚不支持恢复密钥 envelope；主口令丢失后 Vault 无法找回，服务端也不具备重置或恢复 E2EE 密钥的能力。旧版本展示的恢复密钥从未绑定 VaultKey，不能用于恢复。
-2. **MasterKey 派生**：终端使用 **Argon2id** 固定参数（`m_kib = 65536`、`t = 3`、`p = 1`、32 字节 CSPRNG `kdf_salt`）从主口令派生 32 字节 `MasterKey`。
-3. **VaultKey 封装**：每个 Vault 在终端本地生成独立的 32 字节 CSPRNG `VaultKey`，使用 `XChaCha20-Poly1305`（24 字节随机 `wrap_nonce`，密钥为 `MasterKey`）封装为 `wrapped_vault_key` 存入 D1。新设备登录后拉取密钥信封并在本地输入主口令解封 `VaultKey`，AEAD Tag 校验失败即判定口令错误。
+1. **主口令与恢复密钥**：用户在 KMP 终端创建首个 Vault 时设置独立 E2EE 主口令，终端同时生成 256-bit 随机 Recovery Key（以 Base32 分组展示供用户离线备份）。服务端不具备重置或恢复 E2EE 密钥的能力。
+2. **MasterKey 派生**：终端使用 **Argon2id** 默认参数（`m_kib = 65536`、`t = 3`、`p = 1`、32 字节 CSPRNG `kdf_salt`）从主口令派生 32 字节 `MasterKey`。
+3. **VaultKey 封装**：每个 Vault 在终端本地生成独立的 32 字节 CSPRNG `VaultKey`，使用 `XChaCha20-Poly1305`（24 字节随机 `wrap_nonce`，密钥为 `MasterKey`）封装为 `wrapped_vault_key` 存入 D1；同时用 Recovery Key 封装同一 VaultKey 为 `recovery_wrapped_vault_key`（可选）。`key_version >= 2` 时封装 AAD 绑定 `vault_id || user_id || key_version`（见协议 §1.3），跨 vault/user 调包会被发现；carried wrap 可保留旧版本 AAD（recovery 可为空 AAD），整信封回滚靠客户端本地 pin（见协议 §1.3）。密钥轮换经 `PUT /vaults/:vaultId/key-envelope` 以 CAS 更新信封（`key_version` 为信封修订号、每次 +1，不换 VaultKey）；VaultKey 泄露时换新钥与双钥过渡**尚未实现**。新设备登录后拉取密钥信封并在本地输入主口令解封 `VaultKey`，AEAD Tag 校验失败即判定口令错误或信封被篡改。
 4. **子密钥隔离派生（HKDF-SHA256）**：终端从 `VaultKey` 派生三把专用子密钥：
-   - `ContentKey = HKDF-Expand(VaultKey, info = "sync.v1.content", len = 32)`：加密文件内容分块。
-   - `PathKey = HKDF-Expand(VaultKey, info = "sync.v1.path", len = 32)`：加密文件路径与文件扩展元数据。
-   - `PathMacKey = HKDF-Expand(VaultKey, info = "sync.v1.path_mac", len = 32)`：计算路径盲索引 `path_hash`。
+   - **HKDF-Expand-only（已部署线缆格式）**：不做 Extract、无 salt，`PRK := VaultKey`（32 字节 CSPRNG）；输出 32 字节等于 HashLen，每把子密钥一轮 `HMAC-SHA256(PRK, info || 0x01)`。与 recovery KEK 的完整 HKDF 不同。服务端架构文档此处原写完整 Extract+Expand，待服务端同步修正。
+   - `ContentKey = HKDF-Expand(PRK, info = "sync.v1.content", len = 32)`：加密文件内容分块。
+   - `PathKey = HKDF-Expand(PRK, info = "sync.v1.path", len = 32)`：加密文件路径与文件扩展元数据。
+   - `PathMacKey = HKDF-Expand(PRK, info = "sync.v1.path_mac", len = 32)`：计算路径盲索引 `path_hash`。
 
 ### 3.2 分块加密、路径规范化与防篡改绑定
 
@@ -78,7 +79,7 @@ flowchart LR
 - **路径规范化与盲索引**：明文路径经 UTF-8 NFC 规范化、统一使用 `/` 分隔、去除首尾 `/` 且禁止 `.`、`..` 与空路径段后：
   - `encrypted_path` = `base64url_nopad(0x01 || nonce(24B) || AEAD_Encrypt(PathKey, nonce, path_utf8, path_aad))`
   - `path_hash` = `hex_lower(HMAC-SHA256(PathMacKey, normalized_path_utf8))`
-- **加密扩展元数据（`encrypted_meta`）**：必填字段，明文为固定 JSON `{"client_mtime_ms": <int64>, "plain_size_bytes": <int64>, "chunk_plain_hashes": ["<sha256>", ...]}`，使用 `PathKey` 与元数据 AAD 加密为 `base64url_nopad` 字符串。
+- **加密扩展元数据（`encrypted_meta`）**：必填字段，明文为固定 JSON `{"client_mtime_ms": <int64>, "plain_size_bytes": <int64>, "chunk_plain_hashes": ["<sha256>", ...]}`，使用 `PathKey` 与元数据 AAD 加密为 `base64url_nopad(0x01 || nonce(24B) || AEAD_Encrypt(PathKey, nonce, meta_json_utf8, meta_aad))` 字符串；`chunk_plain_hashes[i]=hex_lower(SHA256(chunk_i 明文))`，与 chunks 等长同序。
 
 ---
 
@@ -89,11 +90,11 @@ flowchart LR
 ```jsonc
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "sync-server",
+  "name": "rsync-server",
   "main": "build/worker/shim.mjs",
   "compatibility_date": "2026-04-14",
   "build": {
-    "command": "cargo install -q worker-build && worker-build --release"
+    "command": "cargo install -q worker-build --locked --version 0.10.0 && worker-build --release"
   },
   "assets": {
     "directory": "./public",
@@ -176,6 +177,8 @@ CREATE TABLE vaults (
   wrapped_vault_key   TEXT NOT NULL,      -- base64url 密文信封
   wrap_nonce          TEXT NOT NULL,      -- base64url 24B Nonce
   key_version         INTEGER NOT NULL DEFAULT 1,
+  recovery_wrapped_vault_key TEXT,  -- 可空，与 recovery_wrap_nonce 同有同无
+  recovery_wrap_nonce        TEXT,
   used_bytes          INTEGER NOT NULL DEFAULT 0, -- R2 实际密文总占用
   current_bytes       INTEGER NOT NULL DEFAULT 0, -- 当前最新版本唯一块占用
   history_bytes       INTEGER NOT NULL DEFAULT 0, -- 历史版本与回收站额外唯一块占用
@@ -275,7 +278,7 @@ CREATE TABLE vault_meta (
   - Refresh Token：32 字节 CSPRNG 随机数，SHA-256 哈希后存 D1，有效期 **30 天**，每次刷新强制轮换并作废旧令牌。
   - Web 端使用 `HttpOnly; Secure; SameSite=Lax` Cookie 传输并校验 `Origin` 头；KMP 终端使用 `Authorization: Bearer <access_token>` 请求头。
 - **防刷校验**：注册与登录接口强制校验 **Cloudflare Turnstile** Token。
-- **大文件流式透传**：密文块上传与下载直接使用 `ReadableStream` 在 HTTP 与 R2 之间流式转发，不在 Wasm 内存中缓存完整分块，满足 Workers 128 MB 内存上限与 100 MB 单请求体上限。
+- **分块传输**：单块上限约 2 MiB。上传时 Worker 全量缓冲单块并校验 `sha256(bytes) == hash` 与格式版本字节后写入 R2（内存占用以单块为界）；下载使用 `ReadableStream` 从 R2 流式转发。
 
 ---
 
@@ -314,7 +317,7 @@ CREATE TABLE vault_meta (
 
 ## 6. Web 看板设计（Workers Static Assets）
 
-Web 端使用 **Vite 6 + React 19 + TypeScript + Tailwind CSS** 构建，产物置于 `server/public` 由 Workers Static Assets 同域托管，全程零 E2EE 口令接触：
+Web 端使用 **Vite 6 + React 19 + TypeScript + Tailwind CSS** 构建，产物置于 `public` 由 Workers Static Assets 同域托管，全程零 E2EE 口令接触：
 
 1. **注册与登录页（`/register`、`/login`）**：邮箱 + 登录密码 + Cloudflare Turnstile，通过后种下 `HttpOnly` Cookie。
 2. **分 Vault 容量看板页（`/dashboard`）**：
@@ -330,89 +333,28 @@ Web 端使用 **Vite 6 + React 19 + TypeScript + Tailwind CSS** 构建，产物�
 
 ## 7. 终端架构（KMP + Compose Multiplatform）
 
-### 7.1 共享层模块（`client/shared/src/commonMain`）
+> 本节描述客户端实际实现；服务端部署以 rsync-server 仓库 `docs/deployment.md` 为准（Workers Paid 计划推荐、secrets/vars 配置、迁移顺序），本文 §4 的 wrangler 示例为示意，不得照抄建库。免费额度核算（旧 §8）已移除：实际消耗随设备数与服务端 `SOCKET_AUTH_SECONDS` 等配置变化，不作百分比承诺。
 
-- **UI 适配**：Compose Multiplatform 1.13+ + Material 3；Android 采用底部导航栏（`NavigationBar`），Windows 采用左侧导航栏（`NavigationRail`）。
-- **加密引擎**：基于 `ionspin/kotlin-multiplatform-libsodium` 实现 Argon2id、HKDF-SHA256、XChaCha20-Poly1305、HMAC-SHA256 与 SHA-256。
-- **网络传输层**：Ktor Client + `kotlinx.serialization`，维护 **1 条 WebSocket 实时通道** 与 **最多 4 路并发 HTTP 分块上传/下载队列**。
-- **本地数据库**：Room KMP 维护 3 张核心表：`local_sync_state`（记录 `file_id`、明文路径、`revision`、本地 mtime、明文与密文块哈希映射）、`pending_transfers`（断点续传队列）与 `vault_cursors`（记录 `last_cursor`）。
+### 7.1 共享层模块（`shared/src/`）
 
-### 7.2 三方同步状态机与本地冲突处理
+- `commonMain`：纯 Kotlin Argon2id/BLAKE2b/SHA-256/HMAC/HKDF、libsodium XChaCha20-Poly1305、REST DTO 与 `ApiClient`、状态契约。Compose Multiplatform 版本以 `gradle/libs.versions.toml` 为准（当前 1.10.3，Kotlin 2.3.21）。
+- `jvmCommonMain`：`AppController`、`SyncEngine` 三方状态机、`FolderWatcher`、`WsClient`、Room 数据库。
+- `desktopMain` / `androidMain`：Ktor 引擎（CIO / OkHttp）、安全存储（Windows DPAPI 加密文件 `~/.rsync/secure.dat`；Android Keystore AES-GCM + SharedPreferences，未绑定生物识别）、平台入口。Linux/macOS 桌面无安全存储后端且服务端 platform 枚举只接受 `android/windows/web`，登录不可用，仅供开发编译。
+- 本地 Room 表：`local_sync_state`、`vault_cursors`（`pending_transfers` 已在 schema v3 迁移中删除）。祖先文本快照以 ContentKey 加密存本地（AAD `sync.v1.base:`，非线缆协议），上限 2 MiB。
 
-客户端对比 **本地磁盘状态**、**Room `local_sync_state` 快照** 与 **远端解密后的增量变更** 三棵树：
+### 7.2 同步语义（客户端实现）
 
-| 本地 vs 快照 | 远端 vs 快照 | 确定性动作 |
-| --- | --- | --- |
-| 未变 | 更新 / 删除 | 下载缺失密文块、校验哈希与 AAD 解密后，经写入抑制器原子落盘（或删除本地文件） |
-| 更新 / 删除 | 未变 | 固定 2 MiB 切块、仅对变动块生成新 Nonce 加密、查缺失块并流式上传 R2，提交 `commit` |
-| 更新 | 更新（或返回 `409 stale_revision`） | 客户端下载并解密远端最新版与共同祖先版：纯文本/Markdown 文件在本地执行三方合并（Three-way merge），无行级重叠则自动合并并加密提交；二进制文件或存在重叠冲突行时，将本地版本保存为 `<stem>.conflict-<device_id>-<YYYYMMDD-HHmmss><ext>` 并加密上传，原路径落盘远端最新版 |
+- 监听：`FolderWatcher` 递归 WatchService + 400ms 防抖，45 秒低频 reconcile 兜底（OVERFLOW/新目录即时触发）；Android 无 WorkManager/前台服务，进程被杀或 Doze 后同步暂停，回前台靠启动扫描与重连补齐。
+- 冲突：严格 UTF-8 且双方 ≤2 MiB、有共同祖先快照、LCS 规模内才三方合并，否则时间戳冲突副本 `<stem>.conflict-<device_id>-<YYYYMMDD-HHmmss><ext>`。删除冲突结果取决于竞态顺序（本地删撞远端改时远端胜；远端删先到时脏文件变冲突副本；本地改先提交则复活），见协议偏差清单待产品统一。
+- 目录改名：相对路径+整文件哈希锚定推断，同 fileId upsert 新路径不重传块；单文件改名、移入/移出根目录、空目录、仅大小写改名不映射，退化删+新建。空目录与符号链接不同步；`.sync-tmp/`、`.rsync-state/` 为保留目录。
+- 实时通道：WS 心跳 30s/10s 超时；当前客户端 reauth 调度取 `min(expiresIn, socketAuthSeconds)` 约 108 秒一次（与协议 `reauthenticateAfterMs` 约 840 秒不一致，待代码修复，见偏差清单）；close code 与终局处理以协议 §6.4 为准，客户端对 vault_deleted 的终局化待补。
+- 回收站/版本恢复：ApiClient 已实现 versions/deleted/restore/purge-status，但尚无 UI 入口，用户只能 purge；文档不得宣称已支持恢复。
 
-同步的路径与目录策略（客户端实现约定）：
-
-- **空目录不同步**：协议没有目录对象，只有文件。空目录不会上传、也不会在其他设备上重建；目录里出现文件后，文件按其路径同步，父目录随之在对端创建。
-- **目录改名/移出根目录**：监听层报告被删/移出的目录路径，引擎枚举其下已知文件逐个发文件级删除；改名到新位置的文件按新路径重新上传（等价于删旧 + 传新，不保留文件身份）。
-- **符号链接不同步**：链接文件不上传、链接目录不进入，远端内容不经链接祖先目录写出根目录之外；远端文件恰好落在链接路径上时以原子替换链接本身的方式落盘为普通文件，不触碰链接目标。
-- **大小写与 Unicode 规范化**：路径以 NFC 形式存储与同步，磁盘上的 NFD 文件名会被规范化改名为 NFC；仅大小写不同的两个路径（如 `Foo.txt` 与 `foo.txt`）在大小写不敏感文件系统上会别名同一文件，客户端拒绝同步其中冲突的一方并报告 `path_case_collision`，不擅自选赢家。
-- **三方合并仅限严格 UTF-8 文本**（上限 2 MiB，本地保存的共同祖先快照上限与之一致）：GBK/Latin-1 等非 UTF-8 内容不做有损解码合并，一律保留为冲突副本。
-
-### 7.3 写入抑制防回环流程
-
-1. 将解密后的远端文件完整写入 Vault 根目录下的隐藏临时目录 `.sync-tmp/<ulid>`。
-2. 将目标规范化路径写入内存集合 `suppressedPaths`。
-3. 执行原子重命名（atomic rename）覆盖目标文件，并同步更新 Room `local_sync_state` 中的新 `mtime`、`revision` 与块哈希。
-4. 延迟固定 **500 ms** 后从 `suppressedPaths` 移除目标路径；文件监听层对命中 `suppressedPaths` 以及内容哈希与 `local_sync_state` 一致的事件直接丢弃。
-
-### 7.4 平台桥接实现（`expect / actual`）
-
-| 抽象接口 | Windows（`desktopMain` / JVM） | Android（`androidMain`） |
-| --- | --- | --- |
-| `FileWatcher` | `java.nio.file.WatchService` 递归监听目录树 + **400 ms** 防抖合并 + 启动全量 `mtime + size` 扫描 | 授权目录使用递归 `FileObserver` 监听 + 切回前台触发差量扫描 + `WorkManager` 固定 **15 分钟** 周期后台补同步 |
-| `SecureVaultStore` | Windows DPAPI / Credential Manager（加密存储 Refresh Token 与已解封 `VaultKey`） | Android Keystore + EncryptedSharedPreferences（绑定设备锁屏/生物识别保护 `VaultKey`） |
-| `HttpEngineFactory` | `Ktor CIO` 引擎 | `Ktor OkHttp` 引擎 |
-| `NetworkMonitor` | Socket 可达性探活 + WS 30 秒心跳超时触发重连 | `ConnectivityManager.NetworkCallback` 监听 Wi-Fi/蜂窝切换并立即重连 WS |
-| **安装包构建** | Compose Desktop `packageMsi`（内置裁剪 JRE） | 标准签名的 Android APK 与 AAB |
-
----
-
-## 8. Cloudflare 免费额度核算（5 台设备 24 小时挂机）
-
-按 5 台终端全天在线、每 30 秒边缘代答休眠心跳、每 14 分钟续期 1 次令牌核算（UTC 00:00 每日重置）：
-
-| Cloudflare 服务 | 免费额度上限 | 5 台设备日常挂机消耗/天 | 额度占比 |
-| --- | --- | --- | --- |
-| **Workers 请求数** | 100,000 次/天 | 515 次（令牌续期，静态看板不计入） | **0.52%** |
-| **Durable Objects 请求数** | 100,000 次/天 | 1,750 次（含心跳按 20:1 折算的最保守上界） | **1.75%** |
-| **Durable Objects 运行时长** | 13,000 GB-s/天 | 129 GB-s（心跳 0 GB-s，续期按 1 秒高估） | **0.99%** |
-| **D1 / DO SQLite 读写** | 500 万行读 / 10 万行写/天 | 约 2,000 行读 / 600 行写 | **< 0.6%** |
-| **R2 对象存储** | 10 GiB 存储 / 100 万写 / 1,000 万读/月 | 挂机期 0 次（仅随实际文件同步变动） | 需绑卡启用，靠看板与清理控在 10 GiB 内 |
-
----
-
-## 9. Monorepo 目录结构与三阶段落地计划
+### 7.3 仓库结构（双仓库，非 Monorepo）
 
 ```text
-realtime-sync/
-├── docs/
-│   ├── realtime-file-sync-architecture.md   # 完整技术架构方案
-│   └── realtime-file-sync-protocol.md       # REST + WebSocket 通信协议规范
-├── server/                                  # Rust Cloudflare Worker (workers-rs)
-│   ├── Cargo.toml
-│   ├── wrangler.jsonc
-│   ├── migrations/                          # D1 SQL 迁移脚本
-│   └── src/
-│       ├── lib.rs                           # Worker 入口、路由与静态资源回退
-│       ├── auth/                            # Web Crypto PBKDF2 / HS256 JWT / Cookie & Bearer
-│       ├── dashboard/                       # D1 看板汇总、Vault 密钥信封与会话管理
-│       ├── blobs/                           # R2 密文块流式上传与下载代理
-│       └── coordinator/                     # SQLite DO: 游标同步 / WS 休眠 / 版本历史 / 两阶段 GC
-├── web/                                     # Vite 6 + React 19 + TS 看板（产物输出至 server/public）
-└── client/                                  # KMP + Compose Multiplatform 工程
-    ├── shared/                              # commonMain: libsodium E2EE / 三方状态机 / Ktor / Room KMP
-    └── composeApp/                          # androidMain / desktopMain UI 与 expect/actual 桥接
+rsync/          # 本仓库：shared/ + composeApp/ + docs/（含 key-envelope-v2.md）
+rsync-server/   # 服务端仓库：src/ + web/ + public/ + migrations/ + docs/deployment.md
 ```
 
-### 落地里程碑
-
-1. **M1（服务端底座 + 密钥信封 + Web 看板）**：完成 `server/` 工程与 D1 迁移，落地账号注册/登录/刷新、Vault 密钥信封接口、R2 密文块流式读写、DO 游标提交与 5 秒防抖回写 D1，部署 `web/` 看板上线。
-2. **M2（E2EE 引擎 + 实时推送 + Windows 终端）**：在 DO 启用 WebSocket Hibernation 与自动心跳应答，在 `client/shared` 完成 Argon2id + XChaCha20-Poly1305 引擎、三方同步状态机与写入抑制防回环，打通 Windows 实时同步。
-3. **M3（版本历史恢复与异步清理 + Android 终端）**：落地版本历史查询、Append-Only 恢复、回收站路径冲突客户端重命名、`dry_run` 空间预估与 DO `alarm()` 批量 R2 清理，完成 Android 文件监听、Keystore 集成与 `WorkManager` 后台同步。
+两仓协议/架构文档同源维护；客户端文档中与已部署线缆格式相关处（HKDF Expand-only、carried wrap）以客户端实现为准，服务端文档待同步处在偏差报告中列明。

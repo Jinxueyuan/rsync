@@ -1,8 +1,9 @@
 # Key envelope v2: recovery key, AAD binding, passphrase rotation
 
 Implements protocol §1.3 / §3.2–3.3 (server repo `Realtime File Sync
-Protocol.md`) on the client. Core code: `crypto/RecoveryKey.kt`,
-`crypto/E2ee.kt`, `app/KeyEnvelopeService.kt`, `AppController` flows.
+Protocol.md`) on the client. Core code: `shared/src/commonMain/kotlin/com/rsync/shared/crypto/RecoveryKey.kt`,
+`.../crypto/E2ee.kt`, `.../app/KeyEnvelopeService.kt`,
+`shared/src/jvmCommonMain/kotlin/com/rsync/shared/app/AppController.kt` flows.
 
 ## Wire facts (verified against server code)
 
@@ -26,15 +27,20 @@ Protocol.md`) on the client. Core code: `crypto/RecoveryKey.kt`,
 
 1. Generate VaultKey + 256-bit recovery key.
 2. `POST /vaults` with a v1 envelope containing both wraps (empty AAD).
-   - Old server rejecting unknown fields (400): retry once without the
-     recovery fields; the user is told the recovery key is **not**
-     enrolled (`recoveryEnrolled=false`, warning key).
+   - Any POST 400: retry once without the recovery fields; the user is
+     told the recovery key is **not** enrolled (`recoveryEnrolled=false`,
+     warning key).
 3. `GET key-envelope` and verify the server stored the recovery fields
    byte-for-byte (old servers silently drop unknown fields — that must
    never pass unnoticed).
-4. `PUT` CAS to key_version 2 with fresh AAD-bound wraps.
-   - 404/405 (old server): vault stays v1, warning surfaced, next
-     passphrase unlock retries the upgrade.
+4. `PUT` CAS to key_version 2 with fresh AAD-bound wraps (only when
+   `user_id` is known; if the GET read-back failed or recovery was not
+   confirmed stored, the v2 PUT fresh-wraps the passphrase side only and
+   omits recovery, clearing any stored recovery fields).
+   - 404/405/409/other failure (old server or race): vault stays v1,
+     warning surfaced, next passphrase unlock retries the upgrade.
+     Creation/unlock upgrades do not retry on 409; the generic rotate
+     path re-GETs and retries once.
 
 ## Recovery key format
 
@@ -60,10 +66,10 @@ two secrets:
 |---|---|---|
 | create → v2 upgrade | fresh | fresh |
 | unlock auto-upgrade (v1 / carried) | fresh | carried verbatim |
-| change passphrase | fresh | carried (fresh if recovery key supplied) |
-| enroll recovery (no passphrase, v≥2) | carried verbatim | fresh |
+| change passphrase | fresh | carried (fresh only if recovery key supplied via API; current UI never supplies it, so UI rotations always carry) |
+| enroll recovery (no passphrase, v≥2) | carried verbatim (whole envelope incl. kdf_salt/params copied, only key_version+1 and recovery fields change) | fresh |
 | enroll recovery (with passphrase) | fresh (passphrase verified) | fresh |
-| recover with recovery key | fresh | fresh |
+| recover with recovery key | fresh | fresh (same recovery key, which remains valid; enroll replaces it and invalidates the old one) |
 
 A carried wrap keeps the AAD of the key_version it was created at, so
 unwrap tries AAD for the envelope's key_version, then descending versions
@@ -105,8 +111,4 @@ coordination and is out of scope here.
 - `state.vaultKeyInfo[vaultId]` — last known `keyVersion` /
   `hasRecoveryEnvelope`; `state.userId`.
 
-New localization keys the UI needs: `err_recovery_not_supported`,
-`err_recovery_verify_failed`, `err_key_envelope_upgrade_unsupported`,
-`err_key_envelope_upgrade_failed`, `err_recovery_enroll_needs_passphrase`,
-`err_no_recovery_envelope`, `err_key_envelope_rollback`,
-`err_user_id_missing`.
+Localization keys for these flows are implemented in `Strings.kt`.
