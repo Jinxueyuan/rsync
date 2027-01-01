@@ -26,7 +26,11 @@ import com.rsync.shared.protocol.RestoreRequest
 import com.rsync.shared.protocol.SessionDto
 import com.rsync.shared.protocol.VaultDto
 import com.rsync.shared.protocol.newDeviceId
+import com.rsync.shared.platform.onBackgroundSyncSettingsChanged
+import com.rsync.shared.platform.refreshBackgroundSyncService
+import com.rsync.shared.sync.SafBridge
 import com.rsync.shared.sync.SyncEngine
+import com.rsync.shared.sync.createSafBridge
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -41,6 +45,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
@@ -63,11 +69,23 @@ class RsyncAppController(
     private var db: SyncDatabase? = null
     // One engine per concurrently synced vault; keys are kept in memory for retry.
     private val engines = ConcurrentHashMap<String, SyncEngine>()
+    // Android SAF mirror bridge per vault with a bound SAF folder (the
+    // engine still syncs the private mirror; the bridge reconciles it
+    // with the user-picked SAF tree). Always empty on desktop.
+    private val bridges = ConcurrentHashMap<String, SafBridge>()
     private val vaultKeys = ConcurrentHashMap<String, ByteArray>()
 
     private val closed = AtomicBoolean(false)
     private val sessionRevokedHandling = AtomicBoolean(false)
     private val initializing = AtomicBoolean(false)
+    /** True once an initialize() run completed (any outcome). */
+    private val initializedOnce = AtomicBoolean(false)
+    // Serializes vault opens (UI, resume-after-pause, background ensure,
+    // SAF rebind) so two paths can never start two engines/bridges for
+    // the same vault at once. Never held while calling platform hooks.
+    private val openMutex = Mutex()
+    /** Coalesces concurrent ensureBackgroundSync() calls. */
+    private val ensureMutex = Mutex()
 
     // Actions run on a controller-owned scope so that UI composables leaving the
     // composition (phase transitions cancel rememberCoroutineScope) cannot abort
@@ -86,12 +104,13 @@ class RsyncAppController(
     @Volatile
     private var lastTokenPersist: Job? = null
 
-    // Language writes are serialized on their own single thread so rapid
+    // Settings writes (language, require-passphrase, background-sync
+    // toggles) are serialized on their own single thread so rapid
     // toggles cannot land out of order (last tap must win on disk too).
-    private val languageDispatcher = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "rsync-language-persist").apply { isDaemon = true }
+    private val settingsDispatcher = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "rsync-settings-persist").apply { isDaemon = true }
     }.asCoroutineDispatcher()
-    private val languageScope = CoroutineScope(SupervisorJob() + languageDispatcher)
+    private val settingsScope = CoroutineScope(SupervisorJob() + settingsDispatcher)
 
     /**
      * Hash of (origin + email) scoping locally stored vault keys, so one
@@ -180,6 +199,114 @@ class RsyncAppController(
         _state.update(block)
     }
 
+    // ---- Android SAF bridge / background-sync helpers -------------------
+    // The platform halves live behind expect/actual contracts
+    // (sync/SafBridge.kt, platform/BackgroundSyncHook.kt): desktop
+    // createSafBridge returns null and the hooks are no-ops, so every
+    // call site below is platform-agnostic.
+
+    private fun safUriKey(vaultId: String): String = "vault_saf_uri_$vaultId"
+
+    /** Stops and drops the SAF bridge of [vaultId], if any. Files stay put. */
+    private fun stopBridge(vaultId: String) {
+        bridges.remove(vaultId)?.let { runCatching { it.stop() } }
+    }
+
+    private fun stopAllBridges() {
+        bridges.values.forEach { runCatching { it.stop() } }
+        bridges.clear()
+    }
+
+    /**
+     * Mirrors the background-sync settings to the platform (Android:
+     * `android_sync` prefs the boot receiver / FGS read, plus service
+     * start/stop). [pausedOverride] forces the mirrored paused flag
+     * without changing the user's toggles (lock/logout stop the service
+     * this way). Hook failures never break the caller.
+     */
+    private fun notifyBackgroundSettings(pausedOverride: Boolean? = null) {
+        val s = _state.value
+        try {
+            onBackgroundSyncSettingsChanged(
+                enabled = s.backgroundSyncEnabled,
+                bootStart = s.bootStartEnabled,
+                paused = pausedOverride ?: s.syncPaused
+            )
+        } catch (e: Exception) {
+            log("后台同步设置同步失败: ${e::class.simpleName}")
+        }
+    }
+
+    /**
+     * After login / vault open: re-mirror the settings (clears a
+     * lock/logout paused mirror when the user has not paused) and ask
+     * the platform to reconcile the foreground service.
+     */
+    private fun refreshBackgroundServiceIfEnabled() {
+        if (!_state.value.backgroundSyncEnabled) return
+        notifyBackgroundSettings()
+        try {
+            refreshBackgroundSyncService()
+        } catch (e: Exception) {
+            log("后台同步服务刷新失败: ${e::class.simpleName}")
+        }
+    }
+
+    /** SAF tree URIs persisted for [vaultIds], as the state map shape. */
+    private suspend fun loadSafFolders(vaultIds: Collection<String>): Map<String, String> {
+        val result = mutableMapOf<String, String>()
+        for (id in vaultIds) {
+            secure.get(safUriKey(id))?.takeIf { it.isNotBlank() }?.let { result[id] = it }
+        }
+        return result
+    }
+
+    /** Private mirror root for [vaultId] (saved root or the default). */
+    private suspend fun mirrorRootPath(vaultId: String): String {
+        secure.get("vault_root_$vaultId")?.let { return it }
+        val home = System.getProperty("user.home") ?: "."
+        return File(home, "RsyncVaults/$vaultId").absolutePath
+    }
+
+    /**
+     * Forwards one SAF bridge event into state: always into the event
+     * stream (except the periodic `saf_synced` heartbeat, which would
+     * flood it), and `saf_*` problems additionally as a localized
+     * warning banner (`err_warn_saf_*`). Bridge detail after ':' (a
+     * path, a count) stays in the event line, never in the banner.
+     */
+    private fun onSafEvent(vault: VaultDto, event: String) {
+        val head = event.substringBefore(':')
+        val warningKey = when (head) {
+            "saf_permission_lost" -> "err_warn_saf_permission_lost"
+            "saf_unavailable" -> "err_warn_saf_unavailable"
+            "saf_mass_delete_guard" -> "err_warn_saf_mass_delete_guard"
+            "saf_conflict" -> "err_warn_saf_conflict"
+            "saf_synced" -> null
+            else -> if (head.startsWith("saf_")) "err_warn_saf" else null
+        }
+        if (warningKey == null && head == "saf_synced") return
+        val tagged = ("[" + vault.name + "] " + event)
+            .let { if (it.length > 240) it.take(237) + "..." else it }
+        update { s ->
+            s.copy(
+                events = (listOf(tagged) + s.events).take(50),
+                error = warningKey?.let { errorKey(it, vault.name) } ?: s.error
+            )
+        }
+    }
+
+    /**
+     * An explicit user open (unlock / stored key / retry / folder
+     * change) means "sync this now": clear a session pause first
+     * (resume runs async and serializes with this open on openMutex).
+     * Background ensure deliberately does NOT do this — a notification
+     * pause must stick until the user resumes.
+     */
+    private fun clearPauseForExplicitOpen() {
+        if (_state.value.syncPaused) setSyncPaused(false)
+    }
+
     private fun enqueueTokenPersist(tokens: StoredTokens) {
         if (closed.get()) return
         lastTokenPersist = tokenScope.launch {
@@ -258,12 +385,16 @@ class RsyncAppController(
         val vaultName = _state.value.vaults.firstOrNull { it.id == vaultId }?.name
             ?: _state.value.openVaults.firstOrNull { it.id == vaultId }?.name
             ?: vaultId
+        stopBridge(vaultId)
         engines.remove(vaultId)?.stop()
         vaultKeys.remove(vaultId)?.fill(0)
         fileRefreshJobs.remove(vaultId)?.cancel()
         currentAccountScope()?.let { secure.remove("vault_key:$it:$vaultId") }
         secure.remove("vault_key_" + vaultId)
         secure.remove("vault_root_${vaultId}")
+        // The SAF binding dies with the vault; the SAF folder's files
+        // themselves are the user's and are never deleted here.
+        secure.remove(safUriKey(vaultId))
         saveUnlockedVaultIds(loadUnlockedVaultIds() - vaultId)
         update { s ->
             val open = s.openVaults.filterNot { it.id == vaultId }
@@ -279,6 +410,7 @@ class RsyncAppController(
                 files = s.files.filterNot { it.vaultId == vaultId },
                 syncStatuses = s.syncStatuses - vaultId,
                 folderPaths = s.folderPaths - vaultId,
+                safFolders = s.safFolders - vaultId,
                 folderPath = nextActive?.let { id -> s.folderPaths[id] } ?: "",
                 syncStatus = nextActive?.let { id -> s.syncStatuses[id] } ?: "",
                 phase = if (open.isEmpty() && s.phase == AppPhase.SYNC) AppPhase.VAULTS else s.phase,
@@ -324,6 +456,7 @@ class RsyncAppController(
      */
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        stopAllBridges()
         engines.values.forEach { runCatching { it.stop() } }
         engines.clear()
         vaultKeys.values.forEach { it.fill(0) }
@@ -338,8 +471,8 @@ class RsyncAppController(
         }
         tokenScope.cancel()
         runCatching { tokenDispatcher.close() }
-        languageScope.cancel()
-        runCatching { languageDispatcher.close() }
+        settingsScope.cancel()
+        runCatching { settingsDispatcher.close() }
         runCatching { api?.close() }
         api = null
         runCatching { db?.close() }
@@ -360,8 +493,24 @@ class RsyncAppController(
 
     override suspend fun initialize() {
         if (closed.get()) return
+        // Idempotent once a run has completed with a live client: on
+        // Android the controller is a process singleton shared with the
+        // background service, so Activity recreation re-calling
+        // initialize() must not stop engines/bridges or wipe keys.
+        // Only re-mirror the background settings. The offline state is
+        // the exception — re-running is its retry path — as is a run
+        // that never produced a client (local init failure).
+        if (initializedOnce.get() && api != null && !_state.value.offline) {
+            val s = _state.value
+            notifyBackgroundSettings(
+                pausedOverride = s.syncPaused ||
+                    (s.phase == AppPhase.AUTH && !s.offline)
+            )
+            return
+        }
         // Offline-retry double taps / recreation must not race two inits.
         if (!initializing.compareAndSet(false, true)) return
+        var completed = false
         try {
         withContext(Dispatchers.IO) {
             try {
@@ -369,6 +518,7 @@ class RsyncAppController(
                 // Re-running initialize() is the offline-retry path: drop any
                 // previous engines/client first so nothing is duplicated.
                 // The db instance is reused (Room allows one per file).
+                stopAllBridges()
                 engines.values.forEach { runCatching { it.stop() } }
                 engines.clear()
                 vaultKeys.values.forEach { it.fill(0) }
@@ -384,6 +534,19 @@ class RsyncAppController(
                 }
                 val requirePassphrase = secure.get("require_passphrase_on_start") == "1"
                 val language = secure.get("language")?.takeIf { it == "zh" || it == "en" } ?: "zh"
+                // Background-sync toggles: publish into state immediately
+                // (every later copy{} in this init preserves them) and
+                // mirror to the platform hook once init completes, so the
+                // Android prefs/FGS never run on stale values. Idempotent:
+                // re-running initialize() re-reads and re-mirrors.
+                val backgroundSync = secure.get("background_sync_enabled") == "1"
+                val bootStart = secure.get("boot_start_enabled") == "1"
+                update {
+                    it.copy(
+                        backgroundSyncEnabled = backgroundSync,
+                        bootStartEnabled = bootStart
+                    )
+                }
                 val storedEmail = (secure.get("email") ?: "").trim()
                 // A stored address that is no longer acceptable (e.g. a
                 // remote http:// saved by an older build) must not receive
@@ -464,6 +627,7 @@ class RsyncAppController(
                                 return@withContext
                             }
                             val unlocked = loadUnlockedVaultIds()
+                            val safFolders = loadSafFolders(dash.vaults.map { it.id })
                             sessionRevokedHandling.set(false)
                             update {
                                 it.copy(
@@ -478,6 +642,7 @@ class RsyncAppController(
                                     totalUsedBytes = dash.totalUsedBytes,
                                     quotaBytes = dash.quotaBytes,
                                     unlockedVaultIds = unlocked,
+                                    safFolders = safFolders,
                                     offline = false,
                                     error = null
                                 )
@@ -546,8 +711,22 @@ class RsyncAppController(
                 }
             }
         }
+            completed = true
         } finally {
             initializing.set(false)
+            if (completed && !closed.get()) {
+                initializedOnce.set(true)
+                // Mirror the loaded toggles to the platform (Android
+                // prefs + FGS). Definitely logged out (AUTH, not the
+                // offline-with-session state) mirrors paused=true so a
+                // leftover service stops; the toggles themselves are
+                // untouched and login re-mirrors paused=syncPaused.
+                val s = _state.value
+                notifyBackgroundSettings(
+                    pausedOverride = s.syncPaused ||
+                        (s.phase == AppPhase.AUTH && !s.offline)
+                )
+            }
         }
     }
 
@@ -877,6 +1056,9 @@ class RsyncAppController(
             }
             refreshVaultsInternal(client)
             update { it.copy(phase = AppPhase.VAULTS, selectedTab = MainTab.SPACES, offline = false) }
+            // A fresh session un-stops the background service that
+            // lock/logout/initialize mirrored as paused.
+            refreshBackgroundServiceIfEnabled()
         }
     }
 
@@ -943,6 +1125,9 @@ class RsyncAppController(
             }
             refreshVaultsInternal(client)
             update { it.copy(phase = AppPhase.VAULTS, selectedTab = MainTab.SPACES, offline = false) }
+            // A fresh session un-stops the background service that
+            // lock/logout/initialize mirrored as paused.
+            refreshBackgroundServiceIfEnabled()
         }
     }
 
@@ -988,6 +1173,9 @@ class RsyncAppController(
     private suspend fun refreshVaultsInternal(client: ApiClient) {
         val dash = client.dashboard()
         val unlocked = loadUnlockedVaultIds()
+        // SAF bindings are per-vault persisted settings; reload them
+        // with the list so login/refresh always shows the stored truth.
+        val safFolders = loadSafFolders(dash.vaults.map { it.id })
         update {
             it.copy(
                 // A vault reported deleted this session stays hidden
@@ -996,6 +1184,7 @@ class RsyncAppController(
                 totalUsedBytes = dash.totalUsedBytes,
                 quotaBytes = dash.quotaBytes,
                 unlockedVaultIds = unlocked,
+                safFolders = safFolders,
                 offline = false,
                 quotaExceeded = it.quotaExceeded &&
                     dash.quotaBytes > 0 && dash.totalUsedBytes >= dash.quotaBytes
@@ -1056,6 +1245,7 @@ class RsyncAppController(
 
     override suspend fun unlockAndOpen(vault: VaultDto, passphrase: String) {
         runBusy {
+            clearPauseForExplicitOpen()
             val client = api ?: throw AppErrorException("err_not_logged_in")
             // Unlocks and, for v1 / carried-over wraps, best-effort rotates
             // to a fresh AAD-bound envelope; upgrade failure is a warning,
@@ -1139,6 +1329,7 @@ class RsyncAppController(
 
     override suspend fun openWithStoredKey(vault: VaultDto) {
         runBusy {
+            clearPauseForExplicitOpen()
             val key = loadVaultKey(vault.id) ?: throw AppErrorException("err_need_passphrase")
             E2eeEngine.ensureInitialized()
             openVaultInternal(vault, key)
@@ -1165,29 +1356,54 @@ class RsyncAppController(
 
     /**
      * Opens [vault] on [rootOverride] (changeFolder) or its saved/default
-     * root. [navigateToSync] is false for in-place restarts (folder change,
-     * rename) so the user stays on the tab they acted from; a failed open
-     * throws before any navigation state changes.
+     * root — on Android with a bound SAF folder that root is the private
+     * mirror the engine syncs, and a bridge reconciles it with the SAF
+     * tree. [navigateToSync] is false for in-place restarts (folder
+     * change, rename) so the user stays on the tab they acted from;
+     * [preserveNavigation] additionally keeps phase/selection/active
+     * vault untouched (background ensure, resume-after-pause, SAF
+     * rebind). A failed open throws before any navigation state changes.
+     * Serialized on [openMutex]; the background-service refresh runs
+     * after the lock is released so a hook can never re-enter an open.
      */
     private suspend fun openVaultInternal(
         vault: VaultDto,
         vaultKey: ByteArray,
         rootOverride: String? = null,
-        navigateToSync: Boolean = true
+        navigateToSync: Boolean = true,
+        preserveNavigation: Boolean = false
+    ) {
+        openMutex.withLock {
+            openVaultInternalLocked(vault, vaultKey, rootOverride, navigateToSync, preserveNavigation)
+        }
+        // Opening a space is a reason for the foreground service to be
+        // running (it also un-stops a lock/logout paused mirror).
+        refreshBackgroundServiceIfEnabled()
+    }
+
+    private suspend fun openVaultInternalLocked(
+        vault: VaultDto,
+        vaultKey: ByteArray,
+        rootOverride: String?,
+        navigateToSync: Boolean,
+        preserveNavigation: Boolean
     ) {
         if (vault.id in _state.value.deletedVaultIds) {
             throw AppErrorException("err_vault_deleted", vault.name)
         }
-        val home = System.getProperty("user.home") ?: "."
-        val savedRoot = secure.get("vault_root_${vault.id}")
-        val defaultRoot = File(home, "RsyncVaults/${vault.id}").absolutePath
-        val root = validateVaultRoot(vault.id, rootOverride ?: savedRoot ?: defaultRoot)
+        // SAF binding (Android): the mirror is the existing root; the
+        // bridge is created after the engine starts, below.
+        val safUri = secure.get(safUriKey(vault.id))?.takeIf { it.isNotBlank() }
+        val root = validateVaultRoot(vault.id, rootOverride ?: mirrorRootPath(vault.id))
         if (!root.isDirectory && !root.mkdirs() && !root.isDirectory) {
             throw AppErrorException("err_folder_create_failed", root.path)
         }
         if (!root.canWrite()) {
             throw AppErrorException("err_folder_not_writable", root.path)
         }
+        // Bridge first: it writes the mirror, so it must be quiet before
+        // the old engine stops and the new one scans.
+        stopBridge(vault.id)
         engines.remove(vault.id)?.stop()
         vaultKeys[vault.id] = vaultKey
         val client = api ?: throw AppErrorException("err_not_logged_in")
@@ -1256,23 +1472,74 @@ class RsyncAppController(
             onVaultDeleted = { onVaultDeleted(vault.id) }
         )
         engines[vault.id] = newEngine
+        // With a SAF folder bound, the folder shown to the user is the
+        // SAF tree URI; the mirror path stays an implementation detail.
+        val displayFolder = safUri ?: root.absolutePath
         update {
             val openVaults = (it.openVaults.filterNot { v -> v.id == vault.id } + vault)
             it.copy(
-                phase = AppPhase.SYNC,
-                selectedTab = if (navigateToSync) MainTab.SYNC else it.selectedTab,
-                selectedVault = vault,
-                activeVaultId = vault.id,
+                phase = if (preserveNavigation) it.phase else AppPhase.SYNC,
+                selectedTab = if (navigateToSync && !preserveNavigation) MainTab.SYNC else it.selectedTab,
+                selectedVault = if (preserveNavigation) it.selectedVault else vault,
+                activeVaultId = if (preserveNavigation) it.activeVaultId else vault.id,
                 openVaults = openVaults,
-                folderPath = root.absolutePath,
-                folderPaths = it.folderPaths + (vault.id to root.absolutePath),
+                folderPath = if (!preserveNavigation || it.activeVaultId == vault.id) {
+                    displayFolder
+                } else {
+                    it.folderPath
+                },
+                folderPaths = it.folderPaths + (vault.id to displayFolder),
+                safFolders = if (safUri != null) {
+                    it.safFolders + (vault.id to safUri)
+                } else {
+                    it.safFolders - vault.id
+                },
                 files = it.files.filterNot { f -> f.vaultId == vault.id },
-                syncStatus = "preparing",
+                syncStatus = if (!preserveNavigation || it.activeVaultId == vault.id) {
+                    "preparing"
+                } else {
+                    it.syncStatus
+                },
                 syncStatuses = it.syncStatuses + (vault.id to "preparing"),
-                error = null
+                error = if (preserveNavigation) it.error else null
             )
         }
         newEngine.start()
+        if (safUri != null) {
+            // Bridge after engine start: its first reconciliation pass
+            // writes the mirror, and the running engine's watcher/scan
+            // picks those writes up like any local edit. A bridge that
+            // cannot start must not fail the open — the mirror keeps
+            // syncing and the warning tells the user SAF is not live.
+            try {
+                val bridge = createSafBridge(vault.id, safUri, root) { event ->
+                    onSafEvent(vault, event)
+                }
+                if (bridge != null) {
+                    bridges[vault.id] = bridge
+                    bridge.start()
+                } else if (platformName() == "android") {
+                    // Null on Android = unparseable URI (desktop has no
+                    // SAF and returns null by design).
+                    update { it.copy(error = errorKey("err_warn_saf_unavailable", vault.name)) }
+                    log("SAF 目录不可用，镜像继续同步: ${vault.name}")
+                }
+            } catch (e: Exception) {
+                bridges.remove(vault.id)
+                update { it.copy(error = errorKey("err_warn_saf", vault.name)) }
+                log("SAF 桥启动失败，镜像继续同步: ${vault.name} ${e::class.simpleName}")
+            }
+        }
+        if (_state.value.syncPaused) {
+            // A pause landed while this open was in flight (explicit
+            // opens clear the pause first, so this is the race): honor
+            // it — space stays open with its key, engine/bridge stop.
+            stopBridge(vault.id)
+            engines.remove(vault.id)?.stop()
+            update { s ->
+                s.copy(syncStatuses = s.syncStatuses + (vault.id to "paused"))
+            }
+        }
         val states = database.syncDao().stateSummariesForVault(vault.id)
         update { s ->
             s.copy(files = s.files.filterNot { f -> f.vaultId == vault.id } +
@@ -1393,7 +1660,10 @@ class RsyncAppController(
         for (other in _state.value.vaults) {
             if (other.id == vaultId) continue
             val known = listOfNotNull(
-                _state.value.folderPaths[other.id],
+                // folderPaths shows the SAF tree URI when one is bound;
+                // that is not a filesystem path and must not take part
+                // in overlap checks (the mirror root below still does).
+                _state.value.folderPaths[other.id]?.takeUnless { it.contains("://") },
                 secure.get("vault_root_${other.id}"),
                 File(home, "RsyncVaults/${other.id}").absolutePath
             )
@@ -1406,6 +1676,7 @@ class RsyncAppController(
 
     override suspend fun changeFolder(vaultId: String, newPath: String) {
         runBusy {
+            clearPauseForExplicitOpen()
             val vault = _state.value.vaults.firstOrNull { it.id == vaultId }
                 ?: throw AppErrorException("err_vault_not_found")
             // A vault unlocked earlier (key stored locally) can change its
@@ -1419,11 +1690,19 @@ class RsyncAppController(
             // failed change never strands the vault on a bad path.
             openVaultInternal(vault, key, rootOverride = root.path, navigateToSync = false)
             secure.put("vault_root_" + vaultId, root.path)
-            update { it.copy(folderPaths = it.folderPaths + (vaultId to root.path)) }
+            // With SAF bound this moved the mirror; the displayed folder
+            // stays the SAF tree URI.
+            update {
+                it.copy(
+                    folderPaths = it.folderPaths +
+                        (vaultId to (it.safFolders[vaultId] ?: root.path))
+                )
+            }
         }
     }
 
     override fun stopVault(vaultId: String) {
+        stopBridge(vaultId)
         val wasOpen = engines.remove(vaultId)?.also { it.stop() } != null ||
             _state.value.openVaults.any { it.id == vaultId }
         vaultKeys.remove(vaultId)?.fill(0)
@@ -1738,12 +2017,15 @@ class RsyncAppController(
         runBusy {
             val client = api ?: throw AppErrorException("err_not_logged_in")
             client.deleteVault(vault.id)
+            stopBridge(vault.id)
             engines.remove(vault.id)?.stop()
             vaultKeys.remove(vault.id)?.fill(0)
             fileRefreshJobs.remove(vault.id)?.cancel()
             currentAccountScope()?.let { secure.remove("vault_key:$it:${vault.id}") }
             secure.remove("vault_key_" + vault.id)
             secure.remove("vault_root_${vault.id}")
+            // SAF binding goes with the vault; SAF files are never deleted.
+            secure.remove(safUriKey(vault.id))
             saveUnlockedVaultIds(loadUnlockedVaultIds() - vault.id)
             // Clear every piece of per-vault state so nothing stale (files,
             // status, folder, selection, its event lines) survives deletion.
@@ -1758,6 +2040,7 @@ class RsyncAppController(
                     files = s.files.filterNot { it.vaultId == vault.id },
                     syncStatuses = s.syncStatuses - vault.id,
                     folderPaths = s.folderPaths - vault.id,
+                    safFolders = s.safFolders - vault.id,
                     folderPath = nextActive?.let { id -> s.folderPaths[id] } ?: "",
                     syncStatus = nextActive?.let { id -> s.syncStatuses[id] } ?: "",
                     events = s.events.filterNot { it.startsWith("[" + vault.name + "] ") },
@@ -1796,6 +2079,7 @@ class RsyncAppController(
 
     override suspend fun retryVault(vaultId: String) {
         runBusy {
+            clearPauseForExplicitOpen()
             val vault = _state.value.vaults.firstOrNull { it.id == vaultId }
                 ?: throw AppErrorException("err_vault_not_found")
             val key = vaultKeys[vaultId] ?: loadVaultKey(vaultId)
@@ -1809,6 +2093,7 @@ class RsyncAppController(
     }
 
     private suspend fun logoutInternal() {
+        stopAllBridges()
         engines.values.forEach { it.stop() }
         engines.clear()
         vaultKeys.values.forEach { it.fill(0) }
@@ -1842,6 +2127,10 @@ class RsyncAppController(
                 activeVaultId = null,
                 folderPath = "",
                 folderPaths = emptyMap(),
+                // SAF bindings persist on disk and reload at next login;
+                // the session pause ends with the session.
+                safFolders = emptyMap(),
+                syncPaused = false,
                 files = emptyList(),
                 sessions = emptyList(),
                 syncStatus = "",
@@ -1862,10 +2151,14 @@ class RsyncAppController(
                 trashStepUpRetryVaultId = null
             )
         }
+        // Stop the background service without touching the user's
+        // background-sync / boot toggles; login re-mirrors unpaused.
+        notifyBackgroundSettings(pausedOverride = true)
     }
 
     override suspend fun lockVaults() {
         runBusy {
+            stopAllBridges()
             engines.values.forEach { it.stop() }
             engines.clear()
             vaultKeys.values.forEach { it.fill(0) }
@@ -1887,6 +2180,9 @@ class RsyncAppController(
                     syncStatus = "",
                     syncStatuses = emptyMap(),
                     unlockedVaultIds = emptySet(),
+                    // Session pause ends; SAF bindings stay (they are
+                    // folder settings, not key material).
+                    syncPaused = false,
                     error = null,
                     trashVaultId = null,
                     trashItems = emptyList(),
@@ -1895,13 +2191,16 @@ class RsyncAppController(
                     trashStepUpRetryVaultId = null
                 )
             }
+            // Stop the background service without touching the user's
+            // toggles; unlocking/opening a space re-mirrors unpaused.
+            notifyBackgroundSettings(pausedOverride = true)
             log("已锁定：本机保存的 Vault 密钥已清除，重新打开空间需输入主口令")
         }
     }
 
     override fun setRequirePassphraseOnStart(enabled: Boolean) {
         update { it.copy(requirePassphraseOnStart = enabled) }
-        languageScope.launch {
+        settingsScope.launch {
             try {
                 secure.put("require_passphrase_on_start", if (enabled) "1" else "0")
                 if (enabled) {
@@ -1920,7 +2219,7 @@ class RsyncAppController(
         if (normalized != "zh" && normalized != "en") return
         update { it.copy(language = normalized) }
         // Serialized: rapid toggles land on disk in tap order, last wins.
-        languageScope.launch {
+        settingsScope.launch {
             try {
                 secure.put("language", normalized)
             } catch (e: Exception) {
@@ -1949,6 +2248,200 @@ class RsyncAppController(
                     ?: throw AppErrorException("err_vault_not_found")
                 openVaultInternal(updated, key, navigateToSync = false)
             }
+        }
+    }
+
+    override suspend fun setSafFolder(vaultId: String, treeUri: String?) {
+        runBusy {
+            val vault = _state.value.vaults.firstOrNull { it.id == vaultId }
+                ?: _state.value.openVaults.firstOrNull { it.id == vaultId }
+                ?: throw AppErrorException("err_vault_not_found")
+            val uri = treeUri?.trim()?.takeIf { it.isNotEmpty() }
+            val isOpen = _state.value.openVaults.any { it.id == vaultId }
+            // Resolve the restart key before persisting anything, so a
+            // failure cannot leave a stored binding the running bridge
+            // does not reflect.
+            val restartKey = if (isOpen && !_state.value.syncPaused) {
+                vaultKeys[vaultId] ?: loadVaultKey(vaultId)
+                    ?: throw AppErrorException("err_need_passphrase")
+            } else {
+                null
+            }
+            if (uri != null) secure.put(safUriKey(vaultId), uri) else secure.remove(safUriKey(vaultId))
+            val displayFolder = uri ?: mirrorRootPath(vaultId)
+            update { s ->
+                s.copy(
+                    safFolders = if (uri != null) {
+                        s.safFolders + (vaultId to uri)
+                    } else {
+                        s.safFolders - vaultId
+                    },
+                    folderPaths = s.folderPaths + (vaultId to displayFolder),
+                    folderPath = if (s.activeVaultId == vaultId) displayFolder else s.folderPath
+                )
+            }
+            // Open (and not paused): restart in place so the bridge
+            // binds/unbinds now. Closed or paused: the stored setting
+            // applies at the next open/resume. Unbinding deletes
+            // nothing — files stay in the mirror and in the SAF folder.
+            if (restartKey != null) {
+                openVaultInternal(
+                    vault, restartKey,
+                    navigateToSync = false, preserveNavigation = true
+                )
+            }
+            log(
+                if (uri != null) "已绑定 SAF 目录: ${vault.name}"
+                else "已解除 SAF 目录（文件保留在镜像与 SAF 目录中）: ${vault.name}"
+            )
+        }
+    }
+
+    override fun setBackgroundSyncEnabled(enabled: Boolean) {
+        update { it.copy(backgroundSyncEnabled = enabled) }
+        // Persist first, then mirror to the platform, on the serialized
+        // settings thread so rapid toggles land in tap order.
+        settingsScope.launch {
+            try {
+                secure.put("background_sync_enabled", if (enabled) "1" else "0")
+            } catch (e: Exception) {
+                log("保存后台同步设置失败: ${e::class.simpleName}")
+            }
+            notifyBackgroundSettings()
+            if (enabled) {
+                refreshBackgroundServiceIfEnabled()
+                // Start syncing unlocked spaces right away instead of
+                // waiting for the service's own ensure call.
+                actionScope.launch { ensureBackgroundSync() }
+            }
+        }
+    }
+
+    override fun setBootStartEnabled(enabled: Boolean) {
+        update { it.copy(bootStartEnabled = enabled) }
+        settingsScope.launch {
+            try {
+                secure.put("boot_start_enabled", if (enabled) "1" else "0")
+            } catch (e: Exception) {
+                log("保存开机自启设置失败: ${e::class.simpleName}")
+            }
+            notifyBackgroundSettings()
+        }
+    }
+
+    override fun syncNow() {
+        if (_state.value.syncPaused) {
+            log("同步已暂停，未执行立即同步")
+            return
+        }
+        engines.values.forEach { runCatching { it.syncNow() } }
+        bridges.values.forEach { runCatching { it.syncNow() } }
+        if (engines.isEmpty() && _state.value.backgroundSyncEnabled) {
+            // Service "sync now" with nothing open yet (e.g. the boot
+            // ensure failed offline): open unlocked spaces first.
+            actionScope.launch { ensureBackgroundSync() }
+        }
+        log("已触发立即同步")
+    }
+
+    override fun setSyncPaused(paused: Boolean) {
+        if (_state.value.syncPaused == paused) {
+            // Idempotent, but still re-mirror: the FGS prefs must never
+            // disagree with the controller after a repeated call.
+            notifyBackgroundSettings()
+            return
+        }
+        update { it.copy(syncPaused = paused) }
+        notifyBackgroundSettings()
+        if (paused) {
+            // Stop engines/bridges but keep openVaults + vaultKeys, so
+            // resume needs no passphrase and loses no place.
+            stopAllBridges()
+            engines.values.forEach { runCatching { it.stop() } }
+            engines.clear()
+            update { s ->
+                s.copy(
+                    syncStatuses = s.openVaults.associate { it.id to "paused" },
+                    syncStatus = if (s.activeVaultId != null) "paused" else s.syncStatus
+                )
+            }
+            log("同步已暂停")
+        } else {
+            log("同步已继续")
+            actionScope.launch { resumePausedVaults() }
+        }
+    }
+
+    /** Reopens every still-open space after a pause, in place. */
+    private suspend fun resumePausedVaults() {
+        for (vault in _state.value.openVaults) {
+            if (_state.value.syncPaused || closed.get()) return
+            if (engines.containsKey(vault.id)) continue
+            val key = vaultKeys[vault.id] ?: loadVaultKey(vault.id)
+            if (key == null) {
+                log("恢复同步需要主口令: ${vault.name}")
+                continue
+            }
+            try {
+                openVaultInternal(
+                    vault, key,
+                    navigateToSync = false, preserveNavigation = true
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log("恢复同步失败: ${vault.name} ${e::class.simpleName}")
+            }
+        }
+        refreshBackgroundServiceIfEnabled()
+    }
+
+    override suspend fun ensureBackgroundSync() {
+        if (closed.get()) return
+        if (!initializedOnce.get()) {
+            initialize()
+            // initialize() returns at once when another caller is
+            // already running it; wait (bounded) for that run to land
+            // before judging what can be opened.
+            var waitedMs = 0
+            while (!initializedOnce.get() && waitedMs < ENSURE_INIT_WAIT_MS) {
+                delay(100)
+                waitedMs += 100
+            }
+        } else if (_state.value.offline && _state.value.backgroundSyncEnabled) {
+            // Stored session, server was unreachable at init: a periodic
+            // service ensure is the retry that recovers once the network
+            // is back (initialize is the offline-retry path).
+            initialize()
+        }
+        val state = _state.value
+        if (!state.backgroundSyncEnabled || state.syncPaused) return
+        if (!ensureMutex.tryLock()) return
+        try {
+            for (vaultId in _state.value.unlockedVaultIds) {
+                if (_state.value.syncPaused || closed.get()) break
+                if (vaultId in _state.value.deletedVaultIds) continue
+                if (engines.containsKey(vaultId)) continue
+                if (_state.value.openVaults.any { it.id == vaultId }) continue
+                val vault = _state.value.vaults.firstOrNull { it.id == vaultId }
+                    ?: continue
+                // Stored key required: with require-passphrase-on-start
+                // (or after lock) there is none and the space simply
+                // stays closed until the user unlocks it.
+                val key = loadVaultKey(vaultId) ?: continue
+                try {
+                    openVaultInternal(
+                        vault, key,
+                        navigateToSync = false, preserveNavigation = true
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log("后台打开空间失败: ${vault.name} ${e::class.simpleName}")
+                }
+            }
+        } finally {
+            ensureMutex.unlock()
         }
     }
 
@@ -2067,5 +2560,6 @@ class RsyncAppController(
         const val FILE_REFRESH_COALESCE_MS = 200L
         const val TRASH_PAGE_SIZE = 50
         const val SILENT_REFRESH_DEBOUNCE_MS = 5_000L
+        const val ENSURE_INIT_WAIT_MS = 30_000
     }
 }

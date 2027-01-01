@@ -79,15 +79,20 @@ private data class NavItem(val tab: MainTab, val label: String, val icon: ImageV
 @Composable
 fun App(externalController: RsyncController? = null) {
     val controller = externalController ?: remember { createAppController() }
-    // Activity recreation (config change not covered by configChanges)
-    // disposes this composition: tear the old controller down fully
-    // (engines, scopes, api, db) instead of leaking it, and let the new
-    // composition's controller initialize from persisted state.
-    // close() is idempotent, so the desktop window-close path may also
-    // call it. No lifecycle-runtime-compose dependency is available, so
-    // collectAsState (not collectAsStateWithLifecycle) is used.
+    // Desktop: composition disposal is window close, so tear the
+    // controller down fully (engines, bridges, scopes, api, db);
+    // close() is idempotent, so the window-close path may also call it.
+    // Android: the controller is a process singleton shared with the
+    // background-sync foreground service — Activity recreation must NOT
+    // close it or background sync would die with the UI. Process death
+    // is its teardown; the next composition reuses it and initialize()
+    // is idempotent. No lifecycle-runtime-compose dependency is
+    // available, so collectAsState (not collectAsStateWithLifecycle)
+    // is used.
     DisposableEffect(controller) {
-        onDispose { controller.close() }
+        onDispose {
+            if (platformName() != "android") controller.close()
+        }
     }
     LaunchedEffect(controller) { controller.initialize() }
     val state by controller.state.collectAsState()

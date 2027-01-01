@@ -25,6 +25,8 @@ import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material3.Icon
@@ -69,6 +71,7 @@ import com.rsync.shared.app.MainTab
 import com.rsync.shared.app.RsyncController
 import com.rsync.shared.app.SyncFileEntry
 import com.rsync.shared.app.TrashEntry
+import com.rsync.shared.platformName
 import kotlinx.coroutines.launch
 
 /**
@@ -195,12 +198,74 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
                 statusRaw = state.syncStatuses[open.id] ?: "",
                 active = open.id == activeId,
                 busy = state.busy,
+                paused = state.syncPaused,
                 onToggle = { checked ->
                     if (checked) scope.launch { controller.retryVault(open.id) }
                     else controller.stopVault(open.id)
                 },
                 onSelect = { controller.setActiveVault(open.id) }
             )
+        }
+
+        if (state.openVaults.isNotEmpty() || state.syncPaused) {
+            item(key = "sync-actions") {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(AppTheme.spacing.sm),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    OutlinedButton(
+                        onClick = { controller.setSyncPaused(!state.syncPaused) },
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.weight(1f).height(44.dp)
+                    ) {
+                        Icon(
+                            if (state.syncPaused) {
+                                Icons.Rounded.PlayArrow
+                            } else {
+                                Icons.Rounded.Pause
+                            },
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(AppTheme.spacing.xs))
+                        Text(
+                            if (state.syncPaused) t("sync_resume") else t("sync_pause"),
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                    Button(
+                        onClick = { controller.syncNow() },
+                        enabled = !state.syncPaused,
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.weight(1f).height(44.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(AppTheme.spacing.xs))
+                        Text(t("sync_now"), style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
+        }
+
+        // Android SAF folder binding for the active space. Desktop
+        // syncs a plain path (Spaces tab) and has no SAF row.
+        if (platformName() == "android" && vault != null) {
+            item(key = "saf-folder") {
+                SafFolderCard(
+                    safUri = state.safFolders[vault.id],
+                    busy = state.busy,
+                    onPicked = { uri ->
+                        scope.launch { controller.setSafFolder(vault.id, uri) }
+                    },
+                    onClear = {
+                        scope.launch { controller.setSafFolder(vault.id, null) }
+                    }
+                )
+            }
         }
 
         if (activeId == null || vault == null) {
@@ -371,6 +436,53 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
 }
 
 /**
+ * Android SAF folder binding for the active space: shows the bound
+ * tree URI (or that none is bound), the picker, and unbind. Files are
+ * kept on both sides when unbinding — only the bridge stops.
+ */
+@Composable
+private fun SafFolderCard(
+    safUri: String?,
+    busy: Boolean,
+    onPicked: (String) -> Unit,
+    onClear: () -> Unit
+) {
+    AppCard {
+        SectionHeader(title = t("saf_folder_title"))
+        Spacer(Modifier.height(AppTheme.spacing.sm))
+        Text(
+            safUri ?: t("saf_folder_none"),
+            style = monoStyle(11.sp),
+            color = if (safUri != null) AppTheme.colors.textMain else AppTheme.colors.textDim,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
+        Spacer(Modifier.height(AppTheme.spacing.xs))
+        Text(
+            t("saf_folder_note"),
+            style = MaterialTheme.typography.bodySmall,
+            color = AppTheme.colors.textDim
+        )
+        Spacer(Modifier.height(AppTheme.spacing.md))
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(AppTheme.spacing.sm),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            SafFolderPickerButton(enabled = !busy, onPicked = onPicked)
+            if (safUri != null) {
+                TextButton(onClick = onClear, enabled = !busy) {
+                    Text(
+                        t("saf_folder_clear"),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = AppTheme.colors.danger
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
  * One syncing space: name, on/off switch and a status strip along the bottom edge. Tapping the
  * card makes it the active space whose files and events are shown below.
  */
@@ -380,12 +492,13 @@ private fun OpenVaultCard(
     statusRaw: String,
     active: Boolean,
     busy: Boolean,
+    paused: Boolean,
     onToggle: (Boolean) -> Unit,
     onSelect: () -> Unit
 ) {
     val colors = AppTheme.colors
     val stopped = statusRaw == "stopped"
-    val tone = statusTone(statusRaw)
+    val tone = if (paused) Tone.Warn else statusTone(statusRaw)
     val toneColor = when (tone) {
         Tone.Accent, Tone.Success -> colors.accent
         Tone.Warn -> colors.warn
@@ -419,7 +532,7 @@ private fun OpenVaultCard(
                     Box(Modifier.size(6.dp).clip(CircleShape).background(toneColor))
                     Spacer(Modifier.width(AppTheme.spacing.xs))
                     Text(
-                        statusLabel(statusRaw),
+                        if (paused) t("sync_paused") else statusLabel(statusRaw),
                         style = MaterialTheme.typography.labelSmall,
                         color = toneColor,
                         modifier = Modifier.weight(1f),
@@ -484,6 +597,8 @@ private fun statusLabel(raw: String): String {
     val tail = raw.substringAfter(':', missingDelimiterValue = "")
     return when (head) {
         "stopped" -> t("sync_off")
+        "paused" -> t("sync_paused")
+        "sync_now" -> t("status_sync_now")
         "preparing" -> t("status_preparing")
         "ws" -> when (tail) {
             "connecting" -> t("status_connecting")

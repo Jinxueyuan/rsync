@@ -122,6 +122,27 @@ data class AppState(
     val vaultKeyInfo: Map<String, VaultKeyInfo> = emptyMap(),
     /** When true, vault keys are never persisted; passphrase required per launch. */
     val requirePassphraseOnStart: Boolean = false,
+    /**
+     * Android background sync (foreground service) opt-in. Persisted;
+     * when on, unlocked spaces keep syncing with the UI closed and are
+     * reopened by the service after process death. No-op on desktop.
+     */
+    val backgroundSyncEnabled: Boolean = false,
+    /** Start background sync after device boot (needs [backgroundSyncEnabled]). */
+    val bootStartEnabled: Boolean = false,
+    /**
+     * Session-only pause: engines/bridges are stopped but spaces stay
+     * open (keys retained) so resume needs no passphrase. Not persisted;
+     * a fresh process starts unpaused.
+     */
+    val syncPaused: Boolean = false,
+    /**
+     * Android SAF tree URI per vault id (the user-picked real folder).
+     * The engine still syncs a private mirror directory; a bridge keeps
+     * mirror and SAF tree reconciled. Absent = no SAF folder for that
+     * space. Persisted per vault.
+     */
+    val safFolders: Map<String, String> = emptyMap(),
     /** Public-config fetch state for the address in [baseUrl]. */
     val serverConfigStatus: ServerConfigStatus = ServerConfigStatus.UNKNOWN,
     /** Normalized base URL [serverConfigStatus] refers to ("" = none yet). */
@@ -295,6 +316,34 @@ interface RsyncController {
     fun setLanguage(lang: String)
     fun setRequirePassphraseOnStart(enabled: Boolean)
     suspend fun renameVault(vault: VaultDto, newName: String)
+    /**
+     * Binds [vaultId] to the Android SAF tree at [treeUri] (null unbinds).
+     * The engine keeps syncing its private mirror; a bridge reconciles
+     * mirror <-> SAF tree. An open space is restarted in place so the
+     * bridge takes effect immediately; a closed space only records the
+     * setting. Unbinding deletes nothing: files stay in both the mirror
+     * and the SAF folder.
+     */
+    suspend fun setSafFolder(vaultId: String, treeUri: String?)
+    /** Persists the Android background-sync opt-in and starts/stops the service. */
+    fun setBackgroundSyncEnabled(enabled: Boolean)
+    /** Persists the start-after-boot opt-in (effective with background sync on). */
+    fun setBootStartEnabled(enabled: Boolean)
+    /** Immediate pull + local scan on every open space (and SAF bridge pass). */
+    fun syncNow()
+    /**
+     * Pauses/resumes all syncing without closing spaces: pause stops
+     * engines/bridges but keeps keys and the open list; resume reopens
+     * each space in place. Session-only, not persisted.
+     */
+    fun setSyncPaused(paused: Boolean)
+    /**
+     * Background-service entry point: initializes if needed, then opens
+     * every unlocked-but-closed space (stored key required) without
+     * navigating the UI. No-op when background sync is off or paused.
+     * Idempotent and safe to call repeatedly / concurrently.
+     */
+    suspend fun ensureBackgroundSync()
 }
 
 expect fun createAppController(): RsyncController

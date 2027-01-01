@@ -54,6 +54,7 @@ import com.rsync.app.ui.SectionHeader
 import com.rsync.app.ui.monoStyle
 import com.rsync.shared.app.AppState
 import com.rsync.shared.app.RsyncController
+import com.rsync.shared.platformName
 import kotlinx.coroutines.launch
 
 /** Language selection, application info and sign-out. */
@@ -148,6 +149,13 @@ fun SettingsScreen(controller: RsyncController, state: AppState) {
                     onCheckedChange = { controller.setRequirePassphraseOnStart(it) }
                 )
             }
+        }
+
+        // Android-only foreground-service settings; the desktop actual
+        // renders nothing, and the gate keeps its empty slot (and the
+        // column spacing around it) off desktop entirely.
+        if (platformName() == "android") {
+            AndroidBackgroundSyncSection(controller, state)
         }
 
         OutlinedButton(

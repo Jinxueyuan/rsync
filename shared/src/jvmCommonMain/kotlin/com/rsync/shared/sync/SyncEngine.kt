@@ -734,6 +734,37 @@ class SyncEngine(
     }
 
     /**
+     * User/service-triggered immediate sync ("sync now" button, FGS
+     * notification action): queue a pull and run a guarded local scan
+     * asynchronously under the same mutex as every other batch, so it
+     * serializes with watcher/pull work instead of racing it. The scan
+     * is the startup scan (scanLocalInternal -> scanLocalGuarded), so
+     * the mass-delete guards apply exactly as at startup. No-op before
+     * start / after stop / once the vault is terminally deleted; a
+     * scan requested during the initial pull+scan is dropped because
+     * that startup pass already covers it.
+     */
+    fun syncNow() {
+        if (lifecycle != Lifecycle.RUNNING || vaultDeleted) return
+        onEvent("sync_now:$vaultName")
+        requestPull()
+        if (!initialSyncDone) return
+        scope.launch {
+            syncMutex.withLock {
+                if (!vaultDeleted && lifecycle == Lifecycle.RUNNING) {
+                    try {
+                        scanLocalInternal()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (!noteApiError(e)) onEvent("scan_failed:${e.message}")
+                    }
+                }
+            }
+        }
+    }
+
+    /**
      * Services a queued pull from inside a mutex-holding batch (local
      * watcher batch / startup scan), between files. This is the
      * conservative alternative to per-fileId locks: the global mutex

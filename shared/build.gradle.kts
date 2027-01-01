@@ -44,6 +44,7 @@ kotlin {
             dependsOn(jvmCommonMain)
             dependencies {
                 implementation(libs.ktor.client.okhttp)
+                implementation(libs.androidx.documentfile)
             }
         }
         val desktopMain by getting {

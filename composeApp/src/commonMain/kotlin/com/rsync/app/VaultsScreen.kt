@@ -586,24 +586,46 @@ private fun VaultCard(
 
         if (unlocked || syncing) {
             Spacer(Modifier.height(AppTheme.spacing.md))
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(AppTheme.spacing.sm),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                AppTextField(
-                    value = folder,
-                    onValueChange = { folder = it },
-                    label = t("sync_root"),
-                    modifier = Modifier.weight(1f),
-                    leadingIcon = Icons.Rounded.FolderOpen
-                )
-                OutlinedButton(
-                    onClick = { scope.launch { controller.changeFolder(vault.id, folder) } },
-                    enabled = !state.busy && folder.isNotBlank(),
-                    shape = MaterialTheme.shapes.small,
-                    modifier = Modifier.height(48.dp)
+            val safUri = state.safFolders[vault.id]
+            if (safUri != null) {
+                // SAF-bound (Android): folderPaths shows the tree URI,
+                // which is not an editable filesystem path. Binding /
+                // unbinding lives on the Sync tab; the mirror root is
+                // managed by the bridge.
+                Column {
+                    Text(
+                        t("saf_folder_title"),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = AppTheme.colors.textDim
+                    )
+                    Text(
+                        safUri,
+                        style = monoStyle(11.sp),
+                        color = AppTheme.colors.textDim,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            } else {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(AppTheme.spacing.sm),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(t("change_dir"), style = MaterialTheme.typography.labelMedium)
+                    AppTextField(
+                        value = folder,
+                        onValueChange = { folder = it },
+                        label = t("sync_root"),
+                        modifier = Modifier.weight(1f),
+                        leadingIcon = Icons.Rounded.FolderOpen
+                    )
+                    OutlinedButton(
+                        onClick = { scope.launch { controller.changeFolder(vault.id, folder) } },
+                        enabled = !state.busy && folder.isNotBlank(),
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.height(48.dp)
+                    ) {
+                        Text(t("change_dir"), style = MaterialTheme.typography.labelMedium)
+                    }
                 }
             }
         }
