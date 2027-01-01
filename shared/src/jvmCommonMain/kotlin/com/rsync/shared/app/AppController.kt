@@ -645,7 +645,8 @@ class RsyncAppController(
                     baseUrl = url,
                     serverConfigStatus = ServerConfigStatus.UNKNOWN,
                     turnstileSiteKey = null,
-                    emailVerificationEnabled = false
+                    emailVerificationEnabled = false,
+                    registrationEnabled = true
                 )
             }
         }
@@ -713,14 +714,16 @@ class RsyncAppController(
                                 serverConfigStatus = ServerConfigStatus.FAILED,
                                 serverConfigBaseUrl = target,
                                 turnstileSiteKey = null,
-                                emailVerificationEnabled = config.emailVerificationEnabled
+                                emailVerificationEnabled = config.emailVerificationEnabled,
+                                registrationEnabled = config.registrationEnabled
                             )
                         } else {
                             state.copy(
                                 serverConfigStatus = ServerConfigStatus.LOADED,
                                 serverConfigBaseUrl = target,
                                 turnstileSiteKey = config.turnstileSiteKey,
-                                emailVerificationEnabled = config.emailVerificationEnabled
+                                emailVerificationEnabled = config.emailVerificationEnabled,
+                                registrationEnabled = config.registrationEnabled
                             )
                         }
                     }
@@ -740,7 +743,8 @@ class RsyncAppController(
                             state.copy(
                                 serverConfigStatus = ServerConfigStatus.FAILED,
                                 turnstileSiteKey = null,
-                                emailVerificationEnabled = false
+                                emailVerificationEnabled = false,
+                                registrationEnabled = true
                             )
                         } else {
                             state
@@ -1955,6 +1959,7 @@ class RsyncAppController(
         e.code == "quota_exceeded" || e.status == 413 -> "err_quota_exceeded"
         e.code == "session_revoked" -> "err_session_expired"
         e.code == "email_not_verified" -> "err_email_not_verified"
+        e.code == "registration_closed" -> "err_registration_closed"
         e.code == "step_up_required" -> "err_step_up_required"
         e.code == "path_conflict" -> "err_restore_path_conflict"
         e.code.contains("turnstile", ignoreCase = true) ||

@@ -1,6 +1,8 @@
 package com.rsync.shared.network
 
 import com.rsync.shared.apiJson
+import com.rsync.shared.authPlatform
+import com.rsync.shared.authPlatformFor
 import com.rsync.shared.createHttpClient
 import com.rsync.shared.crypto.KeyEnvelopeDto
 import com.rsync.shared.nowMillis
@@ -530,6 +532,10 @@ internal fun mapServerError(status: Int, rawCode: String?): Pair<String, String>
         "session_revoked" -> "会话已被撤销，请重新登录"
         "forbidden" -> "没有权限执行此操作"
         "email_not_verified" -> "邮箱尚未验证，请查收验证邮件"
+        "registration_closed" -> "该服务器未开放注册"
+        // Client-side remap of a Turnstile-gated auth 403 (see toAuthError);
+        // the server itself answers generic `forbidden` there.
+        "turnstile_failed" -> "人机验证未通过，请重新完成验证后再试"
         "account_disabled" -> "账号已被禁用"
         "step_up_required" -> "需要重新确认登录状态后重试"
         "not_found" -> "请求的资源不存在"
@@ -628,13 +634,29 @@ private suspend fun HttpResponse.toError(): ApiException {
     return ApiException(status.value, code, message, details = details)
 }
 
-/** Like [toError], but a 401 here means bad credentials, not expiry. */
-private suspend fun HttpResponse.toAuthError(): ApiException {
+/**
+ * Like [toError], but with auth-endpoint semantics: a 401 means bad
+ * credentials, not expiry; and on Turnstile-gated endpoints
+ * (login/register/forgot-password) a generic `403 forbidden` is the
+ * server's Turnstile rejection (protocol §2: verification failure is
+ * `403 forbidden`, indistinguishable by code alone), so it is remapped
+ * to the client-side code `turnstile_failed` for an actionable message.
+ * Other 403s (e.g. `email_not_verified`, `account_disabled`, or a
+ * forbidden on a non-gated endpoint like resend-verification) keep
+ * their original code/message.
+ */
+private suspend fun HttpResponse.toAuthError(turnstileGated: Boolean = false): ApiException {
     val err = toError()
-    return if (err.status == 401) {
-        ApiException(err.status, err.code, "邮箱或密码不正确 (HTTP 401)")
-    } else {
-        err
+    return when {
+        err.status == 401 ->
+            ApiException(err.status, err.code, "邮箱或密码不正确 (HTTP 401)")
+        turnstileGated && err.status == 403 && err.code == "forbidden" ->
+            ApiException(
+                err.status, "turnstile_failed",
+                "人机验证未通过，请重新完成验证后再试 (HTTP 403)",
+                details = err.details
+            )
+        else -> err
     }
 }
 
@@ -1015,14 +1037,14 @@ class ApiClient(
         turnstileToken: String,
         deviceId: String,
         deviceName: String,
-        platform: String = com.rsync.shared.platformName()
+        platform: String = authPlatform()
     ): RegisterOutcome {
         val resp = send(
             HttpMethod.Post, "/auth/register",
-            apiJson.encodeToString(AuthRequest(email, password, turnstileToken, deviceId, deviceName, platform)),
+            apiJson.encodeToString(AuthRequest(email, password, turnstileToken, deviceId, deviceName, authPlatformFor(platform))),
             ContentType.Application.Json, accessToken = null
         )
-        if (!resp.status.isSuccess()) throw resp.toAuthError()
+        if (!resp.status.isSuccess()) throw resp.toAuthError(turnstileGated = true)
         val text = resp.readBodyLimited(MAX_JSON_RESPONSE_BYTES).decodeToString()
         val status = try {
             apiJson.decodeFromString(RegisterStatusResponse.serializer(), text).status
@@ -1044,14 +1066,14 @@ class ApiClient(
         turnstileToken: String,
         deviceId: String,
         deviceName: String,
-        platform: String = com.rsync.shared.platformName()
+        platform: String = authPlatform()
     ): AuthResponse {
         val resp = send(
             HttpMethod.Post, "/auth/login",
-            apiJson.encodeToString(AuthRequest(email, password, turnstileToken, deviceId, deviceName, platform)),
+            apiJson.encodeToString(AuthRequest(email, password, turnstileToken, deviceId, deviceName, authPlatformFor(platform))),
             ContentType.Application.Json, accessToken = null
         )
-        if (!resp.status.isSuccess()) throw resp.toAuthError()
+        if (!resp.status.isSuccess()) throw resp.toAuthError(turnstileGated = true)
         val auth: AuthResponse = decode(resp)
         updateTokens(StoredTokens(auth.accessToken, auth.refreshToken, auth.sessionId))
         noteAccessExpiry(auth.accessExpiresIn)
@@ -1086,7 +1108,7 @@ class ApiClient(
             apiJson.encodeToString(ForgotPasswordRequest(email, turnstileToken)),
             ContentType.Application.Json, accessToken = null
         )
-        if (!resp.status.isSuccess()) throw resp.toAuthError()
+        if (!resp.status.isSuccess()) throw resp.toAuthError(turnstileGated = true)
         resp.discardBody()
     }
 

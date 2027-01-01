@@ -339,7 +339,7 @@ Web 端使用 **Vite 6 + React 19 + TypeScript + Tailwind CSS** 构建，产物�
 
 - `commonMain`：纯 Kotlin Argon2id/BLAKE2b/SHA-256/HMAC/HKDF、libsodium XChaCha20-Poly1305、REST DTO 与 `ApiClient`、状态契约。Compose Multiplatform 版本以 `gradle/libs.versions.toml` 为准（当前 1.10.3，Kotlin 2.3.21）。
 - `jvmCommonMain`：`AppController`、`SyncEngine` 三方状态机、`FolderWatcher`、`WsClient`、Room 数据库。
-- `desktopMain` / `androidMain`：Ktor 引擎（CIO / OkHttp）、安全存储（Windows DPAPI 加密文件 `~/.rsync/secure.dat`；Android Keystore AES-GCM + SharedPreferences，未绑定生物识别）、平台入口。Linux/macOS 桌面无安全存储后端且服务端 platform 枚举只接受 `android/windows/web`，登录不可用，仅供开发编译。
+- `desktopMain` / `androidMain`：Ktor 引擎（CIO / OkHttp）、安全存储（Windows DPAPI 加密文件 `~/.rsync/secure.dat`；Android Keystore AES-GCM + SharedPreferences，未绑定生物识别）、平台入口。Linux/macOS 桌面无安全存储后端，凭据持久化 fail-closed、登录无法完成，仅供开发编译（auth `platform` 字段将所有原生桌面 OS 映射为服务端 `windows` 终端类，`web` 会话被禁止访问数据面）。
 - 本地 Room 表：`local_sync_state`、`vault_cursors`（`pending_transfers` 已在 schema v3 迁移中删除）。祖先文本快照以 ContentKey 加密存本地（AAD `sync.v1.base:`，非线缆协议），上限 2 MiB。
 
 ### 7.2 同步语义（客户端实现）

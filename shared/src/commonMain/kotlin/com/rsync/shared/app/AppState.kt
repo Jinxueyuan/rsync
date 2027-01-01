@@ -136,6 +136,12 @@ data class AppState(
     /** Server requires email verification before a session exists. */
     val emailVerificationEnabled: Boolean = false,
     /**
+     * False only when the loaded server config explicitly closed
+     * registration; the auth screen then disables the register entry.
+     * Defaults true (unknown/older server: keep offering registration).
+     */
+    val registrationEnabled: Boolean = true,
+    /**
      * Non-error auth notice localization key (e.g. registration succeeded
      * but the email must be verified first). Shown on the auth screen.
      */

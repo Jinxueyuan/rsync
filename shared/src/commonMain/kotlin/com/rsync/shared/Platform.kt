@@ -10,6 +10,29 @@ expect fun normalizeNfd(value: String): String
 
 expect fun platformName(): String
 
+/**
+ * Maps the local [platformName] to the server's auth `platform` enum
+ * (`android` / `windows` / `web`, protocol §2). The enum is a
+ * self-reported session class, not an OS identity proof: `web` sessions
+ * are cookie-isolated and barred from the sync data plane, while
+ * `android`/`windows` are the native-terminal classes allowed to sync.
+ * Desktop builds on macOS/Linux (and any unknown desktop OS) are native
+ * terminals, so they report `windows` — reporting `web` would log in
+ * but then fail every sync call with 403, and reporting the raw OS name
+ * (`macos`/`linux`/`desktop`) is rejected with 400. The real OS stays
+ * visible in the device name / UI via [platformName]; only the wire
+ * enum is mapped. (Linux/macOS still have no secure-store backend, so
+ * credential persistence there remains fail-closed — separate issue.)
+ */
+fun authPlatformFor(localPlatform: String): String = when (localPlatform.lowercase()) {
+    "android" -> "android"
+    "web" -> "web"
+    else -> "windows"
+}
+
+/** Auth wire platform for this device; see [authPlatformFor]. */
+fun authPlatform(): String = authPlatformFor(platformName())
+
 expect fun nowMillis(): Long
 
 expect fun createHttpClient(): io.ktor.client.HttpClient

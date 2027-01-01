@@ -25,12 +25,16 @@ data class AuthRequest(
  * not configured Turnstile (local dev bypass, or a misconfiguration the
  * server will still reject at login time). [emailVerificationEnabled]
  * tells the client registration may return `verification_required`
- * instead of a session.
+ * instead of a session. [registrationEnabled] is false when the
+ * deployer closed sign-ups (`ALLOW_REGISTRATION=false`); the register
+ * endpoint then answers `registration_closed`. Older servers omit the
+ * field, so it defaults to true (registration offered, as before).
  */
 @Serializable
 data class ServerConfigDto(
     val turnstileSiteKey: String? = null,
-    val emailVerificationEnabled: Boolean = false
+    val emailVerificationEnabled: Boolean = false,
+    val registrationEnabled: Boolean = true
 )
 
 /** Body of a registration that must verify its email before any session exists. */

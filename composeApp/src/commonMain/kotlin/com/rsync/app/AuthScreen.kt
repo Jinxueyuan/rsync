@@ -275,6 +275,11 @@ private fun AuthCard(
         urlCheckAttempted = true
         onRegister()
     }
+    // Only a loaded config that explicitly closed registration disables
+    // the entry; unknown/failed/older servers keep offering it (the
+    // server still enforces registration_closed at submit time).
+    val registrationClosed =
+        state.serverConfigStatus == ServerConfigStatus.LOADED && !state.registrationEnabled
     AppCard(
         modifier = Modifier.widthIn(max = 460.dp).fillMaxWidth(),
         contentPadding = PaddingValues(AppTheme.spacing.xl)
@@ -422,12 +427,21 @@ private fun AuthCard(
             }
             OutlinedButton(
                 onClick = submitRegister,
-                enabled = !state.busy && turnstileReady(state, widgetToken, turnstile),
+                enabled = !state.busy && !registrationClosed &&
+                    turnstileReady(state, widgetToken, turnstile),
                 modifier = Modifier.weight(1f).height(48.dp),
                 shape = MaterialTheme.shapes.small
             ) {
                 Text(t("register"), style = MaterialTheme.typography.labelLarge)
             }
+        }
+        if (registrationClosed) {
+            Spacer(Modifier.height(AppTheme.spacing.sm))
+            Text(
+                t("registration_closed"),
+                style = MaterialTheme.typography.bodySmall,
+                color = AppTheme.colors.textDim
+            )
         }
         Spacer(Modifier.height(AppTheme.spacing.sm))
         Row(

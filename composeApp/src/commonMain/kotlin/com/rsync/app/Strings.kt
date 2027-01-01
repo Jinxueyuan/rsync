@@ -145,7 +145,7 @@ object L10n {
         , "err_server_changed" to "服务器地址已变更，已清除旧服务器的登录状态，请重新登录"
         , "err_session_expired" to "登录已过期，请重新登录"
         , "err_turnstile_required" to "请填写 Turnstile Token"
-        , "err_turnstile_failed" to "Turnstile 验证未通过，请重新获取 Token 后再试（{0}）"
+        , "err_turnstile_failed" to "人机验证未通过，请重新完成验证后再试（{0}）"
         , "err_controller_closed" to "应用正在关闭，请重新打开"
         , "err_passphrase_too_short" to "主口令至少 8 位"
         , "err_not_logged_in" to "尚未登录，请先登录"
@@ -234,6 +234,8 @@ object L10n {
         , "auth_resend_sent" to "如果该邮箱已注册且尚未验证，验证邮件将发送至该邮箱，请查收（包括垃圾邮件箱）。为保护账号隐私，无论该邮箱是否存在都会显示此提示。"
         , "auth_forgot_sent" to "如果该邮箱已注册，密码重置链接将发送至该邮箱，请查收（包括垃圾邮件箱）。重置的是登录密码，不影响 E2EE 主口令与空间密钥。为保护账号隐私，无论该邮箱是否存在都会显示此提示。"
         , "auth_forgot_turnstile_hint" to "找回密码需要先完成上方人机验证（或手动填写 Token）。"
+        , "registration_closed" to "该服务器未开放注册，请直接登录或联系部署者。"
+        , "err_registration_closed" to "该服务器未开放注册"
 
     )
 
@@ -371,7 +373,7 @@ object L10n {
         , "err_server_changed" to "Server address changed; the old server's session was cleared. Sign in again."
         , "err_session_expired" to "Session expired. Sign in again."
         , "err_turnstile_required" to "Enter the Turnstile token"
-        , "err_turnstile_failed" to "Turnstile verification failed; get a fresh token and retry ({0})"
+        , "err_turnstile_failed" to "Human verification failed; please complete it again and retry ({0})"
         , "err_controller_closed" to "The app is closing; reopen it"
         , "err_passphrase_too_short" to "Master passphrase must be at least 8 characters"
         , "err_not_logged_in" to "Not signed in yet"
@@ -460,6 +462,8 @@ object L10n {
         , "auth_resend_sent" to "If that email is registered and not yet verified, a verification email will be sent to it; check your inbox and spam folder. To protect account privacy this message is shown whether or not the email exists."
         , "auth_forgot_sent" to "If that email is registered, a password reset link will be sent to it; check your inbox and spam folder. This resets only the login password, not the E2EE master passphrase or space keys. To protect account privacy this message is shown whether or not the email exists."
         , "auth_forgot_turnstile_hint" to "Password recovery requires completing the verification above (or entering a token manually) first."
+        , "registration_closed" to "Registration is closed on this server. Sign in, or contact the deployer."
+        , "err_registration_closed" to "Registration is closed on this server"
 
     )
 
