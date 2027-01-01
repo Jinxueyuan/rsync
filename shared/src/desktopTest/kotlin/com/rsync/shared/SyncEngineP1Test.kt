@@ -516,14 +516,26 @@ class SyncEngineP1Test {
 
     @Test
     fun wsReauthDelayFollowsServerExpiry() {
-        // 900s window, 60s margin cap -> 840s (the old hardcoded value).
-        assertEquals(840_000L, WsReconnectPolicy.reauthDelayMs(900, 900))
-        // Shorter socket-auth window wins.
-        assertEquals(54_000L, WsReconnectPolicy.reauthDelayMs(3600, 60))
-        assertEquals(25_000L, WsReconnectPolicy.reauthDelayMs(30, 900))
+        // Server-provided reauthenticateAfterMs is authoritative
+        // (840s default = (900-60)*1000); the sync token's 120s
+        // expiresIn is handshake validity only and must not shorten
+        // this to the old ~108s.
+        assertEquals(840_000L, WsReconnectPolicy.reauthDelayMs(840_000L, 900))
+        assertEquals(840_000L, WsReconnectPolicy.reauthDelayMs(null, 900))
+        // Explicit server value wins over the socket window fallback.
+        assertEquals(120_000L, WsReconnectPolicy.reauthDelayMs(120_000L, 900))
+        // Short socket window: reauth halfway, never immediately.
+        assertEquals(30_000L, WsReconnectPolicy.reauthDelayMs(null, 60))
+        assertEquals(840_000L, WsReconnectPolicy.reauthDelayMs(0L, 900))
         // Missing values fall back to the historical default.
-        assertEquals(840_000L, WsReconnectPolicy.reauthDelayMs(0, 0))
-        assertEquals(840_000L, WsReconnectPolicy.reauthDelayMs(-1, 900))
+        assertEquals(840_000L, WsReconnectPolicy.reauthDelayMs(null, 0))
+        assertEquals(840_000L, WsReconnectPolicy.reauthDelayMs(-1L, -5))
+        // hello_ack cursor differing from local (either direction)
+        // triggers a pull; equal / absent does not.
+        assertTrue(WsReconnectPolicy.helloAckNeedsPull(483L, 480L))
+        assertTrue(WsReconnectPolicy.helloAckNeedsPull(10L, 480L))
+        assertFalse(WsReconnectPolicy.helloAckNeedsPull(480L, 480L))
+        assertFalse(WsReconnectPolicy.helloAckNeedsPull(null, 480L))
     }
 
     // --- ④ FolderWatcher delivery -------------------------------------------------

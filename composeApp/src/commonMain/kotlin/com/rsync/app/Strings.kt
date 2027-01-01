@@ -51,7 +51,6 @@ object L10n {
         "view_sync" to "查看同步",
         "unlock_open" to "解锁并打开",
         "syncing_badge" to "● 同步中",
-        "policy" to "策略",
         "retention_days" to "保留天数",
         "max_versions" to "最大版本",
         "save_policy" to "保存策略",
@@ -64,16 +63,12 @@ object L10n {
         "cancel" to "取消",
         "syncing_spaces" to "正在同步的空间",
         "no_syncing" to "没有正在同步的空间。在「空间」页打开一个。",
-        "sync_on" to "同步中",
         "sync_off" to "已停止",
-        "stop" to "停止",
-        "resync" to "重新同步",
         "sync_root" to "本地同步根目录",
         "change_dir" to "切换目录",
         "files_n" to "已同步文件 ({0})",
         "trash_n" to "回收站 ({0})",
         "empty_dir" to "目录为空，把文件放入同步目录即可自动加密上传。",
-        "live_events" to "实时事件",
         "waiting_events" to "等待文件变更…",
         "deleted" to "已删除",
         "synced" to "已加密同步",
@@ -85,16 +80,13 @@ object L10n {
         "revoke" to "吊销会话",
         "current_device" to "当前设备",
         "logout" to "退出登录",
-        "logout_short" to "退出",
         "retention_line" to "保留 {0} 天 · 最多 {1} 个历史版本",
         "not_synced_yet" to "尚未同步",
         "last_synced" to "最近同步 {0}",
         "vault_meta" to "{0} · key v{1} · {2} 个文件 / {3} 个版本",
-        "device_status" to "设备 {0} · {1}",
         "language" to "界面语言"
         , "lang_zh" to "中文"
         , "lang_en" to "English"
-        , "settings_title" to "设置"
         , "settings_info" to "应用信息"
         , "settings_device" to "设备 ID：{0}"
         , "settings_server" to "服务端：{0}"
@@ -109,7 +101,7 @@ object L10n {
         , "policy_section" to "策略与清理"
         , "expand" to "展开"
         , "collapse" to "收起"
-        , "purge_deleted_only" to "仅清理已删除"
+        , "purge_deleted_only" to "清空回收站"
         , "confirm" to "确认"
         , "confirm_delete_title" to "删除加密空间"
         , "confirm_delete_message" to "「{0}」及其全部加密版本将被永久删除，此操作无法撤销。"
@@ -126,7 +118,6 @@ object L10n {
         , "time_minutes_ago" to "{0} 分钟前"
         , "time_hours_ago" to "{0} 小时前"
         , "time_days_ago" to "{0} 天前"
-        , "last_active" to "最近活跃 {0}"
         , "sync_status_idle" to "等待变更"
         , "vpn_note" to "端到端加密已启用"
         , "status_preparing" to "准备中"
@@ -178,6 +169,9 @@ object L10n {
         , "err_not_found" to "请求的资源不存在（{0}）"
         , "err_conflict" to "操作与服务器当前状态冲突，请刷新后重试（{0}）"
         , "err_rate_limited" to "请求过于频繁，请稍后再试（{0}）"
+        , "err_step_up_required" to "该操作需要重新登录确认，请重新登录后再试"
+        , "err_quota_exceeded" to "存储配额不足，已暂停上传，请清理历史版本后重试（{0}）"
+        , "err_vault_deleted" to "空间已被删除，已停止同步（{0}）"
         , "err_server" to "服务器暂时不可用，请稍后重试（{0}）"
         , "err_network" to "网络连接失败，请检查网络与服务器地址（{0}）"
         , "err_bad_request" to "请求不被服务器接受，请检查填写内容（{0}）"
@@ -201,11 +195,10 @@ object L10n {
         , "require_passphrase_start_note" to "开启后不在本机保存 Vault 密钥，每次启动打开空间都要输入主口令；已保存的密钥会被清除。"
         , "turnstile_browser" to "在浏览器打开服务器登录页完成验证"
         , "turnstile_paste_hint" to "桌面端无法内嵌 Turnstile 验证。请在浏览器完成验证后把 Token 粘贴到上方。"
-        , "turnstile_site_key" to "Turnstile site key（可选，高级）"
         , "turnstile_loading" to "正在获取服务器验证配置…"
         , "turnstile_widget_hint" to "请完成上方的人机验证后登录或注册。"
         , "turnstile_verified" to "人机验证已完成。"
-        , "turnstile_not_required" to "该服务器未启用 Turnstile，可直接登录或注册。"
+        , "turnstile_no_site_key" to "服务器未提供 Turnstile site key，无法内嵌人机验证。这不代表验证已关闭：本地旁路部署可直接提交；若生产部署仍强制校验，提交会被拒绝，届时请展开「高级」手动填写 Token。"
         , "turnstile_config_failed" to "未能获取服务器验证配置（离线或旧版服务端），请手动填写 Token。"
         , "turnstile_advanced" to "高级：手动填写 Token"
         , "auth_verification_required" to "注册成功，请查收验证邮件并点击链接，验证后再登录。"
@@ -218,6 +211,29 @@ object L10n {
         , "err_no_recovery_envelope" to "该空间未设置恢复密钥，无法用恢复密钥恢复"
         , "err_key_envelope_rollback" to "检测到密钥信封回滚，已拒绝；请确认服务器未被篡改"
         , "err_user_id_missing" to "无法确定账号 ID，请重新登录"
+        , "trash_title" to "回收站"
+        , "trash_empty_desc" to "回收站为空。已删除文件会保留在这里，可恢复或彻底清空。"
+        , "trash_deleted_at" to "删除于 {0} · {1}"
+        , "trash_restore" to "恢复"
+        , "trash_restore_rename" to "改名恢复"
+        , "trash_restore_rename_note" to "填写新的完整路径（含文件夹）后恢复，适用于原路径已被现有文件占用的情况。"
+        , "trash_new_path" to "新路径（如 文件夹/文件名.txt）"
+        , "trash_path_undecryptable" to "（路径无法解密）"
+        , "trash_load_more" to "加载更多"
+        , "trash_refresh" to "刷新回收站"
+        , "trash_empty_confirm_title" to "清空回收站"
+        , "trash_empty_confirm_message" to "「{0}」回收站中的全部文件及其全部历史版本将被永久删除，无法恢复。"
+        , "trash_step_up_retry" to "刷新登录状态并重试清空"
+        , "err_step_up_required" to "服务器要求刷新登录状态后才能执行清理（step-up）。自动刷新后仍被拒绝，请点击重试入口；若仍失败，请重新登录后再试。"
+        , "err_restore_path_conflict" to "目标路径已被现有文件占用，请改名恢复（填写新路径）。"
+        , "err_restore_path_invalid" to "新路径不合法：不能包含空段、.. 或冒号，段尾不能是句点或空格。"
+        , "err_trash_item_gone" to "该回收站条目已不存在，请刷新回收站。"
+        , "err_email_required" to "请先填写邮箱"
+        , "auth_resend_verification" to "重发验证邮件"
+        , "auth_forgot_password" to "忘记密码"
+        , "auth_resend_sent" to "如果该邮箱已注册且尚未验证，验证邮件将发送至该邮箱，请查收（包括垃圾邮件箱）。为保护账号隐私，无论该邮箱是否存在都会显示此提示。"
+        , "auth_forgot_sent" to "如果该邮箱已注册，密码重置链接将发送至该邮箱，请查收（包括垃圾邮件箱）。重置的是登录密码，不影响 E2EE 主口令与空间密钥。为保护账号隐私，无论该邮箱是否存在都会显示此提示。"
+        , "auth_forgot_turnstile_hint" to "找回密码需要先完成上方人机验证（或手动填写 Token）。"
 
     )
 
@@ -261,7 +277,6 @@ object L10n {
         "view_sync" to "View sync",
         "unlock_open" to "Unlock and open",
         "syncing_badge" to "● Syncing",
-        "policy" to "Policy",
         "retention_days" to "Retention days",
         "max_versions" to "Max versions",
         "save_policy" to "Save policy",
@@ -274,16 +289,12 @@ object L10n {
         "cancel" to "Cancel",
         "syncing_spaces" to "Syncing spaces",
         "no_syncing" to "No spaces syncing. Open one from the Spaces tab.",
-        "sync_on" to "Syncing",
         "sync_off" to "Stopped",
-        "stop" to "Stop",
-        "resync" to "Resync",
         "sync_root" to "Local sync root",
         "change_dir" to "Change folder",
         "files_n" to "Synced files ({0})",
         "trash_n" to "Trash ({0})",
         "empty_dir" to "Folder is empty. Drop files in to encrypt and upload automatically.",
-        "live_events" to "Realtime events",
         "waiting_events" to "Waiting for changes…",
         "deleted" to "Deleted",
         "synced" to "Encrypted & synced",
@@ -295,16 +306,13 @@ object L10n {
         "revoke" to "Revoke",
         "current_device" to "Current device",
         "logout" to "Sign out",
-        "logout_short" to "Exit",
         "retention_line" to "Keep {0} days · up to {1} versions",
         "not_synced_yet" to "not synced yet",
         "last_synced" to "last synced {0}",
         "vault_meta" to "{0} · key v{1} · {2} files / {3} versions",
-        "device_status" to "Device {0} · {1}",
         "language" to "Language"
         , "lang_zh" to "中文"
         , "lang_en" to "English"
-        , "settings_title" to "Settings"
         , "settings_info" to "Application info"
         , "settings_device" to "Device ID: {0}"
         , "settings_server" to "Server: {0}"
@@ -319,7 +327,7 @@ object L10n {
         , "policy_section" to "Policy and cleanup"
         , "expand" to "Expand"
         , "collapse" to "Collapse"
-        , "purge_deleted_only" to "Purge deleted only"
+        , "purge_deleted_only" to "Empty trash"
         , "confirm" to "Confirm"
         , "confirm_delete_title" to "Delete encrypted space"
         , "confirm_delete_message" to "\"{0}\" and all of its encrypted versions will be permanently deleted. This cannot be undone."
@@ -336,7 +344,6 @@ object L10n {
         , "time_minutes_ago" to "{0} min ago"
         , "time_hours_ago" to "{0} h ago"
         , "time_days_ago" to "{0} d ago"
-        , "last_active" to "last active {0}"
         , "sync_status_idle" to "Waiting for changes"
         , "vpn_note" to "End-to-end encryption is on"
         , "status_preparing" to "Preparing"
@@ -388,6 +395,9 @@ object L10n {
         , "err_not_found" to "Requested resource not found ({0})"
         , "err_conflict" to "Conflicts with current server state; refresh and retry ({0})"
         , "err_rate_limited" to "Too many requests; try again later ({0})"
+        , "err_step_up_required" to "This action needs a fresh sign-in; sign in again and retry"
+        , "err_quota_exceeded" to "Storage quota exceeded; uploads paused. Clean up history and retry ({0})"
+        , "err_vault_deleted" to "This space was deleted; sync stopped ({0})"
         , "err_server" to "Server temporarily unavailable; retry later ({0})"
         , "err_network" to "Network connection failed; check network and server address ({0})"
         , "err_bad_request" to "Request rejected by the server; check your input ({0})"
@@ -411,11 +421,10 @@ object L10n {
         , "require_passphrase_start_note" to "When on, vault keys are not stored on this device and opening a space after launch requires the master passphrase; stored keys are cleared."
         , "turnstile_browser" to "Open server sign-in page in browser to verify"
         , "turnstile_paste_hint" to "Turnstile cannot be embedded on desktop. Complete verification in the browser and paste the token above."
-        , "turnstile_site_key" to "Turnstile site key (optional, advanced)"
         , "turnstile_loading" to "Loading server verification config…"
         , "turnstile_widget_hint" to "Complete the verification above to sign in or register."
         , "turnstile_verified" to "Verification complete."
-        , "turnstile_not_required" to "This server does not use Turnstile; sign in or register directly."
+        , "turnstile_no_site_key" to "The server did not provide a Turnstile site key, so verification cannot be embedded. That does not mean verification is off: local bypass deployments accept direct sign-in, but a production deployment that still enforces Turnstile will reject it; expand Advanced to enter a token manually then."
         , "turnstile_config_failed" to "Could not load the server verification config (offline or older server); enter a token manually."
         , "turnstile_advanced" to "Advanced: enter token manually"
         , "auth_verification_required" to "Registered. Check your email and click the verification link, then sign in."
@@ -428,6 +437,29 @@ object L10n {
         , "err_no_recovery_envelope" to "No recovery key is set for this space"
         , "err_key_envelope_rollback" to "Key-envelope rollback detected and refused; check the server"
         , "err_user_id_missing" to "Cannot determine account id; please sign in again"
+        , "trash_title" to "Trash"
+        , "trash_empty_desc" to "Trash is empty. Deleted files are kept here so they can be restored or permanently emptied."
+        , "trash_deleted_at" to "Deleted {0} · {1}"
+        , "trash_restore" to "Restore"
+        , "trash_restore_rename" to "Restore as…"
+        , "trash_restore_rename_note" to "Enter a new full path (including folders) to restore under, e.g. when the original path is taken by an existing file."
+        , "trash_new_path" to "New path (e.g. folder/name.txt)"
+        , "trash_path_undecryptable" to "(path cannot be decrypted)"
+        , "trash_load_more" to "Load more"
+        , "trash_refresh" to "Refresh trash"
+        , "trash_empty_confirm_title" to "Empty trash"
+        , "trash_empty_confirm_message" to "All files in the trash of \"{0}\" and all of their history versions will be permanently deleted. This cannot be undone."
+        , "trash_step_up_retry" to "Refresh session and retry emptying"
+        , "err_step_up_required" to "The server requires a refreshed session before purging (step-up). Automatic refresh was still refused; use the retry entry, or sign in again and retry."
+        , "err_restore_path_conflict" to "The target path is taken by an existing file. Restore under a new name instead."
+        , "err_restore_path_invalid" to "Invalid new path: no empty segments, .. or colons, and segments must not end with a dot or space."
+        , "err_trash_item_gone" to "That trash entry no longer exists; refresh the trash."
+        , "err_email_required" to "Enter your email first"
+        , "auth_resend_verification" to "Resend verification email"
+        , "auth_forgot_password" to "Forgot password"
+        , "auth_resend_sent" to "If that email is registered and not yet verified, a verification email will be sent to it; check your inbox and spam folder. To protect account privacy this message is shown whether or not the email exists."
+        , "auth_forgot_sent" to "If that email is registered, a password reset link will be sent to it; check your inbox and spam folder. This resets only the login password, not the E2EE master passphrase or space keys. To protect account privacy this message is shown whether or not the email exists."
+        , "auth_forgot_turnstile_hint" to "Password recovery requires completing the verification above (or entering a token manually) first."
 
     )
 

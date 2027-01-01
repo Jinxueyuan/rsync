@@ -20,11 +20,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.random.Random
 
@@ -36,7 +38,8 @@ private const val PROTOCOL_VERSION = "1.0.0"
  *
  * Policy (P1):
  *  - The only terminal conditions are an explicit user stop, a revoked
- *    session, and a server handing out an insecure WS URL. In particular
+ *    session, a deleted vault (`410 vault_deleted` from sync-token),
+ *    and a server handing out an insecure WS URL. In particular
  *    server-initiated closes with code 1000/1001 (normal / going away,
  *    e.g. a server restart or deploy) reconnect like any other drop;
  *    they used to stop the client permanently.
@@ -46,7 +49,12 @@ private const val PROTOCOL_VERSION = "1.0.0"
  *    after a connection that stayed healthy for a while, never to zero,
  *    so a flapping server cannot cause a hot reconnect loop.
  *  - Re-authentication is scheduled from the server-provided
- *    `expiresIn` / `socketAuthSeconds` instead of a hardcoded 840s.
+ *    `reauthenticateAfterMs` (hello_ack / reauthenticated frames),
+ *    falling back to `socketAuthSeconds` from POST /sync-token. The
+ *    sync token's `expiresIn` (default 120s) is only the handshake
+ *    validity of that one-time token and must NOT shorten the reauth
+ *    interval: taking min(expiresIn, socketAuthSeconds) reauthed every
+ *    ~108s instead of the protocol's 840s.
  */
 internal object WsReconnectPolicy {
     const val MIN_RECONNECT_DELAY_MS = 1_000L
@@ -80,22 +88,49 @@ internal object WsReconnectPolicy {
         if (healthyMs >= HEALTHY_CONNECTION_MS) 1 else previousAttempt + 1
 
     /**
-     * How long to wait before re-authenticating, given the sync token's
-     * `expiresIn` and the socket auth window `socketAuthSeconds`
-     * (both seconds, as returned by POST /sync-token). Re-auth happens
-     * ahead of whichever expires first, with a margin of 10% (at least
-     * 5s, at most 60s) so clock skew / a slow token request cannot race
-     * the expiry. Non-positive values are ignored; if neither is usable
-     * the historical 840s default applies.
+     * How long to wait before re-authenticating.
+     *
+     * The authoritative value is the server's `reauthenticateAfterMs`
+     * from hello_ack / reauthenticated: the server already subtracted
+     * its 60s safety margin (`(socket_auth_seconds - 60) * 1000`,
+     * 840_000ms by default), so it is used as-is. When the frame omits
+     * it (older server), fall back to `socketAuthSeconds` from
+     * POST /sync-token with the same 60s margin. A socket window of
+     * 60s or less (the server clamps to 60..86400, where the formula
+     * degenerates to 0) reauths halfway through the window instead of
+     * immediately. With neither value usable, the historical 840s
+     * default applies.
+     *
+     * The sync token's `expiresIn` is deliberately not an input: it is
+     * the handshake validity of a one-time token (default 120s), and a
+     * fresh token is fetched at reauth time, so it says nothing about
+     * when the socket auth expires.
      */
-    fun reauthDelayMs(expiresInSeconds: Long, socketAuthSeconds: Long): Long {
-        val windowSeconds = listOf(expiresInSeconds, socketAuthSeconds)
-            .filter { it > 0 }
-            .minOrNull() ?: return DEFAULT_REAUTH_DELAY_MS
-        val marginSeconds = (windowSeconds / 10).coerceIn(5L, 60L)
-        val delaySeconds = (windowSeconds - marginSeconds).coerceAtLeast(1L)
-        return delaySeconds * 1_000L
+    fun reauthDelayMs(reauthenticateAfterMs: Long?, socketAuthSeconds: Long): Long {
+        if (reauthenticateAfterMs != null && reauthenticateAfterMs > 0) {
+            // Floor at 1s so a degenerate server value cannot spin the
+            // reauth loop fetching tokens back to back.
+            return reauthenticateAfterMs.coerceAtLeast(1_000L)
+        }
+        // Server clamps socket_auth_seconds to 60..86400; clamp again
+        // here so an absurd value cannot overflow or disable reauth.
+        val windowSeconds = socketAuthSeconds.coerceIn(0L, 86_400L)
+        return when {
+            windowSeconds > 60L -> (windowSeconds - 60L) * 1_000L
+            windowSeconds > 0L -> windowSeconds * 500L
+            else -> DEFAULT_REAUTH_DELAY_MS
+        }
     }
+
+    /**
+     * Whether a hello_ack cursor should trigger a pull. Any difference
+     * from the locally stored cursor matters: ahead means changes were
+     * missed while disconnected; behind means the local cursor is past
+     * the server's latest (fork / vault rebuilt), which the pull then
+     * detects and turns into a full resync.
+     */
+    fun helloAckNeedsPull(helloCursor: Long?, lastKnownCursor: Long): Boolean =
+        helloCursor != null && helloCursor != lastKnownCursor
 
     /** Close codes that mean "refresh credentials, then reconnect" rather than plain backoff. */
     fun isAuthCloseCode(code: Int?): Boolean = code == 4401 || code == 4403
@@ -115,6 +150,8 @@ class WsClient(
     private val lastCursor: suspend () -> Long,
     private val onCursorAdvanced: suspend (Long) -> Unit,
     private val onSessionRevoked: () -> Unit = {},
+    /** Terminal 410 vault_deleted: no reconnect; engine/controller tear down. */
+    private val onVaultDeleted: () -> Unit = {},
     private val onStatus: (String) -> Unit = {}
 ) {
     private var job: Job? = null
@@ -140,6 +177,7 @@ class WsClient(
             var shouldStop = false
             var forceRefresh = false
             var sessionRevoked = false
+            var vaultDeleted = false
             var healthySinceMs = 0L
             try {
                 val tokenResponse = api.createSyncToken(vaultId)
@@ -224,16 +262,35 @@ class WsClient(
                             }
                         }
                     }
+                    // Reauth schedule, (re)armed by hello_ack /
+                    // reauthenticated frames carrying the server's
+                    // reauthenticateAfterMs. Seeded with the
+                    // socketAuthSeconds fallback so reauth still happens
+                    // if hello_ack omits the field; a frame arriving
+                    // before the job starts simply replaces the seed
+                    // (conflated), and one arriving while waiting
+                    // restarts the timer from that frame.
+                    val socketAuthSeconds = AtomicLong(tokenResponse.socketAuthSeconds)
+                    val reauthSchedule = Channel<Long>(Channel.CONFLATED)
+                    reauthSchedule.trySend(
+                        WsReconnectPolicy.reauthDelayMs(null, tokenResponse.socketAuthSeconds)
+                    )
                     val reauthJob = launch {
-                        var current = tokenResponse
                         try {
+                            var delayMs = reauthSchedule.receive()
                             while (isActive) {
-                                delay(
-                                    WsReconnectPolicy.reauthDelayMs(
-                                        current.expiresIn, current.socketAuthSeconds
-                                    )
-                                )
+                                val superseding =
+                                    withTimeoutOrNull(delayMs) { reauthSchedule.receive() }
+                                if (superseding != null) {
+                                    delayMs = superseding
+                                    continue
+                                }
+                                // Sync tokens are one-time (jti consumed
+                                // at handshake): always fetch a fresh one
+                                // for reauthenticate, never reuse the
+                                // handshake token.
                                 val fresh = api.createSyncToken(vaultId)
+                                socketAuthSeconds.set(fresh.socketAuthSeconds)
                                 // JSON-serialized, never string-interpolated:
                                 // a token containing quotes/backslashes must
                                 // not be able to break the frame.
@@ -244,12 +301,19 @@ class WsClient(
                                         put("token", fresh.syncToken)
                                     }.toString()
                                 )
-                                current = fresh
+                                // Fallback until the reauthenticated
+                                // frame re-arms the schedule with the
+                                // server's reauthenticateAfterMs.
+                                delayMs = WsReconnectPolicy.reauthDelayMs(
+                                    null, fresh.socketAuthSeconds
+                                )
                             }
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: ApiException) {
-                            if (e.code == "session_revoked" ||
+                            if (e.isVaultDeleted) {
+                                vaultDeleted = true
+                            } else if (e.code == "session_revoked" ||
                                 (e.status == 401 && e.code != "unauthorized")
                             ) {
                                 sessionRevoked = true
@@ -289,12 +353,42 @@ class WsClient(
                                 "hello_ack" -> {
                                     healthySinceMs = nowMillis()
                                     onStatus("synced")
+                                    reauthSchedule.trySend(
+                                        WsReconnectPolicy.reauthDelayMs(
+                                            obj["reauthenticateAfterMs"]
+                                                ?.jsonPrimitive?.longOrNull,
+                                            socketAuthSeconds.get()
+                                        )
+                                    )
+                                    // Changes may have landed while we
+                                    // were disconnected (or the local
+                                    // cursor is ahead of a rebuilt
+                                    // vault): pull instead of waiting
+                                    // for the next cursor_advanced /
+                                    // periodic fallback.
+                                    val cursor =
+                                        obj["cursor"]?.jsonPrimitive?.longOrNull
+                                    if (WsReconnectPolicy.helloAckNeedsPull(
+                                            cursor, lastCursor()
+                                        )
+                                    ) {
+                                        cursorChannel.trySend(cursor!!)
+                                    }
                                 }
                                 "cursor_advanced" -> {
                                     val cursor = obj["cursor"]?.jsonPrimitive?.longOrNull ?: continue
                                     cursorChannel.trySend(cursor)
                                 }
-                                "reauthenticated" -> onStatus("synced")
+                                "reauthenticated" -> {
+                                    onStatus("synced")
+                                    reauthSchedule.trySend(
+                                        WsReconnectPolicy.reauthDelayMs(
+                                            obj["reauthenticateAfterMs"]
+                                                ?.jsonPrimitive?.longOrNull,
+                                            socketAuthSeconds.get()
+                                        )
+                                    )
+                                }
                                 "session_error" -> {
                                     when (val code = obj["code"]?.jsonPrimitive?.content ?: "unauthorized") {
                                         "session_revoked" -> {
@@ -319,27 +413,38 @@ class WsClient(
                         reauthJob.cancel()
                         cursorJob.cancel()
                         cursorChannel.close()
+                        reauthSchedule.close()
                     }
                     val closeReason = try {
                         session.closeReason.await()
                     } catch (_: Exception) {
                         null
                     }
-                    if (!stopped && !sessionRevoked) {
+                    if (!stopped && !sessionRevoked && !vaultDeleted) {
                         if (closeReason?.message?.contains("session_revoked") == true) {
                             sessionRevoked = true
                         } else if (WsReconnectPolicy.isAuthCloseCode(closeReason?.code?.toInt())) {
                             forceRefresh = true
                         }
                         // 1000/1001 and every other code fall through to the
-                        // same backoff reconnect below; only session_revoked
-                        // (handled above) and an explicit stop() are terminal.
+                        // same backoff reconnect below; session_revoked /
+                        // vault_deleted (handled above) and an explicit
+                        // stop() are terminal. A vault delete closes with
+                        // 1000, so the reconnect's sync-token call is what
+                        // surfaces vault_deleted and ends the loop.
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: ApiException) {
                 when {
+                    e.isVaultDeleted -> {
+                        // Vault deleted server-side (the delete also
+                        // closes live sockets with 1000, so the next
+                        // sync-token call lands here): terminal, never
+                        // reconnect to a tombstoned vault.
+                        vaultDeleted = true
+                    }
                     e.code == "insecure_ws_url" -> {
                         // Server handed out a non-wss / cross-origin WS URL;
                         // retrying will not fix it, so stop instead of
@@ -356,6 +461,11 @@ class WsClient(
                 // Network / handshake failure: counted below.
             }
             if (stopped) break
+            if (vaultDeleted) {
+                onStatus("vault_deleted")
+                onVaultDeleted()
+                break
+            }
             if (sessionRevoked) {
                 onSessionRevoked()
                 break

@@ -131,6 +131,22 @@ fun AuthScreen(controller: RsyncController, state: AppState) {
             controller.register(submittedEmail, submittedPassword, submittedTurnstile, submittedDevice)
         }
     }
+    // Email recovery entries. Both endpoints answer generic success
+    // (no account-existence leak); the controller words the notice
+    // conditionally. Forgot-password is Turnstile-gated like login, so
+    // it consumes the widget/manual token exactly like a submit.
+    val onResendVerification: () -> Unit = {
+        val submittedEmail = email
+        scope.launch { controller.resendVerificationEmail(submittedEmail) }
+    }
+    val onForgotPassword: () -> Unit = {
+        val submittedEmail = email
+        val submittedTurnstile = widgetToken ?: turnstile
+        turnstile = ""
+        widgetToken = null
+        widgetResetKey++
+        scope.launch { controller.forgotPassword(submittedEmail, submittedTurnstile) }
+    }
     val onToggleLanguage: () -> Unit = { controller.setLanguage(if (state.language == "zh") "en" else "zh") }
     val onRetry: () -> Unit = { scope.launch { controller.initialize() } }
 
@@ -173,6 +189,8 @@ fun AuthScreen(controller: RsyncController, state: AppState) {
                         onBaseUrlChange = { controller.setBaseUrl(it) },
                         onLogin = onLogin,
                         onRegister = onRegister,
+                        onResendVerification = onResendVerification,
+                        onForgotPassword = onForgotPassword,
                         onDismissError = { controller.clearError() }, onRetry = onRetry
                     )
                 }
@@ -207,6 +225,8 @@ fun AuthScreen(controller: RsyncController, state: AppState) {
                     onBaseUrlChange = { controller.setBaseUrl(it) },
                     onLogin = onLogin,
                     onRegister = onRegister,
+                    onResendVerification = onResendVerification,
+                    onForgotPassword = onForgotPassword,
                     onDismissError = { controller.clearError() }, onRetry = onRetry
                 )
             }
@@ -233,6 +253,8 @@ private fun AuthCard(
     onBaseUrlChange: (String) -> Unit,
     onLogin: () -> Unit,
     onRegister: () -> Unit,
+    onResendVerification: () -> Unit,
+    onForgotPassword: () -> Unit,
     onDismissError: () -> Unit,
     onRetry: () -> Unit
 ) {
@@ -407,10 +429,41 @@ private fun AuthCard(
                 Text(t("register"), style = MaterialTheme.typography.labelLarge)
             }
         }
+        Spacer(Modifier.height(AppTheme.spacing.sm))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            TextButton(
+                onClick = onResendVerification,
+                enabled = !state.busy && email.isNotBlank()
+            ) {
+                Text(t("auth_resend_verification"), style = MaterialTheme.typography.labelMedium)
+            }
+            TextButton(
+                onClick = onForgotPassword,
+                enabled = !state.busy && email.isNotBlank() &&
+                    turnstileReady(state, widgetToken, turnstile)
+            ) {
+                Text(t("auth_forgot_password"), style = MaterialTheme.typography.labelMedium)
+            }
+        }
+        if (!turnstileReady(state, widgetToken, turnstile)) {
+            Text(
+                t("auth_forgot_turnstile_hint"),
+                style = MaterialTheme.typography.bodySmall,
+                color = AppTheme.colors.textDim
+            )
+        }
     }
 }
 
-/** Submit may proceed when a token exists or the server needs none. */
+/**
+ * Submit may proceed when a token exists, or when the server reported no
+ * site key (the controller then sends the bypass placeholder; a server
+ * that still enforces Turnstile will reject it and the user can paste a
+ * real token via the advanced field).
+ */
 private fun turnstileReady(state: AppState, widgetToken: String?, manualToken: String): Boolean =
     !widgetToken.isNullOrBlank() || manualToken.isNotBlank() ||
         (state.serverConfigStatus == ServerConfigStatus.LOADED && state.turnstileSiteKey == null)
@@ -418,7 +471,8 @@ private fun turnstileReady(state: AppState, widgetToken: String?, manualToken: S
 /**
  * Verification area driven by the server's public config:
  * site key + embeddable platform -> embedded widget; site key on
- * desktop -> browser page + paste; no site key -> nothing to do;
+ * desktop -> browser page + paste; no site key -> explanatory text plus
+ * advanced manual token (null does NOT mean verification is off);
  * config unknown/failed -> manual token (never assume disabled).
  * Manual entry stays available under "advanced" in widget mode.
  */
@@ -445,11 +499,21 @@ private fun TurnstileSection(
             )
         }
         state.serverConfigStatus == ServerConfigStatus.LOADED && siteKey == null -> {
+            // No site key only means the deployer did not configure one
+            // for embedding; the server may still enforce Turnstile
+            // (only a local bypass accepts the placeholder submit).
+            // Keep manual token entry reachable for that case.
             Text(
-                t("turnstile_not_required"),
+                t("turnstile_no_site_key"),
                 style = MaterialTheme.typography.bodySmall,
                 color = AppTheme.colors.textDim
             )
+            TextButton(onClick = { showAdvanced = !showAdvanced }) {
+                Text(t("turnstile_advanced"))
+            }
+            if (showAdvanced) {
+                ManualTurnstileField(manualToken, onManualTokenChange, state.busy, onSubmit)
+            }
         }
         state.serverConfigStatus == ServerConfigStatus.LOADED &&
             siteKey != null && turnstileWidgetSupported -> {

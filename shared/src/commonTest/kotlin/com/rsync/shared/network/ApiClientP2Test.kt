@@ -177,7 +177,17 @@ class ApiClientP2Test {
         try {
             client.login("a@example.com", "pw", "turnstile", "dev_1", "pc")
             val error = assertFailsWith<ApiException> {
-                client.commit("vlt_1", CommitRequest("dev_1", emptyList()))
+                client.commit(
+                    "vlt_1",
+                    CommitRequest(
+                        "dev_1",
+                        listOf(
+                            com.rsync.shared.protocol.CommitMutation(
+                                op = "delete", fileId = "fil_1", baseRevision = 1
+                            )
+                        )
+                    )
+                )
             }
             assertEquals(401, error.status)
             assertEquals("unauthorized", error.code)
@@ -185,7 +195,17 @@ class ApiClientP2Test {
             assertEquals(1, fake.count("/auth/refresh"))
             assertEquals(1, fake.count("/commits"))
             // The caller's next attempt uses the fresh token and succeeds.
-            client.commit("vlt_1", CommitRequest("dev_1", emptyList()))
+            client.commit(
+                    "vlt_1",
+                    CommitRequest(
+                        "dev_1",
+                        listOf(
+                            com.rsync.shared.protocol.CommitMutation(
+                                op = "delete", fileId = "fil_1", baseRevision = 1
+                            )
+                        )
+                    )
+                )
             assertEquals(2, fake.count("/commits"))
         } finally {
             client.close()

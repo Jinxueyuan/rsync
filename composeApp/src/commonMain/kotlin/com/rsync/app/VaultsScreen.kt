@@ -358,6 +358,7 @@ private fun VaultCard(
     var advanced by remember(vault.id) { mutableStateOf(false) }
     var confirmDelete by remember(vault.id) { mutableStateOf(false) }
     var confirmPurge by remember(vault.id) { mutableStateOf(false) }
+    var confirmEmptyTrash by remember(vault.id) { mutableStateOf(false) }
     var showRecover by remember(vault.id) { mutableStateOf(false) }
     var recoveryInput by remember(vault.id) { mutableStateOf("") }
     var recoverNewPass by remember(vault.id) { mutableStateOf("") }
@@ -391,6 +392,20 @@ private fun VaultCard(
                 scope.launch { controller.purgeHistory(vault, "all_history", dryRun = false) }
             },
             onDismiss = { confirmPurge = false }
+        )
+    }
+
+    if (confirmEmptyTrash) {
+        ConfirmDialog(
+            title = t("trash_empty_confirm_title"),
+            message = t("trash_empty_confirm_message", vault.name),
+            confirmLabel = t("purge_deleted_only"),
+            dismissLabel = t("cancel"),
+            onConfirm = {
+                confirmEmptyTrash = false
+                scope.launch { controller.emptyTrash(vault.id) }
+            },
+            onDismiss = { confirmEmptyTrash = false }
         )
     }
 
@@ -687,11 +702,32 @@ private fun VaultCard(
                         Text(t("purge_history"), style = MaterialTheme.typography.labelMedium)
                     }
                 }
+                // Emptying the trash is irreversible: always confirm
+                // (this used to fire deleted_only purge on a bare tap).
                 TextButton(
-                    onClick = { scope.launch { controller.purgeHistory(vault, "deleted_only", dryRun = false) } },
+                    onClick = { confirmEmptyTrash = true },
                     enabled = !state.busy
                 ) {
-                    Text(t("purge_deleted_only"), style = MaterialTheme.typography.labelMedium, color = AppTheme.colors.textDim)
+                    Icon(Icons.Rounded.DeleteSweep, contentDescription = null, tint = AppTheme.colors.danger, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(AppTheme.spacing.xs))
+                    Text(t("purge_deleted_only"), style = MaterialTheme.typography.labelMedium, color = AppTheme.colors.danger)
+                }
+                if (state.trashStepUpRetryVaultId == vault.id) {
+                    Text(
+                        t("err_step_up_required"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AppTheme.colors.warn
+                    )
+                    TextButton(
+                        onClick = { scope.launch { controller.emptyTrash(vault.id) } },
+                        enabled = !state.busy
+                    ) {
+                        Text(
+                            t("trash_step_up_retry"),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = AppTheme.colors.accent
+                        )
+                    }
                 }
                 SectionHeader(title = t("key_section"))
                 Text(

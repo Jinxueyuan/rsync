@@ -17,7 +17,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.longOrNull
 
 /**
  * True when the server does not implement PUT key-envelope rotation
@@ -30,12 +34,50 @@ import kotlinx.serialization.json.JsonObject
  */
 fun ApiException.isKeyEnvelopeRotationUnsupported(): Boolean = status == 404 || status == 405
 
+/**
+ * Sanitized, typed view of the server error `details` object.
+ *
+ * The raw JSON is never retained: every field is validated against the
+ * protocol shape (lower-case SHA-256 hex hashes, well-formed ids,
+ * non-negative numbers) and anything else is dropped, so a compromised
+ * or misconfigured server cannot smuggle arbitrary text into UI/logs
+ * through details. Shapes per protocol §1.4:
+ * - `missing_blobs`: [missingBlobs] — hashes to re-upload, then retry.
+ * - `path_conflict`: [pathHash] + [conflictingFileId].
+ * - `quota_exceeded`: [quotaBytes] + [usedBytes].
+ * - `rate_limited`: [retryAfterSeconds] (also from `Retry-After`).
+ * - `stale_revision`: [currentRevision] + [currentCursor].
+ */
+data class ApiErrorDetails(
+    val missingBlobs: List<String> = emptyList(),
+    val pathHash: String? = null,
+    val conflictingFileId: String? = null,
+    val quotaBytes: Long? = null,
+    val usedBytes: Long? = null,
+    val retryAfterSeconds: Long? = null,
+    val currentRevision: Long? = null,
+    val currentCursor: Long? = null
+) {
+    val isEmpty: Boolean
+        get() = missingBlobs.isEmpty() && pathHash == null &&
+            conflictingFileId == null && quotaBytes == null &&
+            usedBytes == null && retryAfterSeconds == null &&
+            currentRevision == null && currentCursor == null
+}
+
 class ApiException(
     val status: Int,
     val code: String,
     override val message: String,
-    val details: JsonObject? = null
-) : Exception("$code ($status): $message")
+    /** Typed/sanitized details, or null when the server sent none usable. */
+    val details: ApiErrorDetails? = null
+) : Exception("$code ($status): $message") {
+    /** True for the terminal `410 vault_deleted` (stop syncing that vault). */
+    val isVaultDeleted: Boolean get() = code == "vault_deleted"
+
+    /** True when the session is gone for good and login state must clear. */
+    val isSessionRevoked: Boolean get() = code == "session_revoked"
+}
 
 data class StoredTokens(
     val accessToken: String?,
@@ -470,13 +512,14 @@ private suspend fun HttpResponse.discardBody() {
 /**
  * Maps a server error to a client-side (code, message) pair.
  *
- * The server's free-text `message` and `details` are never echoed into
- * [ApiException]: they are untrusted input (a compromised/misconfigured
- * server or MITM on a loopback dev setup could reflect tokens, paths or
- * markup into UI/logs, and `details` carries path_hashes/blob hashes).
+ * The server's free-text `message` is never echoed into [ApiException]:
+ * it is untrusted input (a compromised/misconfigured server or MITM on a
+ * loopback dev setup could reflect tokens, paths or markup into UI/logs).
  * Only a sanitized machine-readable code survives, with a fixed local
- * message per known code and a generic one otherwise. Callers branch on
- * [ApiException.code]/status, never on message text.
+ * message per known code and a generic one otherwise. The structured
+ * `details` survive only as validated [ApiErrorDetails] (see
+ * [parseErrorDetails]). Callers branch on [ApiException.code]/status and
+ * details, never on message text.
  */
 internal fun mapServerError(status: Int, rawCode: String?): Pair<String, String> {
     val code = rawCode?.takeIf { it.length in 1..64 && it.all { c -> c.isLetterOrDigit() || c == '_' || c == '-' } }
@@ -486,11 +529,18 @@ internal fun mapServerError(status: Int, rawCode: String?): Pair<String, String>
         "unauthorized" -> "登录已过期，请重新登录"
         "session_revoked" -> "会话已被撤销，请重新登录"
         "forbidden" -> "没有权限执行此操作"
+        "email_not_verified" -> "邮箱尚未验证，请查收验证邮件"
+        "account_disabled" -> "账号已被禁用"
+        "step_up_required" -> "需要重新确认登录状态后重试"
         "not_found" -> "请求的资源不存在"
         "conflict" -> "与服务器状态冲突"
+        "email_conflict" -> "该邮箱已注册"
+        "name_conflict" -> "同名空间已存在"
         "stale_revision" -> "文件已被其他设备更新"
         "path_conflict" -> "路径已被其他文件占用"
         "missing_blobs" -> "服务器缺少引用的密文块"
+        "cursor_expired" -> "同步游标已过期，需要全量重同步"
+        "vault_deleted" -> "该空间已被删除"
         "quota_exceeded" -> "存储配额不足"
         "rate_limited" -> "请求过于频繁，请稍后再试"
         "internal_error", "internal" -> "服务器内部错误"
@@ -500,6 +550,7 @@ internal fun mapServerError(status: Int, rawCode: String?): Pair<String, String>
             403 -> "没有权限执行此操作"
             404 -> "请求的资源不存在"
             409 -> "与服务器状态冲突"
+            410 -> "请求的资源已删除"
             413 -> "请求或存储配额超限"
             429 -> "请求过于频繁，请稍后再试"
             in 500..599 -> "服务器内部错误"
@@ -508,6 +559,57 @@ internal fun mapServerError(status: Int, rawCode: String?): Pair<String, String>
     }
     return code to "$message (HTTP $status)"
 }
+
+/**
+ * Validates raw error `details` into [ApiErrorDetails], or null when
+ * nothing usable survives. [retryAfterHeader] is the raw `Retry-After`
+ * header value (delta-seconds form; the protocol mandates seconds and
+ * strict compliance) and wins over `details.retry_after` when both are
+ * present. Values are clamped so a bogus server cannot make the client
+ * wait forever or allocate unbounded lists: the error body is already
+ * capped at 64 KiB, and the missing list is additionally capped.
+ */
+internal fun parseErrorDetails(
+    raw: JsonObject?,
+    retryAfterHeader: String? = null
+): ApiErrorDetails? {
+    fun nonNegativeLong(key: String): Long? {
+        val primitive = raw?.get(key) as? JsonPrimitive ?: return null
+        if (primitive.isString) return null
+        return primitive.longOrNull?.takeIf { it >= 0 }
+    }
+    val missing = (raw?.get("missing") as? JsonArray)
+        ?.mapNotNull { element ->
+            (element as? JsonPrimitive)?.contentOrNull?.takeIf { isSha256Hex(it) }
+        }
+        ?.distinct()
+        ?.take(MAX_MISSING_BLOBS_DETAILS)
+        ?: emptyList()
+    val pathHash = (raw?.get("path_hash") as? JsonPrimitive)?.contentOrNull
+        ?.takeIf { isSha256Hex(it) }
+    val conflictingFileId = (raw?.get("conflicting_file_id") as? JsonPrimitive)
+        ?.contentOrNull?.takeIf { isValidId(it) }
+    val retryAfter = retryAfterHeader?.trim()?.toLongOrNull()
+        ?.takeIf { it >= 0 }
+        ?: nonNegativeLong("retry_after")
+    val details = ApiErrorDetails(
+        missingBlobs = missing,
+        pathHash = pathHash,
+        conflictingFileId = conflictingFileId,
+        quotaBytes = nonNegativeLong("quota_bytes"),
+        usedBytes = nonNegativeLong("used_bytes"),
+        retryAfterSeconds = retryAfter?.coerceAtMost(MAX_RETRY_AFTER_SECONDS),
+        currentRevision = nonNegativeLong("current_revision"),
+        currentCursor = nonNegativeLong("current_cursor")
+    )
+    return details.takeUnless { it.isEmpty }
+}
+
+/** Cap on retained `details.missing` hashes (body cap bounds it anyway). */
+internal const val MAX_MISSING_BLOBS_DETAILS = 4096
+
+/** Upper bound accepted for a server-claimed `Retry-After` (seconds). */
+internal const val MAX_RETRY_AFTER_SECONDS = 86_400L
 
 private suspend fun HttpResponse.toError(): ApiException {
     val text = try {
@@ -519,8 +621,11 @@ private suspend fun HttpResponse.toError(): ApiException {
         null
     }
     val (code, message) = mapServerError(status.value, parsed?.code)
-    // details intentionally dropped (see mapServerError).
-    return ApiException(status.value, code, message, details = null)
+    val details = parseErrorDetails(
+        parsed?.details,
+        retryAfterHeader = headers[HttpHeaders.RetryAfter]
+    )
+    return ApiException(status.value, code, message, details = details)
 }
 
 /** Like [toError], but a 401 here means bad credentials, not expiry. */
@@ -548,6 +653,25 @@ class ApiClient(
     var tokens: StoredTokens = StoredTokens(null, null, null)
         private set
     var onTokensChanged: ((StoredTokens) -> Unit)? = null
+
+    /**
+     * Invoked (after tokens are already cleared) when any authenticated
+     * REST call or a refresh reports `session_revoked`. The controller
+     * uses it to tear down engines and return to the login screen; the
+     * WS path has its own callback, this covers the REST path, which
+     * previously only surfaced a generic error banner while engines kept
+     * retrying with a dead session. Not invoked for login/register
+     * failures (bad credentials are `unauthorized`, and no session was
+     * established by that call).
+     */
+    var onSessionRevoked: (() -> Unit)? = null
+
+    /**
+     * Invoked with the vault id when an authenticated REST call reports
+     * the terminal `410 vault_deleted`. The controller stops that
+     * vault's engine and marks it deleted; sync must not retry it.
+     */
+    var onVaultDeleted: ((String) -> Unit)? = null
     private val refreshMutex = Mutex()
 
     /**
@@ -559,13 +683,32 @@ class ApiClient(
     @Volatile
     private var accessExpiresAtMillis: Long? = null
 
+    /**
+     * When the current access token was issued (epoch millis, local
+     * clock at login/register/refresh), for step-up age checks:
+     * `history/purge` requires token age <= 600s (protocol §1.4).
+     * In-memory only; unknown (null) after a restart, in which case
+     * step-up operations refresh first instead of guessing.
+     */
+    @Volatile
+    private var accessIssuedAtMillis: Long? = null
+
     private fun noteAccessExpiry(expiresInSeconds: Long) {
         // Clamp untrusted server values: a bogus huge lifetime must not
         // disable proactive refresh forever, a non-positive one means
         // "already expired" and triggers refresh on the next request.
         val clamped = expiresInSeconds.coerceIn(0, MAX_ACCESS_LIFETIME_SECONDS)
-        accessExpiresAtMillis = clock() + clamped * 1000
+        val now = clock()
+        accessIssuedAtMillis = now
+        accessExpiresAtMillis = now + clamped * 1000
     }
+
+    /**
+     * Age of the current access token in millis, or null when unknown
+     * (restored tokens). Exposed for step-up gating and tests.
+     */
+    fun accessTokenAgeMillis(): Long? =
+        accessIssuedAtMillis?.let { (clock() - it).coerceAtLeast(0) }
 
     /**
      * Loads persisted tokens only if they were issued by this client's
@@ -584,11 +727,13 @@ class ApiClient(
         this.tokens = tokens.copy(origin = if (hasTokens) origin else null)
         // Expiry of restored tokens is unknown; rely on the 401 path.
         accessExpiresAtMillis = null
+        accessIssuedAtMillis = null
     }
 
     fun clearTokens() {
         tokens = StoredTokens(null, null, null)
         accessExpiresAtMillis = null
+        accessIssuedAtMillis = null
         onTokensChanged?.invoke(tokens)
     }
 
@@ -659,7 +804,40 @@ class ApiClient(
      * Other POSTs (create vault, commit, restore, purge) refresh the
      * token so the caller's next attempt succeeds, then surface the 401
      * instead of silently replaying a mutation.
+     *
+     * Step-up (403 `step_up_required`, token age > 600s on
+     * `history/purge`): refresh once and retry once, per protocol.
+     * Terminal errors (`session_revoked`, `vault_deleted`) clear/notify
+     * via [noteTerminalError] on every path.
      */
+    /**
+     * Terminal-error bookkeeping shared by every authenticated REST
+     * call: `session_revoked` clears the login state and notifies
+     * [onSessionRevoked]; `vault_deleted` notifies [onVaultDeleted]
+     * with the vault id parsed from [path]. Returns [err] for throwing.
+     * Callbacks fire outside any lock and must not call back into this
+     * client synchronously (the controller hops to its own scope).
+     */
+    private fun noteTerminalError(path: String, err: ApiException): ApiException {
+        when {
+            err.isSessionRevoked -> {
+                clearTokens()
+                onSessionRevoked?.invoke()
+            }
+            err.isVaultDeleted -> {
+                vaultIdFromPath(path)?.let { onVaultDeleted?.invoke(it) }
+            }
+        }
+        return err
+    }
+
+    /** `/vaults/{id}/...` -> id (validated), else null. */
+    private fun vaultIdFromPath(path: String): String? {
+        val segments = path.trim('/').split('/')
+        if (segments.size < 2 || segments[0] != "vaults") return null
+        return segments[1].takeIf { isValidId(it) }
+    }
+
     private suspend fun authorize(
         method: HttpMethod,
         path: String,
@@ -684,10 +862,28 @@ class ApiClient(
                 }
                 resp = send(method, path, body, contentType, tokens.accessToken, rawBytes)
             } else {
-                throw err
+                // session_revoked (or any other 401): login state is
+                // gone; clear it and let the controller tear down.
+                throw noteTerminalError(path, err)
             }
         }
-        if (!resp.status.isSuccess()) throw resp.toError()
+        if (resp.status.value == 403) {
+            // Peek at the error without consuming a success body: only
+            // step_up_required is recoverable here. The server rejects
+            // it in the auth layer before the handler runs (token age
+            // > 600s on history/purge), and the protocol prescribes
+            // "refresh, then retry" — so replaying even a POST is safe
+            // and required. Exactly one refresh+retry; a second
+            // step_up_required surfaces to the caller for re-login
+            // guidance instead of looping.
+            val err = resp.toError()
+            if (err.code != "step_up_required") throw noteTerminalError(path, err)
+            refreshAccessToken(tokens.accessToken)
+            resp = send(method, path, body, contentType, tokens.accessToken, rawBytes)
+            if (!resp.status.isSuccess()) throw noteTerminalError(path, resp.toError())
+            return resp
+        }
+        if (!resp.status.isSuccess()) throw noteTerminalError(path, resp.toError())
         return resp
     }
 
@@ -766,7 +962,16 @@ class ApiClient(
         )
         if (!resp.status.isSuccess()) {
             val err = resp.toError()
-            if (err.status == 401) clearTokens()
+            if (err.status == 401) {
+                // Refresh token expired/revoked/replayed: the session
+                // is gone. Clear login state and notify so engines
+                // stop instead of retrying with dead credentials.
+                // (409 conflict — a concurrent rotation won — keeps
+                // tokens: the newest token may still arrive via the
+                // single-flight path.)
+                clearTokens()
+                onSessionRevoked?.invoke()
+            }
             throw err
         }
         val refreshed: RefreshResponse = decode(resp)
@@ -853,6 +1058,38 @@ class ApiClient(
         return auth
     }
 
+    /**
+     * `POST /auth/resend-verification` — unauthenticated, no Turnstile.
+     * The server always answers `200 {"status":"ok"}` (subject to IP /
+     * per-email rate limits) so account existence is not leaked; callers
+     * must word the outcome conditionally. Never sends stored tokens.
+     */
+    suspend fun resendVerificationEmail(email: String) {
+        val resp = send(
+            HttpMethod.Post, "/auth/resend-verification",
+            apiJson.encodeToString(ResendVerificationRequest(email)),
+            ContentType.Application.Json, accessToken = null
+        )
+        if (!resp.status.isSuccess()) throw resp.toAuthError()
+        resp.discardBody()
+    }
+
+    /**
+     * `POST /auth/forgot-password` — unauthenticated, Turnstile-gated like
+     * login. Always `200 {"status":"ok"}` on success paths; the reset link
+     * changes only the login password, not the E2EE master passphrase.
+     * Never sends stored tokens.
+     */
+    suspend fun forgotPassword(email: String, turnstileToken: String) {
+        val resp = send(
+            HttpMethod.Post, "/auth/forgot-password",
+            apiJson.encodeToString(ForgotPasswordRequest(email, turnstileToken)),
+            ContentType.Application.Json, accessToken = null
+        )
+        if (!resp.status.isSuccess()) throw resp.toAuthError()
+        resp.discardBody()
+    }
+
     suspend fun logout() {
         // Never send the refresh token to a mismatched origin, even to log out.
         try {
@@ -898,6 +1135,15 @@ class ApiClient(
     }
 
     suspend fun createVault(request: CreateVaultRequest): VaultDto {
+        // Null retention/maxVersions are omitted from the JSON so the
+        // deployer's defaults apply; explicit values must be in the
+        // server ranges or the server answers 400.
+        request.retentionDays?.let {
+            require(it in 1..3650) { "retentionDays must be between 1 and 3650" }
+        }
+        request.maxVersions?.let {
+            require(it in 1..1000) { "maxVersions must be between 1 and 1000" }
+        }
         val resp = authorize(
             HttpMethod.Post, "/vaults",
             apiJson.encodeToString(request), ContentType.Application.Json
@@ -1042,7 +1288,10 @@ class ApiClient(
     }
 
     suspend fun commit(vaultId: String, request: CommitRequest): CommitResponse {
+        // Protocol: mutations 1..50, chunks per mutation <= 65536.
+        require(request.mutations.size in 1..50) { "mutations must contain 1..50 items" }
         for (mutation in request.mutations) {
+            require((mutation.chunks?.size ?: 0) <= 65_536) { "chunks per mutation must be <= 65536" }
             requireValidId("fileId", mutation.fileId)
             mutation.pathHash?.let { requireSha256Hex("pathHash", it) }
             mutation.chunks?.forEach { requireSha256Hex("chunk hash", it) }
@@ -1056,7 +1305,8 @@ class ApiClient(
 
     suspend fun changes(vaultId: String, afterCursor: Long, limit: Int = 100): ChangesResponse {
         require(afterCursor >= 0) { "afterCursor must be >= 0" }
-        require(limit in 1..1000) { "limit out of range" }
+        // Protocol: limit 1..200 (default 100); the server 400s outside.
+        require(limit in 1..200) { "limit must be between 1 and 200" }
         val resp = authorize(
             HttpMethod.Get,
             "/vaults/${idSegment("vaultId", vaultId)}/changes?after_cursor=$afterCursor&limit=$limit"
@@ -1065,7 +1315,8 @@ class ApiClient(
     }
 
     suspend fun versions(vaultId: String, fileId: String, beforeRevision: Long? = null, limit: Int = 20): VersionsResponse {
-        require(limit in 1..1000) { "limit out of range" }
+        // Protocol: limit 1..100 (default 20); the server 400s outside.
+        require(limit in 1..100) { "limit must be between 1 and 100" }
         require(beforeRevision == null || beforeRevision >= 0) { "beforeRevision must be >= 0" }
         val query = buildString {
             append("/vaults/${idSegment("vaultId", vaultId)}/files/${idSegment("fileId", fileId)}/versions?limit=$limit")
@@ -1079,17 +1330,45 @@ class ApiClient(
         return versions
     }
 
-    suspend fun deleted(vaultId: String, beforeDeletedAt: Long? = null, limit: Int = 50): DeletedResponse {
-        require(limit in 1..1000) { "limit out of range" }
+    /**
+     * Recycle-bin page, ordered `deleted_at DESC, file_id DESC`
+     * (protocol: limit 1..100, default 50). Pagination uses the
+     * composite cursor: pass the last item's `deletedAt` as
+     * [beforeDeletedAt] AND its `fileId` as [beforeFileId]; using the
+     * timestamp alone would skip items deleted in the same millisecond.
+     * [beforeFileId] without [beforeDeletedAt] is meaningless and
+     * rejected locally instead of silently paging from the top.
+     */
+    suspend fun deleted(
+        vaultId: String,
+        beforeDeletedAt: Long? = null,
+        beforeFileId: String? = null,
+        limit: Int = 50
+    ): DeletedResponse {
+        require(limit in 1..100) { "limit out of range" }
         require(beforeDeletedAt == null || beforeDeletedAt >= 0) { "beforeDeletedAt must be >= 0" }
+        require((beforeDeletedAt == null) == (beforeFileId == null)) {
+            "beforeDeletedAt and beforeFileId form a composite cursor; pass both or neither"
+        }
         val query = buildString {
             append("/vaults/${idSegment("vaultId", vaultId)}/deleted?limit=$limit")
-            if (beforeDeletedAt != null) append("&before_deleted_at=$beforeDeletedAt")
+            if (beforeDeletedAt != null && beforeFileId != null) {
+                append("&before_deleted_at=$beforeDeletedAt")
+                append("&before_file_id=${encodePathSegment(requireValidId("beforeFileId", beforeFileId))}")
+            }
         }
         val resp = authorize(HttpMethod.Get, query)
         return decode(resp)
     }
 
+    /**
+     * Restores a version. On 409 `path_conflict` the exception details
+     * carry `pathHash`/`conflictingFileId`: the caller decrypts the
+     * target path locally, picks a renamed path, re-encrypts it and
+     * retries with `overrideEncryptedPath`/`overridePathHash` set as a
+     * pair (protocol §5.3). 409 `stale_revision` details carry the
+     * current revision/cursor for a refetch-and-retry.
+     */
     suspend fun restore(vaultId: String, fileId: String, request: RestoreRequest): RestoreResponse {
         requireValidId("targetVersionId", request.targetVersionId)
         request.overridePathHash?.let { requireSha256Hex("overridePathHash", it) }
@@ -1101,9 +1380,35 @@ class ApiClient(
         return decode(resp)
     }
 
+    /**
+     * `POST /vaults/{id}/history/purge` — step-up gated: the server
+     * requires an access token issued <= 600s ago and answers
+     * 403 `step_up_required` otherwise (protocol: refresh, then retry).
+     * When the token age is unknown (restored session) or close to the
+     * window, refresh *before* sending so the common case never eats
+     * the 403; [authorize] still refreshes+retries once if the server
+     * disagrees (clock skew). If refresh is impossible the
+     * `step_up_required`/`session_revoked` error surfaces for the
+     * controller to guide the user to re-login.
+     */
     suspend fun purge(vaultId: String, request: PurgeRequest): PurgeResponse {
         request.fileId?.let { requireValidId("fileId", it) }
         request.versionIds?.forEach { requireValidId("versionId", it) }
+        val age = accessTokenAgeMillis()
+        if (tokens.refreshToken != null &&
+            (age == null || age >= STEP_UP_REFRESH_AGE_MILLIS)
+        ) {
+            try {
+                refreshAccessToken(tokens.accessToken)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ApiException) {
+                if (e.isSessionRevoked || e.status == 401) throw e
+                // Transient refresh failure: fall through and let the
+                // purge attempt (and authorize's step-up retry) decide;
+                // the current token may still be inside the window.
+            }
+        }
         val resp = authorize(
             HttpMethod.Post, "/vaults/${idSegment("vaultId", vaultId)}/history/purge",
             apiJson.encodeToString(request), ContentType.Application.Json
@@ -1123,6 +1428,15 @@ class ApiClient(
     companion object {
         /** Refresh this long before the access token actually expires. */
         const val REFRESH_SKEW_MILLIS = 60_000L
+
+        /** Server step-up window for `history/purge`: token age <= 600s. */
+        const val STEP_UP_MAX_TOKEN_AGE_MILLIS = 600_000L
+
+        /**
+         * Refresh ahead of a step-up operation once the token is this
+         * old, leaving margin for clock skew and the request itself.
+         */
+        const val STEP_UP_REFRESH_AGE_MILLIS = STEP_UP_MAX_TOKEN_AGE_MILLIS - 60_000L
 
         /** Upper bound accepted for a server-claimed access-token lifetime. */
         const val MAX_ACCESS_LIFETIME_SECONDS = 24 * 60 * 60L

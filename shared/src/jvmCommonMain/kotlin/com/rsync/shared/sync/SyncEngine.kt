@@ -5,6 +5,7 @@ import com.rsync.shared.crypto.EncryptedMetaPlain
 import com.rsync.shared.db.ChunkRef
 import com.rsync.shared.db.LocalSyncState
 import com.rsync.shared.db.SyncDatabase
+import com.rsync.shared.db.VaultCursor
 import com.rsync.shared.db.decodeChunks
 import com.rsync.shared.db.encodeChunks
 import com.rsync.shared.network.ApiClient
@@ -68,9 +69,11 @@ internal fun validateDownloadMeta(change: ChangeItem, meta: EncryptedMetaPlain) 
     if (meta.plainSizeBytes < 0) {
         throw IllegalStateException("negative plainSizeBytes ${meta.plainSizeBytes} for ${change.fileId}")
     }
-    if (change.chunks.size != meta.chunkPlainHashes.size) {
+    val chunks = change.chunks
+        ?: throw IllegalStateException("purged snapshot (null chunks) for ${change.fileId}")
+    if (chunks.size != meta.chunkPlainHashes.size) {
         throw IllegalStateException(
-            "chunk count ${change.chunks.size} != chunkPlainHashes ${meta.chunkPlainHashes.size} " +
+            "chunk count ${chunks.size} != chunkPlainHashes ${meta.chunkPlainHashes.size} " +
                 "for ${change.fileId}"
         )
     }
@@ -79,9 +82,9 @@ internal fun validateDownloadMeta(change: ChangeItem, meta: EncryptedMetaPlain) 
     } else {
         ((meta.plainSizeBytes + E2eeEngine.CHUNK_SIZE - 1) / E2eeEngine.CHUNK_SIZE).toInt()
     }
-    if (change.chunks.size != expectedChunks) {
+    if (chunks.size != expectedChunks) {
         throw IllegalStateException(
-            "chunk count ${change.chunks.size} != expected $expectedChunks " +
+            "chunk count ${chunks.size} != expected $expectedChunks " +
                 "for plainSizeBytes=${meta.plainSizeBytes} file=${change.fileId}"
         )
     }
@@ -90,7 +93,7 @@ internal fun validateDownloadMeta(change: ChangeItem, meta: EncryptedMetaPlain) 
             throw IllegalStateException("missing/invalid chunk plaintext hash at index $index for ${change.fileId}")
         }
     }
-    for ((index, hash) in change.chunks.withIndex()) {
+    for ((index, hash) in chunks.withIndex()) {
         if (!isSha256Hex(hash)) {
             throw IllegalStateException("missing/invalid chunk ciphertext hash at index $index for ${change.fileId}")
         }
@@ -105,6 +108,52 @@ internal fun expectedChunkPlainSize(plainSizeBytes: Long, index: Int): Int {
     val remaining = plainSizeBytes - index.toLong() * E2eeEngine.CHUNK_SIZE
     return remaining.coerceIn(0L, E2eeEngine.CHUNK_SIZE.toLong()).toInt()
 }
+
+/**
+ * Server hard limit for the `encrypted_meta` field (protocol section
+ * 1.4): 65,536 chars. The meta plaintext JSON carries one 64-char hex
+ * hash per 2 MiB chunk, so this caps a single file at ~731 chunks
+ * (~1.43 GiB) no matter what the chunk-reference limit (65,536 per
+ * mutation) would otherwise allow. Files past the cap can never
+ * commit; they must be rejected locally before hashing/uploading
+ * chunks for a commit the server is guaranteed to refuse.
+ */
+internal const val MAX_ENCRYPTED_META_CHARS = 65_536
+
+/** Number of 2 MiB chunks a file of [plainSizeBytes] splits into. */
+internal fun chunkCountForSize(plainSizeBytes: Long): Long =
+    if (plainSizeBytes <= 0L) {
+        0L
+    } else {
+        (plainSizeBytes + E2eeEngine.CHUNK_SIZE - 1L) / E2eeEngine.CHUNK_SIZE
+    }
+
+/**
+ * Exact length (chars) of the wire `encrypted_meta` for a meta with
+ * [chunkCount] chunk hashes: plaintext JSON
+ * `{"client_mtime_ms":<digits>,"plain_size_bytes":<digits>,"chunk_plain_hashes":["<64 hex>",...]}`
+ * (64 chars of template + 67 chars per hash including quotes/comma),
+ * wrapped in the 41-byte AEAD envelope (version + nonce + tag) and
+ * base64url-encoded without padding.
+ */
+internal fun encryptedMetaChars(
+    chunkCount: Long,
+    clientMtimeMs: Long,
+    plainSizeBytes: Long
+): Long {
+    val templateChars = 64L
+    val digits = clientMtimeMs.toString().length + plainSizeBytes.toString().length
+    val hashChars = if (chunkCount <= 0L) 0L else chunkCount * 67L - 1L
+    val plainBytes = templateChars + digits + hashChars
+    val envelopeBytes = plainBytes + CHUNK_WIRE_OVERHEAD_BYTES
+    val padding = (3L - envelopeBytes % 3L) % 3L
+    return (envelopeBytes + 2L) / 3L * 4L - padding
+}
+
+/** True when a file of [plainSizeBytes] can never commit under the meta cap. */
+internal fun exceedsEncryptedMetaLimit(plainSizeBytes: Long, clientMtimeMs: Long): Boolean =
+    encryptedMetaChars(chunkCountForSize(plainSizeBytes), clientMtimeMs, plainSizeBytes) >
+        MAX_ENCRYPTED_META_CHARS
 
 /** A tracked file that vanished from disk (rename/delete candidate). */
 internal data class DisappearedFile(
@@ -343,7 +392,9 @@ class SyncEngine(
     private val db: SyncDatabase,
     vaultKey: ByteArray,
     private val onEvent: (String) -> Unit = {},
-    private val onSessionRevoked: () -> Unit = {}
+    private val onSessionRevoked: () -> Unit = {},
+    /** Terminal `410 vault_deleted`: engine stops itself, controller updates state. */
+    private val onVaultDeleted: () -> Unit = {}
 ) {
     private val dao = db.syncDao()
     private val subkeys = E2eeEngine.deriveSubkeys(vaultKey)
@@ -411,6 +462,127 @@ class SyncEngine(
     internal val skippedChanges: MutableList<String> =
         Collections.synchronizedList(mutableListOf())
 
+    // Terminal / backoff state (protocol §1.4):
+    // - vaultDeleted: 410 vault_deleted is final; the engine stops and
+    //   never retries this vault (local files are left untouched).
+    // - sessionRevokedNotified: REST session_revoked is forwarded to
+    //   the controller once (ApiClient also clears tokens + notifies).
+    // - uploadPausedUntilMs / apiPausedUntilMs: 413 quota_exceeded
+    //   pauses uploads (pulls/deletes continue), 429 rate_limited
+    //   pauses all API work for Retry-After. A one-shot resume scan is
+    //   scheduled so paused uploads retry without waiting for the next
+    //   watcher event.
+    @Volatile
+    private var vaultDeleted = false
+    private val sessionRevokedNotified = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val vaultDeletedNotified = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile
+    private var uploadPausedUntilMs = 0L
+    @Volatile
+    private var apiPausedUntilMs = 0L
+    private val resumeScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** True once the server reported this vault deleted (terminal). */
+    internal val isVaultDeleted: Boolean get() = vaultDeleted
+
+    private fun uploadsPaused(): Boolean =
+        nowMillis() < maxOf(uploadPausedUntilMs, apiPausedUntilMs)
+
+    private fun apiPaused(): Boolean = nowMillis() < apiPausedUntilMs
+
+    /**
+     * Central protocol-error bookkeeping. Returns true when the error
+     * is terminal for this engine (vault deleted / session revoked) and
+     * the caller must stop the current batch/pull instead of retrying.
+     * 413/429 set the pause windows (and schedule a resume scan) but
+     * are not terminal. Safe to call repeatedly and from any thread.
+     */
+    private fun noteApiError(e: Exception): Boolean {
+        if (e !is ApiException) return vaultDeleted
+        return when {
+            e.isVaultDeleted -> {
+                vaultDeleted = true
+                if (vaultDeletedNotified.compareAndSet(false, true)) {
+                    onEvent("vault_deleted:$vaultId")
+                    try {
+                        onVaultDeleted()
+                    } finally {
+                        // Stop watcher/WS/periodic pull and wipe subkeys.
+                        // If we are inside the engine scope this cancels
+                        // the current coroutine at its next suspension;
+                        // callers check the return value and unwind.
+                        stop()
+                    }
+                }
+                true
+            }
+            e.isSessionRevoked || (e.status == 401 && e.code != "unauthorized") -> {
+                if (sessionRevokedNotified.compareAndSet(false, true)) {
+                    onEvent("session_revoked:$vaultId")
+                    onSessionRevoked()
+                }
+                true
+            }
+            e.code == "quota_exceeded" || e.status == 413 -> {
+                // Pause uploads; the 120s reservation double-count
+                // window can false-positive, so retry after it. Real
+                // quota exhaustion re-pauses on the next attempt
+                // instead of hot-looping, and the user is prompted to
+                // clean history via the event/controller state.
+                val used = e.details?.usedBytes
+                val quota = e.details?.quotaBytes
+                uploadPausedUntilMs = maxOf(
+                    uploadPausedUntilMs, nowMillis() + QUOTA_PAUSE_MS
+                )
+                onEvent("quota_exceeded:used=${used ?: -1}:quota=${quota ?: -1}")
+                scheduleResumeScan()
+                false
+            }
+            e.code == "rate_limited" || e.status == 429 -> {
+                // Strictly honour Retry-After (details/header); fall
+                // back to a minute when the server sent neither.
+                val waitSeconds = e.details?.retryAfterSeconds
+                    ?.coerceIn(1, MAX_RATE_LIMIT_WAIT_SECONDS)
+                    ?: DEFAULT_RATE_LIMIT_WAIT_SECONDS
+                apiPausedUntilMs = maxOf(
+                    apiPausedUntilMs, nowMillis() + waitSeconds * 1000
+                )
+                onEvent("rate_limited:retry_after=$waitSeconds")
+                scheduleResumeScan()
+                false
+            }
+            else -> vaultDeleted
+        }
+    }
+
+    /**
+     * One-shot delayed rescan after a quota/rate-limit pause so paused
+     * uploads retry on their own. Coalesced; a no-op once stopped or
+     * terminal. The scan itself re-checks the pause windows.
+     */
+    private fun scheduleResumeScan() {
+        if (vaultDeleted || lifecycle == Lifecycle.STOPPED) return
+        if (!resumeScheduled.compareAndSet(false, true)) return
+        scope.launch {
+            try {
+                while (isActive && !vaultDeleted) {
+                    val waitMs = maxOf(uploadPausedUntilMs, apiPausedUntilMs) - nowMillis()
+                    if (waitMs <= 0) break
+                    delay(waitMs.coerceAtMost(RESUME_POLL_MAX_MS))
+                }
+                if (isActive && !vaultDeleted && initialSyncDone) {
+                    syncMutex.withLock {
+                        if (!vaultDeleted && !uploadsPaused()) scanLocalInternal()
+                    }
+                }
+            } catch (_: CancellationException) {
+                // Engine stopped while waiting out the pause.
+            } finally {
+                resumeScheduled.set(false)
+            }
+        }
+    }
+
     /**
      * Sentinel proving this root directory is the folder previously synced for
      * this vault. Lives under .rsync-state/ (already skipped by scan/watcher).
@@ -472,11 +644,15 @@ class SyncEngine(
                 // A failed initial pull (offline, transient 5xx, one
                 // poison change still in its retry budget) must not
                 // prevent the watcher/WS/periodic pull from starting;
-                // they retry and converge.
-                onEvent("pull_failed:${e.message}")
+                // they retry and converge. Terminal errors
+                // (vault_deleted / session_revoked) are the exception:
+                // noteApiError stops the engine / notifies the
+                // controller, and the scan below is skipped.
+                if (!noteApiError(e)) onEvent("pull_failed:${e.message}")
             }
-            scanLocalInternal()
+            if (!vaultDeleted) scanLocalInternal()
         }
+        if (vaultDeleted) return
         initialSyncDone = true
         val buffered = synchronized(startupBuffer) {
             val copy = startupBuffer.toSet()
@@ -492,6 +668,9 @@ class SyncEngine(
             lastCursor = { dao.cursorFor(vaultId)?.lastCursor ?: 0L },
             onCursorAdvanced = { requestPull() },
             onSessionRevoked = onSessionRevoked,
+            onVaultDeleted = {
+                noteApiError(ApiException(410, "vault_deleted", "vault deleted"))
+            },
             onStatus = { status ->
                 wsHealthy = status == "synced"
                 onEvent("ws:$status")
@@ -527,13 +706,21 @@ class SyncEngine(
     private fun startPullConsumer() {
         scope.launch {
             for (ignored in pullRequests) {
+                if (vaultDeleted) break
+                // Rate-limit pause: wait out Retry-After before pulling
+                // again instead of hammering a throttled server. The
+                // conflated channel keeps at most one queued pull.
+                while (apiPaused() && !vaultDeleted) {
+                    delay((apiPausedUntilMs - nowMillis()).coerceIn(1, RESUME_POLL_MAX_MS))
+                }
+                if (vaultDeleted) break
                 syncMutex.withLock {
                     try {
                         pullChangesInternal(forceFileId = null)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        onEvent("pull_failed:${e.message}")
+                        if (!noteApiError(e)) onEvent("pull_failed:${e.message}")
                     }
                 }
             }
@@ -561,13 +748,13 @@ class SyncEngine(
      * after the batch; correctness does not depend on which runs.
      */
     private suspend fun servicePendingPull() {
-        if (!pullPending || pullDepth > 0) return
+        if (!pullPending || pullDepth > 0 || vaultDeleted || apiPaused()) return
         try {
             pullChangesInternal(forceFileId = null)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            onEvent("pull_failed:${e.message}")
+            if (!noteApiError(e)) onEvent("pull_failed:${e.message}")
         }
     }
 
@@ -718,12 +905,16 @@ class SyncEngine(
         val victims = dao.stateSummariesForVault(vaultId)
             .filter { !it.isDeleted && it.path.startsWith(prefix) }
         for (victim in victims) {
+            if (vaultDeleted || apiPaused()) return
             servicePendingPull()
             // A pull serviced above may have recreated this file.
             if (fileFor(victim.path).isFile) continue
             try {
                 handleLocalDeleteInternal(victim.path)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                if (noteApiError(e)) return
                 onEvent("delete_failed:${victim.path}:${e.message}")
             }
         }
@@ -867,37 +1058,67 @@ class SyncEngine(
             return false
         }
         val encryptedPath = E2eeEngine.encryptPath(pathKey, vaultId, state.fileId, newPath)
-        val mutation = CommitMutation(
-            op = "upsert",
-            fileId = state.fileId,
-            baseRevision = state.revision,
-            encryptedPath = encryptedPath,
-            pathHash = E2eeEngine.pathHash(pathMacKey, newPath),
-            encryptedMeta = state.encryptedMeta,
-            ciphertextBytes = state.ciphertextBytes,
-            chunks = chunks.map { it.cipherHash }
-        )
-        val response = try {
-            api.commit(vaultId, CommitRequest(deviceId, listOf(mutation)))
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            onEvent("rename_failed:${state.path} -> $newPath:${e.message}")
-            return false
+        val refs = chunks.toMutableList()
+        var response: com.rsync.shared.protocol.CommitResponse? = null
+        var repairs = 0
+        while (response == null) {
+            val mutation = CommitMutation(
+                op = "upsert",
+                fileId = state.fileId,
+                baseRevision = state.revision,
+                encryptedPath = encryptedPath,
+                pathHash = E2eeEngine.pathHash(pathMacKey, newPath),
+                encryptedMeta = state.encryptedMeta,
+                ciphertextBytes = state.ciphertextBytes,
+                chunks = refs.map { it.cipherHash }
+            )
+            try {
+                response = api.commit(vaultId, CommitRequest(deviceId, listOf(mutation)))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ApiException) {
+                // A referenced blob can have been GC'd since the last
+                // version: re-upload exactly details.missing from the
+                // local file (plain hashes verified per chunk) and
+                // retry the rename instead of degrading to delete+create.
+                val missing = e.details?.missingBlobs?.toSet().orEmpty()
+                val localFile = fileFor(newPath)
+                val repaired = e.code == "missing_blobs" && missing.isNotEmpty() &&
+                    repairs < MAX_MISSING_BLOB_REPAIRS && localFile.isFile &&
+                    try {
+                        repairMissingBlobs(localFile, state.fileId, refs, missing, newPath)
+                    } catch (repairError: CancellationException) {
+                        throw repairError
+                    } catch (_: Exception) {
+                        false
+                    }
+                if (repaired) {
+                    repairs++
+                    continue
+                }
+                noteApiError(e)
+                onEvent("rename_failed:${state.path} -> $newPath:${e.message}")
+                return false
+            } catch (e: Exception) {
+                onEvent("rename_failed:${state.path} -> $newPath:${e.message}")
+                return false
+            }
         }
-        val result = response.results.firstOrNull() ?: return false
+        val commitResponse = response ?: return false
+        val result = commitResponse.results.firstOrNull() ?: return false
         dao.upsertStateDedup(
             state.copy(
                 path = newPath,
                 revision = result.revision,
                 versionId = result.versionId,
                 encryptedPath = encryptedPath,
+                chunksJson = encodeChunks(refs),
                 localMtimeMs = if (invalidateLocalSnapshot) 0L else state.localMtimeMs,
                 updatedAt = nowMillis()
             )
         )
         onEvent("renamed:${state.path} -> $newPath")
-        pullAfterCommit(response.cursor)
+        pullAfterCommit(commitResponse.cursor)
         return true
     }
 
@@ -980,6 +1201,7 @@ class SyncEngine(
     // -----------------------------------------------------------------------
 
     private suspend fun handleLocalPaths(paths: Set<String>) {
+        if (vaultDeleted) return
         if (!initialSyncDone) {
             synchronized(startupBuffer) { startupBuffer.addAll(paths) }
             return
@@ -1000,10 +1222,13 @@ class SyncEngine(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    if (noteApiError(e)) return@withLock
                     onEvent("rename_detect_failed:${e.message}")
                 }
                 for (raw in paths) {
+                    if (vaultDeleted) break
                     servicePendingPull()
+                    if (vaultDeleted) break
                     val path = normalizeOrNull(raw) ?: continue
                     if (skipInternal(path)) continue
                     if (isSuppressed(path)) continue // expiry re-check covers real edits
@@ -1018,10 +1243,22 @@ class SyncEngine(
                     }
                     val target = fileFor(path)
                     when {
-                        target.isFile -> try {
-                            handleLocalUpsertInternal(path, forceReencrypt = false)
-                        } catch (e: Exception) {
-                            onEvent("upload_failed:$path:${e.message}")
+                        target.isFile -> {
+                            if (uploadsPaused()) {
+                                // Quota/rate-limit pause: leave the file
+                                // for the scheduled resume scan instead
+                                // of failing every watcher batch.
+                                onEvent("upload_paused:$path")
+                                continue
+                            }
+                            try {
+                                handleLocalUpsertInternal(path, forceReencrypt = false)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                if (noteApiError(e)) break
+                                onEvent("upload_failed:$path:${e.message}")
+                            }
                         }
                         target.isDirectory -> {
                             // Directory appeared (created / renamed in):
@@ -1037,12 +1274,22 @@ class SyncEngine(
                             // moved out of the root (only the directory
                             // path is reported): delete the tracked file
                             // at this path plus every tracked file under it.
+                            // Deletes still run during a quota pause
+                            // (they free space); a rate-limit pause
+                            // defers them to the resume scan.
+                            if (apiPaused()) {
+                                onEvent("delete_paused:$path")
+                                continue
+                            }
                             try {
                                 handleLocalDeleteInternal(path)
+                            } catch (e: CancellationException) {
+                                throw e
                             } catch (e: Exception) {
+                                if (noteApiError(e)) break
                                 onEvent("delete_failed:$path:${e.message}")
                             }
-                            deleteStatesUnderDirectory(path)
+                            if (!vaultDeleted) deleteStatesUnderDirectory(path)
                         }
                     }
                 }
@@ -1157,11 +1404,15 @@ class SyncEngine(
                 }
             }
         for (path in files) {
+            if (vaultDeleted || uploadsPaused()) return
             servicePendingPull()
             if (isSuppressed(path)) continue
             try {
                 handleLocalUpsertInternal(path, forceReencrypt = false)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                if (noteApiError(e)) return
                 onEvent("upload_failed:$path:${e.message}")
             }
         }
@@ -1309,24 +1560,38 @@ class SyncEngine(
         // Unchanged files take the mtime/size fast path in
         // handleLocalUpsertInternal and are not hashed at all.
         for ((path, actualRel) in diskFiles) {
+            if (vaultDeleted) return
             if (path in collidingPaths) continue
             if (path in mappedNewPaths) continue // rename already committed
+            if (uploadsPaused()) {
+                // Leave the rest for the resume scan; deletes below
+                // still run unless rate-limited.
+                onEvent("upload_paused:$path")
+                break
+            }
             servicePendingPull()
             if (!canonicalizeOnDisk(actualRel, path)) continue
             try {
                 handleLocalUpsertInternal(path, forceReencrypt = false)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                if (noteApiError(e)) return
                 onEvent("upload_failed:$path:${e.message}")
             }
         }
         if (abortReason != null) return
         for (state in pendingDeletes) {
+            if (vaultDeleted || apiPaused()) return
             servicePendingPull()
             // A pull serviced above may have recreated this file.
             if (fileFor(state.path).isFile) continue
             try {
                 handleLocalDeleteInternal(state.path)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                if (noteApiError(e)) return
                 onEvent("delete_failed:${state.path}:${e.message}")
             }
         }
@@ -1418,6 +1683,88 @@ class SyncEngine(
      * committing a mix of two versions (already-uploaded blobs become
      * harmless orphans for server GC).
      */
+    /**
+     * Uploads one blob with bounded in-place retries for the two
+     * transient protocol conflicts: 409 `conflict` (blob is being GC
+     * claimed; protocol says retry shortly) and 429 with a short
+     * `Retry-After` (<= 10s; longer waits go through the pause
+     * machinery instead of blocking the sync mutex). 413/429-long/
+     * terminal errors propagate to the caller's [noteApiError].
+     */
+    private suspend fun uploadBlobWithRetry(hash: String, wire: ByteArray) {
+        var conflictRetries = 0
+        var rateLimitRetried = false
+        while (true) {
+            try {
+                api.uploadBlob(vaultId, hash, wire)
+                return
+            } catch (e: ApiException) {
+                when {
+                    e.code == "conflict" && conflictRetries < MAX_BLOB_UPLOAD_CONFLICT_RETRIES -> {
+                        conflictRetries++
+                        delay(500L shl (conflictRetries - 1))
+                    }
+                    (e.code == "rate_limited" || e.status == 429) && !rateLimitRetried -> {
+                        val waitSeconds = e.details?.retryAfterSeconds ?: throw e
+                        if (waitSeconds > 10) throw e
+                        rateLimitRetried = true
+                        delay(waitSeconds.coerceAtLeast(1) * 1000)
+                    }
+                    else -> throw e
+                }
+            }
+        }
+    }
+
+    /**
+     * Re-uploads exactly the chunks the server named in
+     * `details.missing` (protocol §4.2: unreferenced blobs are GC'd
+     * after a 120s grace, so a slow large-file upload can lose its
+     * earliest chunks before commit). The original wire bytes are not
+     * retained, so each missing chunk is re-encrypted from the local
+     * file (fresh nonce => new cipher hash, same index/plain hash)
+     * and [refs] is updated in place; the caller then retries the
+     * commit with the new hashes. Returns false when none of the
+     * missing hashes belong to [refs] (nothing repairable here).
+     */
+    private suspend fun repairMissingBlobs(
+        target: File,
+        fileId: String,
+        refs: MutableList<ChunkRef>,
+        missing: Set<String>,
+        pathForError: String
+    ): Boolean {
+        val indices = refs.indices.filter { refs[it].cipherHash in missing }.toSet()
+        if (indices.isEmpty()) return false
+        onEvent("missing_blobs_repair:$pathForError:chunks=${indices.size}")
+        coroutineScope {
+            val uploads = mutableListOf<kotlinx.coroutines.Deferred<Unit>>()
+            streamChunks(target) { index, chunk ->
+                if (index in indices) {
+                    if (sha256Hex(chunk) != refs[index].plainHash) {
+                        throw IllegalStateException("file changed during upload: $pathForError")
+                    }
+                    uploadSemaphore.acquire()
+                    uploads.add(async {
+                        try {
+                            val encrypted = E2eeEngine.encryptChunk(
+                                contentKey, vaultId, fileId, index, chunk
+                            )
+                            refs[index] = ChunkRef(
+                                encrypted.ciphertextSha256, encrypted.plainSha256
+                            )
+                            uploadBlobWithRetry(encrypted.ciphertextSha256, encrypted.wire)
+                        } finally {
+                            uploadSemaphore.release()
+                        }
+                    })
+                }
+            }
+            uploads.awaitAll()
+        }
+        return true
+    }
+
     private suspend fun handleLocalUpsertInternal(path: String, forceReencrypt: Boolean) {
         val target = fileFor(path)
         if (!target.exists() || !target.isFile) return
@@ -1452,6 +1799,25 @@ class SyncEngine(
             existingState.localMtimeMs == mtimeBefore &&
             existingState.localSizeBytes == sizeBefore
         ) {
+            return
+        }
+
+        // encrypted_meta cap precheck: past ~731 chunks (~1.43 GiB)
+        // the server rejects every commit for this file (400), so
+        // hashing/uploading its chunks first would be pure waste and
+        // the failure would only surface as an opaque commit error.
+        // Skip visibly instead; the file stays local and syncs if it
+        // later shrinks under the cap.
+        if (exceedsEncryptedMetaLimit(sizeBefore, mtimeBefore)) {
+            onEvent(
+                "file_too_large_for_encrypted_meta:$normalized:size_bytes=$sizeBefore" +
+                    ":chunks=${chunkCountForSize(sizeBefore)}" +
+                    ":encrypted_meta_chars=" +
+                    encryptedMetaChars(
+                        chunkCountForSize(sizeBefore), mtimeBefore, sizeBefore
+                    ) +
+                    ":limit=$MAX_ENCRYPTED_META_CHARS"
+            )
             return
         }
 
@@ -1523,6 +1889,7 @@ class SyncEngine(
         }
 
         // Pass 2: encrypt + upload only what is needed, bounded.
+        val uploadStartedAtMs = nowMillis()
         val refs = arrayOfNulls<ChunkRef>(plannedRefs.size)
         for (index in plannedRefs.indices) {
             if (!needsEncrypt[index]) refs[index] = plannedRefs[index]
@@ -1548,7 +1915,7 @@ class SyncEngine(
                                 refs[index] = ChunkRef(
                                     encrypted.ciphertextSha256, encrypted.plainSha256
                                 )
-                                api.uploadBlob(vaultId, encrypted.ciphertextSha256, encrypted.wire)
+                                uploadBlobWithRetry(encrypted.ciphertextSha256, encrypted.wire)
                             } finally {
                                 uploadSemaphore.release()
                             }
@@ -1559,7 +1926,26 @@ class SyncEngine(
             }
         }
         checkFileUnchanged(target, sizeBefore, mtimeBefore, normalized)
-        val finalRefs = refs.map { it ?: throw IllegalStateException("missing chunk ref for $normalized") }
+        val finalRefs = refs
+            .map { it ?: throw IllegalStateException("missing chunk ref for $normalized") }
+            .toMutableList()
+
+        // Large/slow upload: chunks uploaded early may already be past
+        // the server's 120s unreferenced-blob GC grace. Re-check and
+        // repair missing ones *before* committing so the commit lands
+        // inside the fresh grace window instead of failing first.
+        if (finalRefs.isNotEmpty() &&
+            nowMillis() - uploadStartedAtMs >= BLOB_GRACE_RECHECK_MS
+        ) {
+            val missing = mutableSetOf<String>()
+            for (batch in finalRefs.map { it.cipherHash }.distinct().chunked(200)) {
+                missing.addAll(api.missingBlobs(vaultId, batch))
+            }
+            if (missing.isNotEmpty()) {
+                repairMissingBlobs(target, fileId, finalRefs, missing, normalized)
+                checkFileUnchanged(target, sizeBefore, mtimeBefore, normalized)
+            }
+        }
 
         val encryptedPath = E2eeEngine.encryptPath(pathKey, vaultId, fileId, normalized)
         val pathHash = E2eeEngine.pathHash(pathMacKey, normalized)
@@ -1572,49 +1958,82 @@ class SyncEngine(
         val ciphertextBytes = sizeBefore + CHUNK_WIRE_OVERHEAD_BYTES.toLong() * finalRefs.size
         val baseRevision = existingState?.revision ?: 0L
 
-        val mutation = CommitMutation(
-            op = "upsert",
-            fileId = fileId,
-            baseRevision = baseRevision,
-            encryptedPath = encryptedPath,
-            pathHash = pathHash,
-            encryptedMeta = encryptedMeta,
-            ciphertextBytes = ciphertextBytes,
-            chunks = finalRefs.map { it.cipherHash }
-        )
-        val response = try {
-            api.commit(vaultId, CommitRequest(deviceId, listOf(mutation)))
-        } catch (e: ApiException) {
-            when (e.code) {
-                "stale_revision" -> {
-                    val snapshot = snapshotLocalFile(target)
-                    try {
-                        resolveStaleConflict(normalized, fileId, snapshot, existingState)
-                    } finally {
-                        snapshot.delete()
-                    }
-                    return
-                }
-                "path_conflict" -> {
-                    val snapshot = snapshotLocalFile(target)
-                    try {
-                        resolvePathConflict(normalized, snapshot)
-                    } finally {
-                        snapshot.delete()
-                    }
-                    return
-                }
-                "missing_blobs" -> {
-                    if (!forceReencrypt) {
-                        handleLocalUpsertInternal(normalized, forceReencrypt = true)
+        // Commit, repairing missing_blobs from details.missing: only
+        // the named chunks are re-uploaded (re-encrypted) and the
+        // commit retried, bounded rounds because each round's repair
+        // refreshes grace for the repaired chunks while others keep
+        // ageing on very large files.
+        var response: com.rsync.shared.protocol.CommitResponse? = null
+        var repairs = 0
+        while (response == null) {
+            val mutation = CommitMutation(
+                op = "upsert",
+                fileId = fileId,
+                baseRevision = baseRevision,
+                encryptedPath = encryptedPath,
+                pathHash = pathHash,
+                encryptedMeta = encryptedMeta,
+                ciphertextBytes = ciphertextBytes,
+                chunks = finalRefs.map { it.cipherHash }
+            )
+            try {
+                response = api.commit(vaultId, CommitRequest(deviceId, listOf(mutation)))
+            } catch (e: ApiException) {
+                when (e.code) {
+                    "stale_revision" -> {
+                        val snapshot = snapshotLocalFile(target)
+                        try {
+                            resolveStaleConflict(normalized, fileId, snapshot, existingState)
+                        } finally {
+                            snapshot.delete()
+                        }
                         return
                     }
-                    throw e
+                    "path_conflict" -> {
+                        val snapshot = snapshotLocalFile(target)
+                        try {
+                            resolvePathConflict(
+                                normalized, snapshot,
+                                conflictingFileId = e.details?.conflictingFileId,
+                                expectedPathHash = pathHash,
+                                reportedPathHash = e.details?.pathHash
+                            )
+                        } finally {
+                            snapshot.delete()
+                        }
+                        return
+                    }
+                    "missing_blobs" -> {
+                        val missing = e.details?.missingBlobs?.toSet().orEmpty()
+                        val repaired = missing.isNotEmpty() &&
+                            repairs < MAX_MISSING_BLOB_REPAIRS &&
+                            repairMissingBlobs(target, fileId, finalRefs, missing, normalized)
+                        if (repaired) {
+                            repairs++
+                            checkFileUnchanged(target, sizeBefore, mtimeBefore, normalized)
+                            continue
+                        }
+                        if (missing.isEmpty() && !forceReencrypt) {
+                            // Older server without details: fall back to
+                            // the previous whole-file re-encrypt once.
+                            handleLocalUpsertInternal(normalized, forceReencrypt = true)
+                            return
+                        }
+                        noteApiError(e)
+                        throw e
+                    }
+                    else -> {
+                        // 413/429 pause bookkeeping, terminal handling;
+                        // the batch caller reports the failure.
+                        noteApiError(e)
+                        throw e
+                    }
                 }
-                else -> throw e
             }
         }
-        val result = response.results.firstOrNull() ?: return
+        val commitResponse = response
+            ?: throw IllegalStateException("commit loop exited without a response for $normalized")
+        val result = commitResponse.results.firstOrNull() ?: return
         val baseSnapshot = if (sizeBefore <= BASE_SNAPSHOT_MAX_BYTES) {
             val bytes = target.readBytes()
             if (ThreeWayMerge.isProbablyText(bytes)) {
@@ -1646,7 +2065,7 @@ class SyncEngine(
         onEvent("uploaded:$normalized")
         // State first (so our own echo is recognised by versionId), then pull
         // up to the commit cursor instead of jumping straight to it.
-        pullAfterCommit(response.cursor)
+        pullAfterCommit(commitResponse.cursor)
     }
 
     private fun checkFileUnchanged(target: File, sizeBefore: Long, mtimeBefore: Long, path: String) {
@@ -1678,6 +2097,7 @@ class SyncEngine(
                 }
                 return
             }
+            noteApiError(e)
             throw e
         }
         val result = response.results.firstOrNull() ?: return
@@ -1742,7 +2162,28 @@ class SyncEngine(
         }
     }
 
-    private suspend fun resolvePathConflict(normalizedPath: String, localSnapshot: File) {
+    /**
+     * Commit-side `path_conflict`: another active file owns this path
+     * server-side. [conflictingFileId]/[reportedPathHash] come from the
+     * error details when present: the pull below must materialise that
+     * file at the original path before our content is re-uploaded as a
+     * conflict copy, and a reported path_hash that does not match ours
+     * is surfaced (server inconsistency) without changing the safe
+     * conflict-copy outcome. (Restore-side path_conflict is handled by
+     * the restore caller with override path fields; see ApiClient.)
+     */
+    private suspend fun resolvePathConflict(
+        normalizedPath: String,
+        localSnapshot: File,
+        conflictingFileId: String? = null,
+        expectedPathHash: String? = null,
+        reportedPathHash: String? = null
+    ) {
+        if (reportedPathHash != null && expectedPathHash != null &&
+            reportedPathHash != expectedPathHash
+        ) {
+            onEvent("path_conflict_hash_mismatch:$normalizedPath")
+        }
         val conflictPath = uniqueConflictPath(normalizedPath)
         val conflictFile = fileFor(conflictPath)
         suppress(conflictPath)
@@ -1750,7 +2191,14 @@ class SyncEngine(
         // Remove the local file at the original path so the remote file can be pulled cleanly.
         val original = fileFor(normalizedPath)
         if (original.exists()) original.delete()
-        pullChangesInternal(forceFileId = null)
+        pullChangesInternal(forceFileId = conflictingFileId)
+        if (conflictingFileId != null && dao.stateFor(conflictingFileId) == null) {
+            // The conflicting file did not arrive via pull (already
+            // past our cursor, or deleted since): the conflict copy
+            // still preserves local content; the original path will
+            // converge on the next pull/scan.
+            onEvent("path_conflict_unseen:$normalizedPath:$conflictingFileId")
+        }
         handleLocalUpsertInternal(conflictPath, forceReencrypt = false)
         onEvent("conflict:$normalizedPath -> $conflictPath")
     }
@@ -1799,7 +2247,9 @@ class SyncEngine(
         // Also avoid paths already tracked in the DB (including
         // tombstones) whose file is currently absent: reusing one
         // would silently take over that fileId's path slot.
-        while (fileFor(candidate).exists() || dao.stateForPath(vaultId, candidate) != null) {
+        while (fileFor(candidate).exists() || dao.stateForPath(vaultId, candidate) != null ||
+            dao.caseVariantStates(vaultId, candidate).any { !it.isDeleted }
+        ) {
             val suffix = "-$counter"
             val altName = if (dot > 0) {
                 "$stem.conflict-$deviceId-$ts$suffix$ext"
@@ -1817,13 +2267,47 @@ class SyncEngine(
     // -----------------------------------------------------------------------
 
     private suspend fun pullChangesInternal(forceFileId: String?) {
+        pullChangesInternal(forceFileId, allowResync = true)
+    }
+
+    private suspend fun pullChangesInternal(forceFileId: String?, allowResync: Boolean) {
+        if (vaultDeleted) return
         pullPending = false
         pullDepth++
         try {
             var cursor = dao.cursorFor(vaultId)?.lastCursor ?: 0L
             var safety = 0
             while (safety++ < 1000) {
-                val response = api.changes(vaultId, cursor, 100)
+                val response = try {
+                    api.changes(vaultId, cursor, 100)
+                } catch (e: ApiException) {
+                    // 410 cursor_expired: the stored cursor fell behind
+                    // the 180-day changelog retention window. Retrying
+                    // the same cursor would fail forever; the protocol
+                    // answer is a full resync from cursor 0.
+                    if (allowResync && e.code == "cursor_expired") {
+                        fullResync(forceFileId, "cursor_expired:cursor=$cursor")
+                        return
+                    }
+                    throw e
+                }
+                if (response.latestCursor < cursor) {
+                    // Cursor ahead of the server (vault rebuilt / server
+                    // restored to an earlier point): incremental pull
+                    // can never converge from here. Full resync.
+                    if (allowResync) {
+                        fullResync(
+                            forceFileId,
+                            "cursor_ahead:cursor=$cursor:latest=${response.latestCursor}"
+                        )
+                        return
+                    }
+                    onEvent(
+                        "pull_cursor_ahead_unresolved:cursor=$cursor" +
+                            ":latest=${response.latestCursor}"
+                    )
+                    break
+                }
                 if (response.changes.isEmpty()) {
                     if (response.hasMore) {
                         // Inconsistent page: advancing to latestCursor
@@ -1840,35 +2324,8 @@ class SyncEngine(
                 }
                 val pageStartCursor = cursor
                 for (change in response.changes) {
-                    try {
+                    applyWithPoisonPolicy(change) {
                         applyRemoteChange(change, forceFileId)
-                        changeFailureCounts.remove(change.cursor)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        if (isSessionRevoked(e)) throw e
-                        val attempts = changeFailureCounts.merge(change.cursor, 1, Int::plus) ?: 1
-                        if (isTransient(e) && attempts < MAX_CHANGE_ATTEMPTS) {
-                            // Retry on the next pull (WS/periodic/startup);
-                            // cursor stays behind this change meanwhile.
-                            onEvent(
-                                "apply_failed_retry:cursor=${change.cursor}:fileId=${change.fileId}" +
-                                    ":attempt=$attempts:${e.message}"
-                            )
-                            throw e
-                        }
-                        // Poison change: isolate, record, skip. Later
-                        // changes must not be blocked forever by one bad
-                        // row (corrupt blob, undecryptable meta, integrity
-                        // failure). The skip is visible via the event and
-                        // skippedChanges; state for this file is left as
-                        // it was, and a later change for the same file
-                        // still applies normally.
-                        changeFailureCounts.remove(change.cursor)
-                        val record = "cursor=${change.cursor}:fileId=${change.fileId}" +
-                            ":attempts=$attempts:${e.message}"
-                        skippedChanges.add(record)
-                        onEvent("change_skipped:$record")
                     }
                     // Monotonic: a nested pull (conflict resolution) may
                     // already have advanced the stored cursor further; never
@@ -1893,6 +2350,212 @@ class SyncEngine(
         } finally {
             pullDepth--
         }
+    }
+
+    /**
+     * Applies one change under the poison-change policy: transient
+     * failures retry across pulls up to MAX_CHANGE_ATTEMPTS (cursor
+     * stays behind the change meanwhile, by rethrowing); after that —
+     * or immediately for non-transient failures — the change is
+     * isolated, recorded and skipped so later changes are not blocked
+     * forever by one bad row (corrupt blob, undecryptable meta,
+     * integrity failure). State for the file is left as it was, and a
+     * later change for the same file still applies normally.
+     */
+    private suspend fun applyWithPoisonPolicy(
+        change: ChangeItem,
+        apply: suspend () -> Unit
+    ) {
+        try {
+            apply()
+            changeFailureCounts.remove(change.cursor)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Terminal (vault_deleted/session_revoked) and pause (429)
+            // bookkeeping first: never count these as poison changes.
+            if (noteApiError(e)) throw e
+            if (e is ApiException && (e.code == "rate_limited" || e.status == 429)) throw e
+            val attempts = changeFailureCounts.merge(change.cursor, 1, Int::plus) ?: 1
+            if (isTransient(e) && attempts < MAX_CHANGE_ATTEMPTS) {
+                onEvent(
+                    "apply_failed_retry:cursor=${change.cursor}:fileId=${change.fileId}" +
+                        ":attempt=$attempts:${e.message}"
+                )
+                throw e
+            }
+            changeFailureCounts.remove(change.cursor)
+            val record = "cursor=${change.cursor}:fileId=${change.fileId}" +
+                ":attempts=$attempts:${e.message}"
+            skippedChanges.add(record)
+            onEvent("change_skipped:$record")
+        }
+    }
+
+    /**
+     * Full resync after cursor_expired / cursor-ahead: replay the
+     * retained changelog from cursor 0 and reconcile against local
+     * state, instead of wedging on a cursor the server can no longer
+     * serve incrementally.
+     *
+     * Only the latest change per fileId is applied (in cursor order):
+     * replaying every intermediate version would downgrade clean files
+     * through history and manufacture spurious conflicts. Local
+     * unsynced edits are preserved through the normal conflict paths
+     * in [applyRemoteChange] (merge / conflict copy); a clean local
+     * version that is ahead of (or divergent from) the remote latest —
+     * the fork case — is likewise preserved as a conflict copy before
+     * the remote latest takes the path (see [applyResyncChange]).
+     *
+     * Tracked files absent from the replay are kept, never deleted:
+     * absence does not prove remote deletion, because a file created
+     * before the retention window and unchanged since has no retained
+     * changelog row at all, and the protocol has no snapshot/list
+     * endpoint to distinguish that from a long-ago delete. Keeping
+     * them risks a stale local copy surviving a remote delete, but
+     * deleting them would destroy the only local copy of a live file.
+     * Dirty absent files stay dirty and upload via scan/watcher,
+     * hitting the stale-revision conflict flow if the remote moved.
+     *
+     * The stored cursor is reset to 0 only after the full changelog
+     * has been collected, then advanced as each latest change applies,
+     * so a crash mid-resync resumes incrementally (or re-enters resync
+     * if still expired) instead of losing track. If even cursor 0 is
+     * expired (retention pruned past it and the server does not exempt
+     * 0), the failure is surfaced once per pull via event + throw
+     * rather than looping.
+     */
+    private suspend fun fullResync(forceFileId: String?, reason: String) {
+        onEvent("full_resync_started:$reason")
+        val latestByFile = linkedMapOf<String, ChangeItem>()
+        var cursor = 0L
+        var latestCursor = 0L
+        var safety = 0
+        while (safety++ < 10_000) {
+            val response = try {
+                api.changes(vaultId, cursor, 100)
+            } catch (e: ApiException) {
+                if (e.code == "cursor_expired") {
+                    onEvent("full_resync_failed:cursor_expired_at:$cursor")
+                }
+                throw e
+            }
+            latestCursor = maxOf(latestCursor, response.latestCursor)
+            if (response.changes.isEmpty()) {
+                if (response.hasMore) {
+                    onEvent(
+                        "full_resync_failed:empty_page_has_more:cursor=$cursor" +
+                            ":latest=${response.latestCursor}"
+                    )
+                    throw IllegalStateException(
+                        "full resync: empty page with has_more at cursor $cursor"
+                    )
+                }
+                break
+            }
+            val pageStartCursor = cursor
+            for (change in response.changes) {
+                val previous = latestByFile[change.fileId]
+                if (previous == null || change.cursor >= previous.cursor) {
+                    latestByFile[change.fileId] = change
+                }
+                cursor = maxOf(cursor, change.cursor)
+            }
+            if (!response.hasMore) break
+            if (cursor <= pageStartCursor) {
+                onEvent("full_resync_failed:no_progress:cursor=$cursor")
+                throw IllegalStateException("full resync: no progress at cursor $cursor")
+            }
+        }
+        // Collection succeeded: now reset the stored cursor and replay.
+        dao.upsertCursor(VaultCursor(vaultId, 0L, nowMillis()))
+        changeFailureCounts.clear()
+        val ordered = latestByFile.values.sortedBy { it.cursor }
+        for (change in ordered) {
+            applyWithPoisonPolicy(change) {
+                applyResyncChange(change, forceFileId)
+            }
+            advanceCursorMonotonic(change.cursor)
+        }
+        if (latestCursor > 0L) advanceCursorMonotonic(latestCursor)
+        reconcileAbsentAfterResync(latestByFile.keys)
+        onEvent(
+            "full_resync_completed:files=${ordered.size}:latest_cursor=$latestCursor"
+        )
+    }
+
+    /**
+     * Applies the remote latest change for one file during a full
+     * resync, preserving a clean-but-ahead/divergent local version as
+     * a conflict copy first. (Dirty local content needs no extra
+     * snapshot here: [applyRemoteChange] already merges/conflict-copies
+     * it, and the forced file's caller holds its own snapshot.)
+     */
+    private suspend fun applyResyncChange(change: ChangeItem, forceFileId: String?) {
+        val existing = dao.stateFor(change.fileId)
+        if (existing != null && existing.isDeleted &&
+            change.op != "delete" && change.deletedAt == null &&
+            existing.revision > change.revision
+        ) {
+            // Local delete is newer than the remote latest the server
+            // still has (its delete commit was lost in a fork/restore):
+            // do not resurrect the file from the older upsert.
+            onEvent(
+                "full_resync_local_delete_ahead:${existing.path}" +
+                    ":local_revision=${existing.revision}" +
+                    ":remote_revision=${change.revision}"
+            )
+            return
+        }
+        var aheadSnapshot: File? = null
+        var aheadPath: String? = null
+        if (existing != null && !existing.isDeleted &&
+            forceFileId != change.fileId &&
+            existing.versionId.isNotEmpty() &&
+            existing.versionId != change.versionId &&
+            existing.revision >= change.revision
+        ) {
+            val file = fileFor(existing.path)
+            if (file.isFile && !isLocalDirty(existing, file)) {
+                aheadSnapshot = snapshotLocalFile(file)
+                aheadPath = existing.path
+            }
+        }
+        try {
+            applyRemoteChange(change, forceFileId)
+            if (aheadSnapshot != null && aheadPath != null) {
+                val refreshed = dao.stateFor(change.fileId)
+                val remoteHash = refreshed?.takeIf { !it.isDeleted }?.wholePlainSha256
+                if (sha256HexStreaming(aheadSnapshot) != remoteHash) {
+                    onEvent("full_resync_local_ahead_preserved:$aheadPath")
+                    saveConflictCopyFromFile(aheadPath, aheadSnapshot)
+                }
+            }
+        } finally {
+            aheadSnapshot?.delete()
+        }
+    }
+
+    /**
+     * Reconciles tracked files the resync replay never mentioned.
+     * They are kept (see [fullResync] for why absence is not proof of
+     * deletion); unsynced local edits among them are reported so the
+     * preservation is visible, and remain for scan/watcher to upload.
+     */
+    private suspend fun reconcileAbsentAfterResync(remoteFileIds: Set<String>) {
+        val absent = dao.stateSummariesForVault(vaultId)
+            .filter { !it.isDeleted && it.fileId !in remoteFileIds }
+        if (absent.isEmpty()) return
+        var dirty = 0
+        for (summary in absent) {
+            val state = dao.stateFor(summary.fileId) ?: continue
+            val file = fileFor(state.path)
+            if (file.isFile && isLocalDirty(state, file)) {
+                dirty++
+                onEvent("full_resync_local_unsynced_preserved:${state.path}")
+            }
+        }
+        onEvent("full_resync_local_absent_kept:count=${absent.size}:dirty=$dirty")
     }
 
     private fun isSessionRevoked(e: Exception): Boolean =
@@ -1923,6 +2586,7 @@ class SyncEngine(
      * the failure is reported as an event, not thrown as an upload failure.
      */
     private suspend fun pullAfterCommit(commitCursor: Long) {
+        if (vaultDeleted) return
         if (pullDepth > 0) {
             // A pull loop is already on the stack (this commit came from
             // conflict resolution while applying a change). That loop keeps
@@ -1937,8 +2601,12 @@ class SyncEngine(
         }
         try {
             pullChangesInternal(forceFileId = null)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            onEvent("pull_after_commit_failed:$commitCursor:${e.message}")
+            if (!noteApiError(e)) {
+                onEvent("pull_after_commit_failed:$commitCursor:${e.message}")
+            }
         }
     }
 
@@ -1960,23 +2628,16 @@ class SyncEngine(
         ) {
             return
         }
-        val normalizedPath = E2eeEngine.decryptPath(pathKey, vaultId, change.fileId, change.encryptedPath)
-        val caseVariant = dao.caseVariantStates(vaultId, normalizedPath)
-            .firstOrNull { it.fileId != change.fileId && !it.isDeleted }
-        if (caseVariant != null) {
-            // Applying would alias the tracked variant on a
-            // case-insensitive filesystem. Refuse visibly (the pull
-            // loop's poison-change handling records the skip) rather
-            // than overwrite the other file.
-            throw IllegalStateException(
-                "path_case_collision:$normalizedPath vs ${caseVariant.path}"
-            )
+        // Snapshot fields are null when the version this changelog row
+        // points at was purged (protocol 4.5). A purged delete is still
+        // fully applicable by fileId against local state; a purged
+        // upsert's content is gone and the version was superseded (or
+        // the file later deleted), so it is acknowledged, not treated
+        // as a poison change that wedges/skips with data loss.
+        val normalizedPath = change.encryptedPath?.let {
+            E2eeEngine.decryptPath(pathKey, vaultId, change.fileId, it)
         }
-        if (hasSymlinkAncestor(normalizedPath)) {
-            throw IllegalStateException("symlink_ancestor:$normalizedPath")
-        }
-        val target = fileFor(normalizedPath)
-        val stateAtPath = dao.stateForPath(vaultId, normalizedPath)
+        val stateAtPath = normalizedPath?.let { dao.stateForPath(vaultId, it) }
 
         if (change.op == "delete" || change.deletedAt != null) {
             val owner = existingById ?: if (stateAtPath?.fileId == change.fileId) stateAtPath else null
@@ -1990,7 +2651,7 @@ class SyncEngine(
                 val preserveDirty = forceFileId != change.fileId
                 val conflictSnapshots = mutableListOf<Pair<String, File>>()
                 val savedHashes = mutableSetOf<String>()
-                for (candidate in listOf(owner.path, normalizedPath).distinct()) {
+                for (candidate in listOfNotNull(owner.path, normalizedPath).distinct()) {
                     if (candidate != owner.path && stateAtPath?.fileId != change.fileId) continue
                     val candidateFile = fileFor(candidate)
                     if (!candidateFile.exists() || !candidateFile.isFile) continue
@@ -2005,12 +2666,15 @@ class SyncEngine(
                 }
                 dao.upsertStateAndAdvanceCursor(
                     owner.copy(
-                        path = normalizedPath,
+                        // Purged snapshot: keep the locally known path
+                        // and encrypted fields; only revision/version
+                        // and the tombstone flag move.
+                        path = normalizedPath ?: owner.path,
                         revision = change.revision,
                         versionId = change.versionId,
-                        encryptedPath = change.encryptedPath,
-                        encryptedMeta = change.encryptedMeta,
-                        ciphertextBytes = change.ciphertextBytes,
+                        encryptedPath = change.encryptedPath ?: owner.encryptedPath,
+                        encryptedMeta = change.encryptedMeta ?: owner.encryptedMeta,
+                        ciphertextBytes = change.ciphertextBytes ?: owner.ciphertextBytes,
                         isDeleted = true,
                         baseContentEncrypted = null,
                         localMtimeMs = 0,
@@ -2031,13 +2695,103 @@ class SyncEngine(
             return
         }
 
-        val meta = E2eeEngine.decryptMeta(pathKey, vaultId, change.fileId, change.encryptedMeta)
+        val encryptedMeta = change.encryptedMeta
+        if (normalizedPath == null || encryptedMeta == null ||
+            change.chunks == null
+        ) {
+            // Purged upsert/restore snapshot: nothing downloadable
+            // remains for this version. A later change for the same
+            // file (its successor, or its delete) carries the current
+            // state; acknowledging this row lets the cursor advance
+            // without recording a poison skip.
+            onEvent(
+                "change_snapshot_purged:cursor=${change.cursor}" +
+                    ":fileId=${change.fileId}:op=${change.op}"
+            )
+            return
+        }
+        // A tracked path differing only by case would alias this file
+        // on a case-insensitive filesystem. The remote variant is
+        // preserved as a conflict copy below instead of being skipped
+        // as a poison change (which advanced the cursor and lost it).
+        val caseVariant = dao.caseVariantStates(vaultId, normalizedPath)
+            .firstOrNull { it.fileId != change.fileId && !it.isDeleted }
+        if (hasSymlinkAncestor(normalizedPath)) {
+            throw IllegalStateException("symlink_ancestor:$normalizedPath")
+        }
+        val target = fileFor(normalizedPath)
+
+        val meta = E2eeEngine.decryptMeta(pathKey, vaultId, change.fileId, encryptedMeta)
         // Integrity gate before any network/disk work; failure here is a
         // poison change (skipped by the pull loop, nothing recorded).
         validateDownloadMeta(change, meta)
         val downloaded = downloadToTempFile(change, meta)
         var downloadedConsumed = false
         try {
+            if (caseVariant != null) {
+                // Preserve the remote variant at a conflict path and
+                // rename-commit it there under its own fileId, so both
+                // files survive and the cursor can advance. The state
+                // is recorded at the conflict path with the whole-file
+                // hash blanked: that forces the upload below (and any
+                // later scan, if it fails) to actually commit the
+                // rename instead of taking the unchanged fast path.
+                val destination = uniqueConflictPath(normalizedPath)
+                val dirtySnapshot = if (forceFileId != change.fileId &&
+                    existingById != null && !existingById.isDeleted
+                ) {
+                    fileFor(existingById.path)
+                        .takeIf { it.isFile && isLocalDirty(existingById, it) }
+                        ?.let { snapshotLocalFile(it) }
+                } else {
+                    null
+                }
+                try {
+                    writeAtomicFromFile(
+                        destination, fileFor(destination), downloaded.file,
+                        moveSource = true
+                    )
+                    downloadedConsumed = true
+                    val preservedState = buildRemoteState(
+                        change, destination, meta, downloaded
+                    ).copy(wholePlainSha256 = "", localMtimeMs = 0L)
+                    dao.upsertStateAndAdvanceCursor(
+                        preservedState, change.cursor, nowMillis()
+                    )
+                    onEvent(
+                        "path_case_collision_preserved:$normalizedPath" +
+                            " vs ${caseVariant.path} -> $destination"
+                    )
+                    val oldPath = existingById?.path?.takeIf {
+                        it != destination &&
+                            it.lowercase() != caseVariant.path.lowercase()
+                    }
+                    if (oldPath != null) {
+                        val oldFile = fileFor(oldPath)
+                        if (oldFile.exists()) {
+                            suppress(oldPath)
+                            oldFile.delete()
+                        }
+                    }
+                    if (dirtySnapshot != null && existingById != null &&
+                        sha256HexStreaming(dirtySnapshot) != downloaded.wholeSha256
+                    ) {
+                        saveConflictCopyFromFile(existingById.path, dirtySnapshot)
+                    }
+                    try {
+                        handleLocalUpsertInternal(destination, forceReencrypt = false)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        // Content and state are already preserved
+                        // locally; the next scan retries the rename.
+                        onEvent("case_collision_rename_failed:$destination:${e.message}")
+                    }
+                } finally {
+                    dirtySnapshot?.delete()
+                }
+                return
+            }
             // Remote rename: the tracked local file still lives at oldPath. A
             // clean old file is simply removed once the new path is written
             // (move semantics, watcher suppressed); only a dirty old file goes
@@ -2181,7 +2935,8 @@ class SyncEngine(
         downloaded: DownloadedContent
     ): LocalSyncState {
         val target = fileFor(normalizedPath)
-        val refs = change.chunks.mapIndexed { index, cipherHash ->
+        val chunks = requireNotNull(change.chunks) { "purged snapshot for ${change.fileId}" }
+        val refs = chunks.mapIndexed { index, cipherHash ->
             ChunkRef(cipherHash, meta.chunkPlainHashes[index])
         }
         return LocalSyncState(
@@ -2190,9 +2945,9 @@ class SyncEngine(
             path = normalizedPath,
             revision = change.revision,
             versionId = change.versionId,
-            encryptedPath = change.encryptedPath,
-            encryptedMeta = change.encryptedMeta,
-            ciphertextBytes = change.ciphertextBytes,
+            encryptedPath = requireNotNull(change.encryptedPath),
+            encryptedMeta = requireNotNull(change.encryptedMeta),
+            ciphertextBytes = requireNotNull(change.ciphertextBytes),
             localMtimeMs = if (target.exists()) target.lastModified() else meta.clientMtimeMs,
             localSizeBytes = downloaded.sizeBytes,
             wholePlainSha256 = downloaded.wholeSha256,
@@ -2223,7 +2978,10 @@ class SyncEngine(
                 raf.setLength(meta.plainSizeBytes)
                 val channel = raf.channel
                 coroutineScope {
-                    change.chunks.mapIndexed { index, hash ->
+                    val chunks = requireNotNull(change.chunks) {
+                        "purged snapshot for ${change.fileId}"
+                    }
+                    chunks.mapIndexed { index, hash ->
                         async {
                             downloadSemaphore.withPermit {
                                 val expectedPlainSize =
@@ -2374,5 +3132,20 @@ class SyncEngine(
         // ~2 MiB of encrypted base blob per tracked text file in Room.
         const val MERGE_MAX_BYTES = 2L * 1024 * 1024
         const val BASE_SNAPSHOT_MAX_BYTES = MERGE_MAX_BYTES
+        // 413 quota pause: matches the server's 120s quota-reservation
+        // double-count window, after which a false positive clears.
+        const val QUOTA_PAUSE_MS = 120_000L
+        const val DEFAULT_RATE_LIMIT_WAIT_SECONDS = 60L
+        const val MAX_RATE_LIMIT_WAIT_SECONDS = 3_600L
+        const val RESUME_POLL_MAX_MS = 30_000L
+        // Unreferenced-blob GC grace is 120s; if the upload pass ran
+        // longer than this, re-check/repair missing blobs pre-commit.
+        const val BLOB_GRACE_RECHECK_MS = 90_000L
+        // missing_blobs repair rounds per commit (each round only
+        // re-uploads the hashes the server named in details.missing).
+        const val MAX_MISSING_BLOB_REPAIRS = 3
+        // 409 conflict on blob upload = GC claim in progress; brief
+        // in-place retries before giving up to the pause machinery.
+        const val MAX_BLOB_UPLOAD_CONFLICT_RETRIES = 3
     }
 }

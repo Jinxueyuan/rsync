@@ -21,6 +21,8 @@ import com.rsync.shared.network.serverOriginOrNull
 import com.rsync.shared.network.validateServerBaseUrl
 import com.rsync.shared.protocol.PatchVaultRequest
 import com.rsync.shared.protocol.PurgeRequest
+import com.rsync.shared.protocol.PurgeResponse
+import com.rsync.shared.protocol.RestoreRequest
 import com.rsync.shared.protocol.SessionDto
 import com.rsync.shared.protocol.VaultDto
 import com.rsync.shared.protocol.newDeviceId
@@ -160,6 +162,9 @@ class RsyncAppController(
     private val configFetchMutex = kotlinx.coroutines.sync.Mutex()
     @Volatile
     private var configFetchedFor: String? = null
+    /** When [configFetchedFor]'s config was fetched; TTL-gated reuse. */
+    @Volatile
+    private var configFetchedAtMs: Long = 0L
 
     // Coalesced file-list refreshes per vault (see scheduleFileListRefresh).
     private val fileRefreshJobs = ConcurrentHashMap<String, Job>()
@@ -200,7 +205,100 @@ class RsyncAppController(
 
     private fun wireClient(client: ApiClient): ApiClient {
         client.onTokensChanged = { t -> enqueueTokenPersist(t) }
+        // REST-path terminal errors: ApiClient has already cleared the
+        // tokens for session_revoked. Hop to the controller scope (the
+        // callback can fire on engine/WS/HTTP threads) and tear down
+        // like a logout. Skipped during initialize(), which handles a
+        // dead stored session itself, and while already on AUTH.
+        client.onSessionRevoked = {
+            if (!closed.get() && _state.value.phase != AppPhase.LOADING &&
+                _state.value.phase != AppPhase.AUTH &&
+                sessionRevokedHandling.compareAndSet(false, true)
+            ) {
+                actionScope.launch {
+                    try {
+                        withContext(Dispatchers.IO) { logoutInternal() }
+                        update { it.copy(error = errorKey("err_session_expired")) }
+                    } catch (_: CancellationException) {
+                    } catch (_: Exception) {
+                    } finally {
+                        sessionRevokedHandling.set(false)
+                    }
+                }
+            }
+        }
+        client.onVaultDeleted = { vaultId -> onVaultDeleted(vaultId) }
         return client
+    }
+
+    /**
+     * Terminal `vault_deleted` for [vaultId] (from REST via ApiClient,
+     * or from the engine/WS): stop its engine, drop its stored key and
+     * per-vault state, remember it in [AppState.deletedVaultIds] so it
+     * cannot be reopened, and refresh the vault list. Local files are
+     * untouched. Idempotent per vault.
+     */
+    private fun onVaultDeleted(vaultId: String) {
+        if (closed.get()) return
+        if (vaultId in _state.value.deletedVaultIds &&
+            engines[vaultId] == null
+        ) {
+            return
+        }
+        actionScope.launch {
+            try {
+                withContext(Dispatchers.IO) { handleVaultDeleted(vaultId) }
+            } catch (_: CancellationException) {
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private suspend fun handleVaultDeleted(vaultId: String) {
+        val vaultName = _state.value.vaults.firstOrNull { it.id == vaultId }?.name
+            ?: _state.value.openVaults.firstOrNull { it.id == vaultId }?.name
+            ?: vaultId
+        engines.remove(vaultId)?.stop()
+        vaultKeys.remove(vaultId)?.fill(0)
+        fileRefreshJobs.remove(vaultId)?.cancel()
+        currentAccountScope()?.let { secure.remove("vault_key:$it:$vaultId") }
+        secure.remove("vault_key_" + vaultId)
+        secure.remove("vault_root_${vaultId}")
+        saveUnlockedVaultIds(loadUnlockedVaultIds() - vaultId)
+        update { s ->
+            val open = s.openVaults.filterNot { it.id == vaultId }
+            val nextActive = if (s.activeVaultId != vaultId) s.activeVaultId
+                             else open.firstOrNull()?.id
+            s.copy(
+                deletedVaultIds = s.deletedVaultIds + vaultId,
+                vaults = s.vaults.filterNot { it.id == vaultId },
+                openVaults = open,
+                activeVaultId = nextActive,
+                selectedVault = nextActive?.let { id -> open.firstOrNull { it.id == id } }
+                    ?: s.selectedVault?.takeIf { it.id != vaultId },
+                files = s.files.filterNot { it.vaultId == vaultId },
+                syncStatuses = s.syncStatuses - vaultId,
+                folderPaths = s.folderPaths - vaultId,
+                folderPath = nextActive?.let { id -> s.folderPaths[id] } ?: "",
+                syncStatus = nextActive?.let { id -> s.syncStatuses[id] } ?: "",
+                phase = if (open.isEmpty() && s.phase == AppPhase.SYNC) AppPhase.VAULTS else s.phase,
+                selectedTab = if (open.isEmpty()) MainTab.SPACES else s.selectedTab,
+                error = errorKey("err_vault_deleted", vaultName)
+            )
+        }
+        log("空间已被删除，已停止同步: $vaultName")
+        // Best-effort list refresh so totals/other vaults converge; a
+        // failure here must not resurrect the deleted vault in state
+        // (deletedVaultIds above already guards reopening).
+        api?.let { client ->
+            try {
+                refreshVaultsInternal(client)
+                update { s ->
+                    s.copy(vaults = s.vaults.filterNot { it.id in s.deletedVaultIds })
+                }
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun accountScopeFor(email: String, origin: String): String? {
@@ -561,23 +659,31 @@ class RsyncAppController(
             return // Inline URL error in the UI carries this; nothing to fetch.
         }
         val target = validated.normalizedUrl
-        if (configFetchedFor == target &&
-            _state.value.serverConfigStatus == ServerConfigStatus.LOADED
-        ) {
-            return // Cached for this address.
-        }
+        // Config is cached per address only within the TTL: the
+        // protocol says not to cache it long-term (deployer may rotate
+        // the site key / toggle email verification), and login/register
+        // failures invalidate it immediately. An address change always
+        // refetches (setBaseUrl resets the status).
+        fun cacheFresh(): Boolean =
+            _state.value.serverConfigStatus == ServerConfigStatus.LOADED &&
+                isServerConfigFresh(
+                    configFetchedFor, configFetchedAtMs, target,
+                    System.currentTimeMillis()
+                )
+        if (cacheFresh()) return
         configFetchMutex.lock()
         try {
-            if (configFetchedFor == target &&
-                _state.value.serverConfigStatus == ServerConfigStatus.LOADED
-            ) {
-                return
-            }
-            update {
-                it.copy(
-                    serverConfigStatus = ServerConfigStatus.LOADING,
-                    serverConfigBaseUrl = target
-                )
+            if (cacheFresh()) return
+            val hadLoadedForTarget =
+                _state.value.serverConfigStatus == ServerConfigStatus.LOADED &&
+                    _state.value.serverConfigBaseUrl == target
+            if (!hadLoadedForTarget) {
+                update {
+                    it.copy(
+                        serverConfigStatus = ServerConfigStatus.LOADING,
+                        serverConfigBaseUrl = target
+                    )
+                }
             }
             // Throwaway client: fetching public config must not disturb
             // the session client or clear tokens while the user is only
@@ -586,6 +692,7 @@ class RsyncAppController(
             try {
                 val config = withContext(Dispatchers.IO) { probe.fetchServerConfig() }
                 configFetchedFor = target
+                configFetchedAtMs = System.currentTimeMillis()
                 update { state ->
                     // Drop the result if the form moved to another server
                     // while the fetch was in flight.
@@ -623,16 +730,21 @@ class RsyncAppController(
             } catch (_: Exception) {
                 // Offline or an older server without /config: degrade to
                 // the manual-token flow instead of guessing Turnstile is
-                // off. Not cached, so a later retry can succeed.
-                update { state ->
-                    if (state.serverConfigBaseUrl == target) {
-                        state.copy(
-                            serverConfigStatus = ServerConfigStatus.FAILED,
-                            turnstileSiteKey = null,
-                            emailVerificationEnabled = false
-                        )
-                    } else {
-                        state
+                // off. Not cached, so a later retry can succeed. When a
+                // TTL refresh of an already-loaded config fails, keep
+                // the previous config (still marked stale, so the next
+                // attempt retries) instead of dropping the widget.
+                if (!hadLoadedForTarget) {
+                    update { state ->
+                        if (state.serverConfigBaseUrl == target) {
+                            state.copy(
+                                serverConfigStatus = ServerConfigStatus.FAILED,
+                                turnstileSiteKey = null,
+                                emailVerificationEnabled = false
+                            )
+                        } else {
+                            state
+                        }
                     }
                 }
             } finally {
@@ -649,6 +761,21 @@ class RsyncAppController(
      * key, otherwise one config fetch attempt and then a hard error —
      * never an empty token (the server rejects those unconditionally).
      */
+    /**
+     * A failed login/register invalidates the cached server config and
+     * refetches it: the failure may be a rotated Turnstile site key or
+     * a toggled email-verification flag, and the next submit must not
+     * reuse the stale config. Best-effort — the original auth error is
+     * what the user sees.
+     */
+    private suspend fun invalidateServerConfigAfterAuthFailure() {
+        configFetchedAtMs = 0L
+        try {
+            refreshServerConfig()
+        } catch (_: Exception) {
+        }
+    }
+
     private suspend fun resolveSubmitTurnstileToken(entered: String): String {
         resolveTurnstileToken(
             entered, _state.value.serverConfigStatus, _state.value.turnstileSiteKey
@@ -711,13 +838,18 @@ class RsyncAppController(
                 secure.get("token_origin")?.let { serverOriginOrNull(it) } ?: ""
             )
             val client = ensureClient()
-            val resp = client.login(
-                email = email.trim(),
-                password = password,
-                turnstileToken = token,
-                deviceId = _state.value.deviceId,
-                deviceName = deviceName.ifBlank { "rsync " + platformName() }
-            )
+            val resp = try {
+                client.login(
+                    email = email.trim(),
+                    password = password,
+                    turnstileToken = token,
+                    deviceId = _state.value.deviceId,
+                    deviceName = deviceName.ifBlank { "rsync " + platformName() }
+                )
+            } catch (e: ApiException) {
+                invalidateServerConfigAfterAuthFailure()
+                throw e
+            }
             // Token writes are queued asynchronously; land them before the
             // (possibly new) server address/email so a crash cannot pair
             // new tokens with the old origin binding.
@@ -732,7 +864,13 @@ class RsyncAppController(
             }
             accountScope = newScope
             sessionRevokedHandling.set(false)
-            update { it.copy(email = resp.user.email, userId = resp.user.id, offline = false, authNotice = null) }
+            update {
+                it.copy(
+                    email = resp.user.email, userId = resp.user.id, offline = false,
+                    authNotice = null, deletedVaultIds = emptySet(),
+                    stepUpRequired = false, quotaExceeded = false
+                )
+            }
             refreshVaultsInternal(client)
             update { it.copy(phase = AppPhase.VAULTS, selectedTab = MainTab.SPACES, offline = false) }
         }
@@ -748,13 +886,18 @@ class RsyncAppController(
                 secure.get("token_origin")?.let { serverOriginOrNull(it) } ?: ""
             )
             val client = ensureClient()
-            val outcome = client.register(
-                email = email.trim(),
-                password = password,
-                turnstileToken = token,
-                deviceId = _state.value.deviceId,
-                deviceName = deviceName.ifBlank { "rsync " + platformName() }
-            )
+            val outcome = try {
+                client.register(
+                    email = email.trim(),
+                    password = password,
+                    turnstileToken = token,
+                    deviceId = _state.value.deviceId,
+                    deviceName = deviceName.ifBlank { "rsync " + platformName() }
+                )
+            } catch (e: ApiException) {
+                invalidateServerConfigAfterAuthFailure()
+                throw e
+            }
             if (outcome is RegisterOutcome.VerificationRequired) {
                 // Account created, no session until the email link is
                 // clicked. Remember address+email for the sign-in that
@@ -787,9 +930,40 @@ class RsyncAppController(
             }
             accountScope = newScope
             sessionRevokedHandling.set(false)
-            update { it.copy(email = resp.user.email, userId = resp.user.id, offline = false, authNotice = null) }
+            update {
+                it.copy(
+                    email = resp.user.email, userId = resp.user.id, offline = false,
+                    authNotice = null, deletedVaultIds = emptySet(),
+                    stepUpRequired = false, quotaExceeded = false
+                )
+            }
             refreshVaultsInternal(client)
             update { it.copy(phase = AppPhase.VAULTS, selectedTab = MainTab.SPACES, offline = false) }
+        }
+    }
+
+    override suspend fun resendVerificationEmail(email: String) {
+        runBusy {
+            val trimmed = email.trim()
+            if (trimmed.isEmpty()) throw AppErrorException("err_email_required")
+            // Same client/address handling as login: a changed server
+            // address clears the old server's tokens before any request.
+            val client = ensureClient()
+            client.resendVerificationEmail(trimmed)
+            // The endpoint always answers generic success; the notice is
+            // worded conditionally and must not imply the account exists.
+            update { it.copy(authNotice = "auth_resend_sent", offline = false) }
+        }
+    }
+
+    override suspend fun forgotPassword(email: String, turnstileToken: String) {
+        runBusy {
+            val trimmed = email.trim()
+            if (trimmed.isEmpty()) throw AppErrorException("err_email_required")
+            val token = resolveSubmitTurnstileToken(turnstileToken)
+            val client = ensureClient()
+            client.forgotPassword(trimmed, token)
+            update { it.copy(authNotice = "auth_forgot_sent", offline = false) }
         }
     }
 
@@ -812,11 +986,15 @@ class RsyncAppController(
         val unlocked = loadUnlockedVaultIds()
         update {
             it.copy(
-                vaults = dash.vaults,
+                // A vault reported deleted this session stays hidden
+                // even if a racing dashboard still lists it.
+                vaults = dash.vaults.filterNot { v -> v.id in it.deletedVaultIds },
                 totalUsedBytes = dash.totalUsedBytes,
                 quotaBytes = dash.quotaBytes,
                 unlockedVaultIds = unlocked,
-                offline = false
+                offline = false,
+                quotaExceeded = it.quotaExceeded &&
+                    dash.quotaBytes > 0 && dash.totalUsedBytes >= dash.quotaBytes
             )
         }
     }
@@ -993,6 +1171,9 @@ class RsyncAppController(
         rootOverride: String? = null,
         navigateToSync: Boolean = true
     ) {
+        if (vault.id in _state.value.deletedVaultIds) {
+            throw AppErrorException("err_vault_deleted", vault.name)
+        }
         val home = System.getProperty("user.home") ?: "."
         val savedRoot = secure.get("vault_root_${vault.id}")
         val defaultRoot = File(home, "RsyncVaults/${vault.id}").absolutePath
@@ -1028,6 +1209,13 @@ class RsyncAppController(
                         errorKey("err_warn_root_missing", vault.name)
                     event.startsWith("root_unreadable") ->
                         errorKey("err_warn_root_unreadable", vault.name)
+                    event.startsWith("quota_exceeded") ->
+                        errorKey("err_quota_exceeded", vault.name)
+                    event.startsWith("rate_limited") ->
+                        errorKey(
+                            "err_rate_limited",
+                            event.substringAfter("retry_after=", "").ifEmpty { vault.name }
+                        )
                     else -> null
                 }
                 update { s ->
@@ -1035,7 +1223,12 @@ class RsyncAppController(
                         syncStatus = if (s.activeVaultId == vault.id) event else s.syncStatus,
                         syncStatuses = s.syncStatuses + (vault.id to event),
                         events = (listOf(tagged) + s.events).take(50),
-                        error = warning ?: s.error
+                        error = warning ?: s.error,
+                        quotaExceeded = when {
+                            event.startsWith("quota_exceeded") -> true
+                            event.startsWith("uploaded:") -> false
+                            else -> s.quotaExceeded
+                        }
                     )
                 }
                 scheduleFileListRefresh(vault.id, database)
@@ -1047,6 +1240,7 @@ class RsyncAppController(
                     actionScope.launch {
                         try {
                             withContext(Dispatchers.IO) { logoutInternal() }
+                            update { it.copy(error = errorKey("err_session_expired")) }
                         } catch (_: CancellationException) {
                         } catch (_: Exception) {
                         } finally {
@@ -1054,7 +1248,8 @@ class RsyncAppController(
                         }
                     }
                 }
-            }
+            },
+            onVaultDeleted = { onVaultDeleted(vault.id) }
         )
         engines[vault.id] = newEngine
         update {
@@ -1286,18 +1481,240 @@ class RsyncAppController(
         update { it.copy(error = null) }
     }
 
+    /**
+     * `history/purge` is step-up gated: the access token must have been
+     * issued within the last 600 s, otherwise the server answers
+     * `403 step_up_required` before doing any work. Per protocol the
+     * client refreshes once and retries; the purge itself was not
+     * executed, so replaying it after refresh is safe. A second refusal
+     * (or a failed refresh) surfaces as [AppErrorException]
+     * `err_step_up_required` so the UI can guide an explicit retry
+     * instead of a generic auth failure.
+     */
+    private suspend fun purgeWithStepUpRetry(
+        client: ApiClient,
+        vaultId: String,
+        request: PurgeRequest
+    ): PurgeResponse {
+        try {
+            return client.purge(vaultId, request)
+        } catch (e: ApiException) {
+            if (e.code != "step_up_required") throw e
+        }
+        try {
+            client.forceRefresh()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            throw AppErrorException("err_step_up_required")
+        }
+        return try {
+            client.purge(vaultId, request)
+        } catch (e: ApiException) {
+            if (e.code == "step_up_required") {
+                throw AppErrorException("err_step_up_required")
+            }
+            throw e
+        }
+    }
+
     override suspend fun purgeHistory(vault: VaultDto, mode: String, days: Int?, keepCount: Int?, dryRun: Boolean) {
         runBusy {
             val client = api ?: throw AppErrorException("err_not_logged_in")
-            val resp = client.purge(
-                vault.id,
-                PurgeRequest(mode = mode, days = days, keepCount = keepCount, dryRun = dryRun)
-            )
+            if (vault.id in _state.value.deletedVaultIds) {
+                throw AppErrorException("err_vault_deleted", vault.name)
+            }
+            val resp = try {
+                purgeWithStepUpRetry(
+                    client,
+                    vault.id,
+                    PurgeRequest(mode = mode, days = days, keepCount = keepCount, dryRun = dryRun)
+                )
+            } catch (e: ApiException) {
+                if (e.code == "step_up_required") {
+                    update { it.copy(stepUpRequired = true) }
+                }
+                throw e
+            }
+            update { it.copy(stepUpRequired = false) }
             log(
                 if (dryRun) "预估清理 ${resp.deletedVersions} 个版本，可释放 ${resp.reclaimableBytes} 字节"
                 else "已安排清理 ${resp.deletedVersions} 个版本，预计释放 ${resp.reclaimableBytes} 字节"
             )
             if (!dryRun) refreshVaultsInternal(client)
+        }
+    }
+
+    /**
+     * Runs [block] with the vault's path subkeys. The in-memory key of an
+     * open vault is borrowed (never zeroed here — the engine owns it); a
+     * key loaded from the secure store is a fresh copy and is zeroed.
+     * Subkeys are always wiped. Throws `err_need_passphrase` when the
+     * vault is locked, since trash paths cannot be decrypted without it.
+     */
+    private suspend fun <T> withVaultPathKeys(
+        vaultId: String,
+        block: (pathKey: ByteArray, pathMacKey: ByteArray) -> T
+    ): T {
+        val borrowed = vaultKeys[vaultId]
+        val key = borrowed ?: loadVaultKey(vaultId)
+            ?: throw AppErrorException("err_need_passphrase")
+        try {
+            E2eeEngine.ensureInitialized()
+            val subkeys = E2eeEngine.deriveSubkeys(key)
+            try {
+                return block(subkeys.pathKey, subkeys.pathMacKey)
+            } finally {
+                subkeys.wipe()
+            }
+        } finally {
+            if (borrowed == null) key.fill(0)
+        }
+    }
+
+    override suspend fun loadTrash(vaultId: String, append: Boolean) {
+        runBusy {
+            val client = api ?: throw AppErrorException("err_not_logged_in")
+            val current = _state.value
+            val cursor = if (append && current.trashVaultId == vaultId) {
+                current.trashItems.lastOrNull()
+            } else {
+                null
+            }
+            val page = client.deleted(
+                vaultId = vaultId,
+                beforeDeletedAt = cursor?.deletedAt,
+                beforeFileId = cursor?.fileId,
+                limit = TRASH_PAGE_SIZE
+            )
+            val entries = withVaultPathKeys(vaultId) { pathKey, _ ->
+                page.items.map { item ->
+                    TrashEntry(
+                        fileId = item.fileId,
+                        // One undecryptable entry must not hide the rest
+                        // of the bin; the UI shows a placeholder and
+                        // rename-restore remains available.
+                        path = try {
+                            E2eeEngine.decryptPath(pathKey, vaultId, item.fileId, item.encryptedPath)
+                        } catch (_: Exception) {
+                            null
+                        },
+                        lastContentVersionId = item.lastContentVersionId,
+                        currentRevision = item.currentRevision,
+                        ciphertextBytes = item.ciphertextBytes,
+                        deletedAt = item.deletedAt
+                    )
+                }
+            }
+            update { state ->
+                val base = if (append && state.trashVaultId == vaultId) {
+                    state.trashItems
+                } else {
+                    emptyList()
+                }
+                // Dedupe by fileId: a restore/purge racing the page fetch
+                // (or a repeated append) must not show an entry twice.
+                val merged = (base + entries).distinctBy { it.fileId }
+                state.copy(
+                    trashVaultId = vaultId,
+                    trashItems = merged,
+                    trashHasMore = page.hasMore,
+                    trashConflictFileId = state.trashConflictFileId
+                        ?.takeIf { id -> merged.any { it.fileId == id } }
+                )
+            }
+        }
+    }
+
+    override suspend fun restoreTrashItem(vaultId: String, fileId: String, newPath: String?) {
+        runBusy {
+            val client = api ?: throw AppErrorException("err_not_logged_in")
+            val entry = _state.value.trashItems.firstOrNull {
+                it.fileId == fileId && _state.value.trashVaultId == vaultId
+            } ?: throw AppErrorException("err_trash_item_gone")
+            val renameTo = newPath?.trim()?.takeIf { it.isNotEmpty() && it != entry.path }
+            // Override path/hash must be provided as a pair (protocol
+            // 5.3); both are derived locally under the vault key.
+            val override = renameTo?.let { target ->
+                try {
+                    withVaultPathKeys(vaultId) { pathKey, pathMacKey ->
+                        val normalized = E2eeEngine.normalizePath(target)
+                        E2eeEngine.encryptPath(pathKey, vaultId, fileId, normalized) to
+                            E2eeEngine.pathHash(pathMacKey, normalized)
+                    }
+                } catch (e: CryptoException) {
+                    throw AppErrorException("err_restore_path_invalid")
+                }
+            }
+            try {
+                client.restore(
+                    vaultId,
+                    fileId,
+                    RestoreRequest(
+                        targetVersionId = entry.lastContentVersionId,
+                        expectedRevision = entry.currentRevision,
+                        overrideEncryptedPath = override?.first,
+                        overridePathHash = override?.second,
+                        deviceId = _state.value.deviceId
+                    )
+                )
+            } catch (e: ApiException) {
+                if (e.code == "path_conflict") {
+                    // An active file occupies the target path: flag the
+                    // entry so the UI opens rename-restore for it.
+                    update { it.copy(trashConflictFileId = fileId) }
+                    throw AppErrorException("err_restore_path_conflict")
+                }
+                throw e
+            }
+            update { state ->
+                state.copy(
+                    trashItems = state.trashItems.filterNot { it.fileId == fileId },
+                    trashConflictFileId = state.trashConflictFileId
+                        ?.takeIf { it != fileId }
+                )
+            }
+            log("已从回收站恢复: ${renameTo ?: entry.path ?: fileId}")
+            refreshVaultsInternal(client)
+        }
+    }
+
+    override suspend fun emptyTrash(vaultId: String) {
+        runBusy {
+            val client = api ?: throw AppErrorException("err_not_logged_in")
+            val resp = try {
+                purgeWithStepUpRetry(
+                    client,
+                    vaultId,
+                    PurgeRequest(mode = "deleted_only", dryRun = false)
+                )
+            } catch (e: AppErrorException) {
+                if (e.key == "err_step_up_required") {
+                    // Keep an explicit retry entry in the UI; the bin was
+                    // not emptied.
+                    update { it.copy(trashStepUpRetryVaultId = vaultId) }
+                }
+                throw e
+            }
+            update { state ->
+                state.copy(
+                    trashItems = if (state.trashVaultId == vaultId) {
+                        emptyList()
+                    } else {
+                        state.trashItems
+                    },
+                    trashHasMore = if (state.trashVaultId == vaultId) {
+                        false
+                    } else {
+                        state.trashHasMore
+                    },
+                    trashConflictFileId = null,
+                    trashStepUpRetryVaultId = state.trashStepUpRetryVaultId
+                        ?.takeIf { it != vaultId }
+                )
+            }
+            log("已清空回收站，安排清理 ${resp.deletedVersions} 个版本，预计释放 ${resp.reclaimableBytes} 字节")
+            refreshVaultsInternal(client)
         }
     }
 
@@ -1340,6 +1757,11 @@ class RsyncAppController(
                     folderPath = nextActive?.let { id -> s.folderPaths[id] } ?: "",
                     syncStatus = nextActive?.let { id -> s.syncStatuses[id] } ?: "",
                     events = s.events.filterNot { it.startsWith("[" + vault.name + "] ") },
+                    trashVaultId = s.trashVaultId?.takeIf { it != vault.id },
+                    trashItems = if (s.trashVaultId == vault.id) emptyList() else s.trashItems,
+                    trashHasMore = if (s.trashVaultId == vault.id) false else s.trashHasMore,
+                    trashConflictFileId = if (s.trashVaultId == vault.id) null else s.trashConflictFileId,
+                    trashStepUpRetryVaultId = s.trashStepUpRetryVaultId?.takeIf { it != vault.id },
                     phase = if (open.isEmpty() && s.phase == AppPhase.SYNC) AppPhase.VAULTS else s.phase,
                     selectedTab = if (open.isEmpty()) MainTab.SPACES else s.selectedTab
                 )
@@ -1425,7 +1847,15 @@ class RsyncAppController(
                 offline = false,
                 userId = "",
                 pendingRecoveryKey = null,
-                vaultKeyInfo = emptyMap()
+                vaultKeyInfo = emptyMap(),
+                deletedVaultIds = emptySet(),
+                stepUpRequired = false,
+                quotaExceeded = false,
+                trashVaultId = null,
+                trashItems = emptyList(),
+                trashHasMore = false,
+                trashConflictFileId = null,
+                trashStepUpRetryVaultId = null
             )
         }
     }
@@ -1453,7 +1883,12 @@ class RsyncAppController(
                     syncStatus = "",
                     syncStatuses = emptyMap(),
                     unlockedVaultIds = emptySet(),
-                    error = null
+                    error = null,
+                    trashVaultId = null,
+                    trashItems = emptyList(),
+                    trashHasMore = false,
+                    trashConflictFileId = null,
+                    trashStepUpRetryVaultId = null
                 )
             }
             log("已锁定：本机保存的 Vault 密钥已清除，重新打开空间需输入主口令")
@@ -1515,7 +1950,13 @@ class RsyncAppController(
 
     /** Maps an API failure to a localization key by status/code family. */
     private fun apiErrorKey(e: ApiException): String = when {
+        e.code == "step_up_required" -> "err_step_up_required"
+        e.code == "vault_deleted" -> "err_vault_deleted"
+        e.code == "quota_exceeded" || e.status == 413 -> "err_quota_exceeded"
+        e.code == "session_revoked" -> "err_session_expired"
         e.code == "email_not_verified" -> "err_email_not_verified"
+        e.code == "step_up_required" -> "err_step_up_required"
+        e.code == "path_conflict" -> "err_restore_path_conflict"
         e.code.contains("turnstile", ignoreCase = true) ||
             e.code.contains("captcha", ignoreCase = true) -> "err_turnstile_failed"
         e.status == 401 || e.status == 403 -> "err_auth_failed"
@@ -1546,7 +1987,22 @@ class RsyncAppController(
             } catch (e: AppErrorException) {
                 if (!silent) update { it.copy(error = errorKey(e.key, e.arg)) }
             } catch (e: ApiException) {
-                if (!silent) update { it.copy(error = errorKey(apiErrorKey(e), e.code)) }
+                if (!silent) {
+                    val arg = when {
+                        e.code == "rate_limited" || e.status == 429 ->
+                            e.details?.retryAfterSeconds?.toString() ?: e.code
+                        e.code == "quota_exceeded" ->
+                            listOfNotNull(e.details?.usedBytes, e.details?.quotaBytes)
+                                .joinToString("/").ifEmpty { e.code }
+                        else -> e.code
+                    }
+                    update {
+                        it.copy(
+                            error = errorKey(apiErrorKey(e), arg),
+                            quotaExceeded = it.quotaExceeded || e.code == "quota_exceeded"
+                        )
+                    }
+                }
             } catch (e: ServerUrlException) {
                 if (!silent) update {
                     it.copy(
@@ -1604,6 +2060,7 @@ class RsyncAppController(
 
     private companion object {
         const val FILE_REFRESH_COALESCE_MS = 200L
+        const val TRASH_PAGE_SIZE = 50
         const val SILENT_REFRESH_DEBOUNCE_MS = 5_000L
     }
 }

@@ -48,6 +48,22 @@ data class PendingRecoveryKey(
             "keyVersion=$keyVersion, warningKey=$warningKey)"
 }
 
+/**
+ * One recycle-bin entry with its path already decrypted locally.
+ * [path] is null when decryption failed (wrong/corrupt key material for
+ * this entry); the UI then shows a placeholder but restore-by-rename is
+ * still possible. [currentRevision] is the file's current (tombstone)
+ * revision, sent back as `expected_revision` on restore.
+ */
+data class TrashEntry(
+    val fileId: String,
+    val path: String?,
+    val lastContentVersionId: String,
+    val currentRevision: Long,
+    val ciphertextBytes: Long,
+    val deletedAt: Long
+)
+
 /** Last known key-envelope facts per vault (updated on fetch/rotation). */
 data class VaultKeyInfo(
     val keyVersion: Int,
@@ -112,8 +128,9 @@ data class AppState(
     val serverConfigBaseUrl: String = "",
     /**
      * Turnstile site key from `GET /api/v1/config`; meaningful only when
-     * [serverConfigStatus] is LOADED. Null then means the deployer did
-     * not configure Turnstile. Public value, safe to render/log.
+     * [serverConfigStatus] is LOADED. Null then means only that the
+     * deployer did not configure a site key for embedding — the server
+     * may still enforce Turnstile. Public value, safe to render/log.
      */
     val turnstileSiteKey: String? = null,
     /** Server requires email verification before a session exists. */
@@ -122,7 +139,45 @@ data class AppState(
      * Non-error auth notice localization key (e.g. registration succeeded
      * but the email must be verified first). Shown on the auth screen.
      */
-    val authNotice: String? = null
+    val authNotice: String? = null,
+    /**
+     * Vaults the server reported as terminally deleted (`410
+     * vault_deleted`) this session. Their engines are stopped and they
+     * must not be reopened/retried; the UI should present them as
+     * deleted (local files are untouched). Cleared on logout/login.
+     */
+    val deletedVaultIds: Set<String> = emptySet(),
+    /**
+     * True when a step-up operation (history purge) still failed with
+     * `step_up_required` after a refresh attempt: the UI should guide
+     * the user to sign in again, then retry the purge. Cleared on a
+     * successful purge or a fresh login.
+     */
+    val stepUpRequired: Boolean = false,
+    /**
+     * True while uploads are paused after `413 quota_exceeded`
+     * (details in the error banner / audit log). The UI should prompt
+     * cleaning history versions; cleared when an upload succeeds again
+     * or the vault list refreshes under quota.
+     */
+    val quotaExceeded: Boolean = false,
+    /** Vault whose recycle bin [trashItems] belong to (null = not loaded). */
+    val trashVaultId: String? = null,
+    /** Loaded recycle-bin page(s) for [trashVaultId], newest deletion first. */
+    val trashItems: List<TrashEntry> = emptyList(),
+    /** Server reported more recycle-bin entries beyond [trashItems]. */
+    val trashHasMore: Boolean = false,
+    /**
+     * File whose restore hit `409 path_conflict`: an active file already
+     * occupies the original path. The UI opens rename-restore for it.
+     */
+    val trashConflictFileId: String? = null,
+    /**
+     * Vault whose trash purge was refused with `step_up_required` even
+     * after an automatic token refresh + retry. The UI offers an explicit
+     * "refresh session and retry" entry while this is set.
+     */
+    val trashStepUpRetryVaultId: String? = null
 ) {
     val busy: Boolean get() = busyCount > 0
 }
@@ -149,6 +204,18 @@ interface RsyncController {
     suspend fun refreshServerConfig()
     suspend fun login(email: String, password: String, turnstileToken: String, deviceName: String)
     suspend fun register(email: String, password: String, turnstileToken: String, deviceName: String)
+    /**
+     * Asks the server to resend the verification email. The endpoint
+     * always succeeds generically (no account-existence leak), so the
+     * resulting [AppState.authNotice] is worded conditionally.
+     */
+    suspend fun resendVerificationEmail(email: String)
+    /**
+     * Asks the server to mail a login-password reset link. Turnstile-gated
+     * like login; always succeeds generically. Does not affect the E2EE
+     * master passphrase.
+     */
+    suspend fun forgotPassword(email: String, turnstileToken: String)
     suspend fun refreshVaults(silent: Boolean = false)
     /**
      * Creates a vault plus a recovery key, upgrading it to AAD v2.
@@ -192,6 +259,27 @@ interface RsyncController {
     fun backToVaults()
     fun clearError()
     suspend fun purgeHistory(vault: VaultDto, mode: String, days: Int? = null, keepCount: Int? = null, dryRun: Boolean = true)
+    /**
+     * Loads the recycle bin of an unlocked/open vault into
+     * [AppState.trashItems] (paths decrypted locally). [append] fetches
+     * the next page via the composite (deleted_at, file_id) cursor;
+     * otherwise the list restarts from the newest deletion.
+     */
+    suspend fun loadTrash(vaultId: String, append: Boolean = false)
+    /**
+     * Restores a recycle-bin entry's last content version. [newPath]
+     * non-blank restores under a different path (rename-restore, the
+     * recovery for `path_conflict`); blank/null restores the original
+     * path. On conflict [AppState.trashConflictFileId] is set.
+     */
+    suspend fun restoreTrashItem(vaultId: String, fileId: String, newPath: String? = null)
+    /**
+     * Permanently empties the recycle bin (`history/purge` mode
+     * `deleted_only`). Handles `step_up_required` by refreshing the
+     * session and retrying once; if still refused,
+     * [AppState.trashStepUpRetryVaultId] is set for an explicit retry.
+     */
+    suspend fun emptyTrash(vaultId: String)
     suspend fun updatePolicy(vault: VaultDto, retentionDays: Int, maxVersions: Int)
     suspend fun deleteVault(vault: VaultDto)
     suspend fun loadSessions(silent: Boolean = false)

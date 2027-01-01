@@ -7,7 +7,8 @@ package com.rsync.shared.app
  * - [UNKNOWN]: not fetched yet for this address.
  * - [LOADING]: fetch in flight.
  * - [LOADED]: server answered; [AppState.turnstileSiteKey] is meaningful
- *   (null = deployer did not configure Turnstile).
+ *   (null = deployer did not configure a site key; that alone does not
+ *   mean verification is off — see [TURNSTILE_NOT_CONFIGURED_TOKEN]).
  * - [FAILED]: fetch failed (offline, or an older server without the
  *   endpoint). Degrade to the manual-token flow; never guess that
  *   Turnstile is off.
@@ -48,6 +49,35 @@ fun resolveTurnstileToken(
         null
     }
 }
+
+/**
+ * How long a fetched `GET /api/v1/config` may be reused for the same
+ * server address. The protocol says not to cache config long-term and
+ * to fetch it before login/register (a deployer may rotate the
+ * Turnstile site key or toggle email verification); five minutes keeps
+ * typing on the auth screen from refetching per keystroke while still
+ * picking up deployer changes within one sitting. A login/register
+ * failure additionally invalidates the cache immediately (see
+ * AppController), and an address change always refetches.
+ */
+const val SERVER_CONFIG_TTL_MILLIS: Long = 5 * 60_000L
+
+/**
+ * True when a config fetched for [fetchedFor] at [fetchedAtMillis] may
+ * still serve [target] at [nowMillis]. Pure so the TTL/address rules
+ * are unit-testable without the controller or network.
+ */
+fun isServerConfigFresh(
+    fetchedFor: String?,
+    fetchedAtMillis: Long,
+    target: String,
+    nowMillis: Long,
+    ttlMillis: Long = SERVER_CONFIG_TTL_MILLIS
+): Boolean =
+    fetchedFor == target &&
+        fetchedAtMillis > 0 &&
+        nowMillis >= fetchedAtMillis &&
+        nowMillis - fetchedAtMillis < ttlMillis
 
 /**
  * Site keys are public, but they are interpolated into the widget page,

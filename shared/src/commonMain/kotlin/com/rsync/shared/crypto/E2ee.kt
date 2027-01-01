@@ -125,6 +125,9 @@ object E2eeEngine {
     private const val MAX_ENCRYPTED_PATH_CHARS = 1024 * 1024
     private const val MAX_ENCRYPTED_META_CHARS = 16 * 1024 * 1024
 
+    /** Server-enforced `encrypted_meta` length cap on commit (protocol 1.4). */
+    const val SERVER_MAX_ENCRYPTED_META_CHARS = 65_536
+
     // Written under initMutex, read lock-free from arbitrary threads at
     // every libsodium entry point, hence @Volatile.
     @Volatile
@@ -655,7 +658,19 @@ object E2eeEngine {
         val nonce = randomBytes(NONCE_BYTES)
         val plaintext = Json { encodeDefaults = true }.encodeToString(EncryptedMetaPlain.serializer(), meta).encodeToByteArray()
         val ciphertext = xchachaEncrypt(plaintext, metaAad(vaultId, fileId), nonce, pathKey)
-        return Base64Url.encode(wireEnvelope(nonce, ciphertext))
+        val encoded = Base64Url.encode(wireEnvelope(nonce, ciphertext))
+        // Server hard limit (protocol section 1.4). The sync engine
+        // prechecks file size before uploading, so reaching this means
+        // a caller bypassed it; fail here instead of emitting a meta
+        // every commit would reject. (Decrypt stays permissive above
+        // this bound for legacy/foreign data.)
+        if (encoded.length > SERVER_MAX_ENCRYPTED_META_CHARS) {
+            throw CryptoException(
+                "encrypted_meta ${encoded.length} chars exceeds server limit " +
+                    "$SERVER_MAX_ENCRYPTED_META_CHARS (chunk_plain_hashes=${meta.chunkPlainHashes.size})"
+            )
+        }
+        return encoded
     }
 
     fun decryptMeta(pathKey: ByteArray, vaultId: String, fileId: String, encryptedMeta: String): EncryptedMetaPlain {

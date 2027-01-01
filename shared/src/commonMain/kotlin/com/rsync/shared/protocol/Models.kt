@@ -39,6 +39,30 @@ data class RegisterStatusResponse(
     val status: String = ""
 )
 
+/**
+ * `POST /auth/resend-verification` body. The server always answers
+ * `200 {"status":"ok"}` (rate limits aside) whether or not the account
+ * exists, so the client must not present the outcome as proof either way.
+ */
+@Serializable
+data class ResendVerificationRequest(
+    val email: String
+)
+
+/**
+ * `POST /auth/forgot-password` body. Like resend-verification the server
+ * always answers `200 {"status":"ok"}`; resetting changes only the login
+ * password, never the E2EE master passphrase or VaultKey.
+ */
+@Serializable
+data class ForgotPasswordRequest(
+    val email: String,
+    val turnstileToken: String
+) {
+    override fun toString(): String =
+        "ForgotPasswordRequest(email=$email, turnstileToken=<redacted>)"
+}
+
 @Serializable
 data class UserDto(
     val id: String,
@@ -124,11 +148,21 @@ data class DashboardResponse(
     val vaults: List<VaultDto> = emptyList()
 )
 
+/**
+ * `POST /vaults` body. [retentionDays]/[maxVersions] are optional on the
+ * server (`Option<i64>`): omitting them lets the deployer's
+ * `DEFAULT_RETENTION_DAYS` / `DEFAULT_MAX_VERSIONS_PER_FILE` apply, so
+ * they default to null here and — with `explicitNulls = false` in
+ * [com.rsync.shared.apiJson] — are left out of the JSON entirely instead
+ * of pinning every new vault to a client-hardcoded 30/30. Only send a
+ * value when the user explicitly chose a policy at creation time
+ * (server ranges: retention 1..3650, max versions 1..1000).
+ */
 @Serializable
 data class CreateVaultRequest(
     val name: String,
-    val retentionDays: Int = 30,
-    val maxVersions: Int = 30,
+    val retentionDays: Int? = null,
+    val maxVersions: Int? = null,
     val keyEnvelope: KeyEnvelopeDto
 )
 
@@ -219,11 +253,18 @@ data class ChangeItem(
     val fileId: String,
     val versionId: String,
     val revision: Long,
-    val encryptedPath: String,
-    val pathHash: String,
-    val encryptedMeta: String,
-    val ciphertextBytes: Long,
-    val chunks: List<String>,
+    // Snapshot fields are nullable on the wire: when the version a
+    // changelog row points at has been purged, the server nulls
+    // encrypted_path / path_hash / encrypted_meta / ciphertext_bytes /
+    // chunks (chunks is null, not []) and only file_id / op / revision /
+    // deleted_at remain for late clients to apply the change by id.
+    // Modelling them non-null made one purged row fail decoding of the
+    // whole changes page, wedging the pull cursor forever.
+    val encryptedPath: String? = null,
+    val pathHash: String? = null,
+    val encryptedMeta: String? = null,
+    val ciphertextBytes: Long? = null,
+    val chunks: List<String>? = null,
     val deletedAt: Long? = null,
     val updatedAt: Long = 0
 )

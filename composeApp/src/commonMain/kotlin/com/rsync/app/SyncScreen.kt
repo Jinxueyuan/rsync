@@ -23,13 +23,24 @@ import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
@@ -42,6 +53,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rsync.app.ui.AppCard
+import com.rsync.app.ui.AppTextField
+import com.rsync.app.ui.ConfirmDialog
 import com.rsync.app.ui.AppTheme
 import com.rsync.app.ui.EmptyStateView
 import com.rsync.app.ui.SectionHeader
@@ -50,10 +63,12 @@ import com.rsync.app.ui.Tone
 import com.rsync.app.ui.UsageMeter
 import com.rsync.app.ui.formatBytes
 import com.rsync.app.ui.monoStyle
+import com.rsync.app.ui.relativeTime
 import com.rsync.shared.app.AppState
 import com.rsync.shared.app.MainTab
 import com.rsync.shared.app.RsyncController
 import com.rsync.shared.app.SyncFileEntry
+import com.rsync.shared.app.TrashEntry
 import kotlinx.coroutines.launch
 
 /**
@@ -66,11 +81,83 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
     val activeId = state.activeVaultId ?: state.selectedVault?.id
     val vault = state.selectedVault
     val vaultFiles = remember(state.files, activeId) { state.files.filter { it.vaultId == activeId } }
+    var renameTarget by remember { mutableStateOf<TrashEntry?>(null) }
+    var renameDraft by remember { mutableStateOf("") }
+    var confirmEmptyTrash by remember { mutableStateOf(false) }
+    // Load the active vault's recycle bin once per vault; refresh /
+    // load-more are explicit actions below.
+    LaunchedEffect(activeId, state.trashVaultId) {
+        if (activeId != null && state.trashVaultId != activeId) {
+            controller.loadTrash(activeId)
+        }
+    }
+    // A restore that hit path_conflict opens rename-restore for that
+    // entry with a suggested non-conflicting name.
+    LaunchedEffect(state.trashConflictFileId) {
+        val conflictId = state.trashConflictFileId ?: return@LaunchedEffect
+        val entry = state.trashItems.firstOrNull { it.fileId == conflictId }
+            ?: return@LaunchedEffect
+        renameTarget = entry
+        renameDraft = entry.path?.let { suggestedRestorePath(it) } ?: ""
+    }
     val usage = remember(state.vaults) {
         Triple(
             state.vaults.sumOf { it.currentBytes },
             state.vaults.sumOf { it.historyBytes },
             state.vaults.sumOf { it.reclaimingBytes }
+        )
+    }
+
+    renameTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            title = { Text(t("trash_restore_rename")) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(AppTheme.spacing.md)) {
+                    Text(
+                        t("trash_restore_rename_note"),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = AppTheme.colors.textDim
+                    )
+                    AppTextField(
+                        value = renameDraft,
+                        onValueChange = { renameDraft = it },
+                        label = t("trash_new_path"),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val vaultId = activeId
+                        val draft = renameDraft
+                        renameTarget = null
+                        if (vaultId != null) {
+                            scope.launch {
+                                controller.restoreTrashItem(vaultId, target.fileId, draft)
+                            }
+                        }
+                    },
+                    enabled = !state.busy && renameDraft.isNotBlank()
+                ) { Text(t("trash_restore")) }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTarget = null }) { Text(t("cancel")) }
+            }
+        )
+    }
+    if (confirmEmptyTrash && vault != null) {
+        ConfirmDialog(
+            title = t("trash_empty_confirm_title"),
+            message = t("trash_empty_confirm_message", vault.name),
+            confirmLabel = t("purge_deleted_only"),
+            dismissLabel = t("cancel"),
+            onConfirm = {
+                confirmEmptyTrash = false
+                scope.launch { controller.emptyTrash(vault.id) }
+            },
+            onDismiss = { confirmEmptyTrash = false }
         )
     }
 
@@ -143,6 +230,112 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
             } else {
                 items(vaultFiles, key = { it.fileId }) { entry ->
                     FileRow(entry)
+                }
+            }
+            item(key = "trash-header") {
+                SectionHeader(
+                    title = t("trash_title"),
+                    subtitle = t(
+                        "trash_n",
+                        if (state.trashVaultId == vault.id) state.trashItems.size else 0
+                    ),
+                    action = {
+                        Row {
+                            TextButton(
+                                onClick = { scope.launch { controller.loadTrash(vault.id) } },
+                                enabled = !state.busy
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Refresh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp),
+                                    tint = AppTheme.colors.accent
+                                )
+                                Spacer(Modifier.width(AppTheme.spacing.xs))
+                                Text(
+                                    t("trash_refresh"),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = AppTheme.colors.accent
+                                )
+                            }
+                            TextButton(
+                                onClick = { confirmEmptyTrash = true },
+                                enabled = !state.busy && state.trashVaultId == vault.id &&
+                                    state.trashItems.isNotEmpty()
+                            ) {
+                                Icon(
+                                    Icons.Rounded.DeleteSweep,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp),
+                                    tint = AppTheme.colors.danger
+                                )
+                                Spacer(Modifier.width(AppTheme.spacing.xs))
+                                Text(
+                                    t("purge_deleted_only"),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = AppTheme.colors.danger
+                                )
+                            }
+                        }
+                    }
+                )
+            }
+            if (state.trashStepUpRetryVaultId == vault.id) {
+                item(key = "trash-step-up") {
+                    Column {
+                        Text(
+                            t("err_step_up_required"),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AppTheme.colors.warn
+                        )
+                        TextButton(
+                            onClick = { scope.launch { controller.emptyTrash(vault.id) } },
+                            enabled = !state.busy
+                        ) {
+                            Text(
+                                t("trash_step_up_retry"),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = AppTheme.colors.accent
+                            )
+                        }
+                    }
+                }
+            }
+            if (state.trashVaultId == vault.id && state.trashItems.isEmpty()) {
+                item(key = "trash-empty") {
+                    EmptyStateView(
+                        icon = Icons.Rounded.History,
+                        title = t("trash_title"),
+                        message = t("trash_empty_desc")
+                    )
+                }
+            } else if (state.trashVaultId == vault.id) {
+                items(state.trashItems, key = { "trash-" + it.fileId }) { entry ->
+                    TrashRow(
+                        entry = entry,
+                        busy = state.busy,
+                        onRestore = {
+                            scope.launch { controller.restoreTrashItem(vault.id, entry.fileId) }
+                        },
+                        onRenameRestore = {
+                            renameTarget = entry
+                            renameDraft = entry.path?.let { suggestedRestorePath(it) } ?: ""
+                        }
+                    )
+                }
+                if (state.trashHasMore) {
+                    item(key = "trash-more") {
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch { controller.loadTrash(vault.id, append = true) }
+                            },
+                            enabled = !state.busy,
+                            modifier = Modifier.fillMaxWidth().height(44.dp),
+                            shape = MaterialTheme.shapes.small
+                        ) {
+                            Text(t("trash_load_more"), style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
                 }
             }
             item(key = "events-header") {
@@ -373,4 +566,83 @@ private fun FileRow(entry: SyncFileEntry) {
             tone = if (entry.deleted) Tone.Danger else Tone.Accent
         )
     }
+}
+
+/** One recycle-bin entry: decrypted path, deletion time/size, restore actions. */
+@Composable
+private fun TrashRow(
+    entry: TrashEntry,
+    busy: Boolean,
+    onRestore: () -> Unit,
+    onRenameRestore: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = AppTheme.spacing.sm),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(32.dp)
+                .clip(MaterialTheme.shapes.small)
+                .background(AppTheme.colors.surfaceAlt),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                Icons.Rounded.History,
+                contentDescription = null,
+                tint = AppTheme.colors.textFaint,
+                modifier = Modifier.size(16.dp)
+            )
+        }
+        Spacer(Modifier.width(AppTheme.spacing.md))
+        Column(Modifier.weight(1f)) {
+            Text(
+                entry.path ?: t("trash_path_undecryptable"),
+                style = MaterialTheme.typography.bodyMedium,
+                color = AppTheme.colors.textDim,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                t(
+                    "trash_deleted_at",
+                    relativeTime(entry.deletedAt),
+                    formatBytes(entry.ciphertextBytes)
+                ),
+                style = monoStyle(11.sp),
+                color = AppTheme.colors.textFaint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Spacer(Modifier.width(AppTheme.spacing.sm))
+        TextButton(onClick = onRenameRestore, enabled = !busy) {
+            Text(t("trash_restore_rename"), style = MaterialTheme.typography.labelMedium)
+        }
+        OutlinedButton(
+            onClick = onRestore,
+            enabled = !busy,
+            shape = MaterialTheme.shapes.small,
+            modifier = Modifier.height(40.dp)
+        ) {
+            Icon(Icons.Rounded.Restore, contentDescription = null, modifier = Modifier.size(15.dp))
+            Spacer(Modifier.width(AppTheme.spacing.xs))
+            Text(t("trash_restore"), style = MaterialTheme.typography.labelMedium)
+        }
+    }
+}
+
+/** `dir/name.txt` -> `dir/name (restored).txt`, a rename-restore starting point. */
+private fun suggestedRestorePath(path: String): String {
+    val dir = path.substringBeforeLast('/', missingDelimiterValue = "")
+    val name = path.substringAfterLast('/')
+    val dot = name.lastIndexOf('.')
+    val renamed = if (dot > 0) {
+        name.substring(0, dot) + " (restored)" + name.substring(dot)
+    } else {
+        "$name (restored)"
+    }
+    return if (dir.isEmpty()) renamed else "$dir/$renamed"
 }
