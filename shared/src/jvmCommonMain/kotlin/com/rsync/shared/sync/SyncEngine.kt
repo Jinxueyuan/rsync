@@ -3027,7 +3027,10 @@ class SyncEngine(
         e is ApiException && (e.code == "session_revoked" || (e.status == 401 && e.code != "unauthorized"))
 
     private fun isTransient(e: Exception): Boolean = when (e) {
-        is ApiException -> e.status >= 500 || e.status == 429 || e.status == 408
+        // status 0 + network_* = transport failure (timeout/reset):
+        // no definitive server answer, retry on the next pull/scan.
+        is ApiException -> e.status >= 500 || e.status == 429 || e.status == 408 ||
+            (e.status == 0 && e.code.startsWith("network_"))
         is IOException -> true
         else -> false
     }

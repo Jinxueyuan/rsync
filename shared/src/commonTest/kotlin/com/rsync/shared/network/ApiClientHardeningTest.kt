@@ -7,6 +7,9 @@ import com.rsync.shared.protocol.SnapshotResponse
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.HttpClientEngineBase
 import io.ktor.client.engine.HttpClientEngineConfig
+import io.ktor.client.engine.HttpClientEngineCapability
+import io.ktor.client.plugins.HttpTimeout
+import io.ktor.client.plugins.HttpTimeoutCapability
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.plugins.websocket.WebSockets
 import io.ktor.client.request.HttpRequestData
@@ -59,6 +62,8 @@ class ApiClientHardeningTest {
         fun httpClient(): HttpClient {
             val engine = object : HttpClientEngineBase("fake") {
                 override val config: HttpClientEngineConfig = HttpClientEngineConfig()
+                override val supportedCapabilities: Set<HttpClientEngineCapability<*>> =
+                    setOf(HttpTimeoutCapability)
                 override suspend fun execute(data: HttpRequestData): HttpResponseData {
                     val recorded = Recorded(
                         data.method,
@@ -85,6 +90,7 @@ class ApiClientHardeningTest {
                 }
             }
             return HttpClient(engine) {
+                install(HttpTimeout)
                 install(ContentNegotiation) { json(apiJson) }
                 install(WebSockets)
             }
@@ -723,6 +729,81 @@ class ApiClientHardeningTest {
             assertEquals(0, revokedFake.count("/vaults/vlt_1"))
         } finally {
             revokedClient.close()
+        }
+    }
+
+    // -------------------------------------------------------------------
+    // Transport failures: wrapping, GET retry, no POST replay
+    // -------------------------------------------------------------------
+
+    @Test
+    fun getTransportFailureRetriesOnceAndRecovers() = runBlocking<Unit> {
+        var configAttempts = 0
+        val fake = FakeApi { req ->
+            when {
+                req.path.endsWith("/config") -> {
+                    configAttempts++
+                    if (configAttempts == 1) {
+                        throw IOException("Socket timeout has expired [url=https://example.com]")
+                    }
+                    Reply(
+                        200,
+                        """{"turnstile_site_key":null,"email_verification_enabled":false}"""
+                    )
+                }
+                else -> Reply(404, errorBody("not_found"))
+            }
+        }
+        val client = ApiClient("https://example.com", fake.httpClient())
+        try {
+            val config = client.fetchServerConfig()
+            assertEquals(2, configAttempts)
+            assertNull(config.turnstileSiteKey)
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun getTransportFailureExhaustsWrappedAsNetworkTimeout() = runBlocking<Unit> {
+        var configAttempts = 0
+        val fake = FakeApi { req ->
+            configAttempts++
+            throw IOException("Socket timeout has expired [url=https://example.com]")
+        }
+        val client = ApiClient("https://example.com", fake.httpClient())
+        try {
+            val error = assertFailsWith<ApiException> { client.fetchServerConfig() }
+            // Exactly one retry, then a typed/localized error: raw Ktor
+            // text (with URL) must not surface as the message.
+            assertEquals(2, configAttempts)
+            assertEquals(0, error.status)
+            assertEquals("network_timeout", error.code)
+            assertTrue(error.message.contains("超时"), error.message)
+            assertTrue(!error.message.contains("example.com"), error.message)
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun postTransportFailureNotReplayedWrappedAsNetworkError() = runBlocking<Unit> {
+        var loginAttempts = 0
+        val fake = FakeApi { req ->
+            loginAttempts++
+            throw IOException("connection reset")
+        }
+        val client = ApiClient("https://example.com", fake.httpClient())
+        try {
+            val error = assertFailsWith<ApiException> {
+                client.login("a@example.com", "pw", "turnstile", "dev_1", "pc")
+            }
+            // Turnstile tokens are single-use: never replay the POST.
+            assertEquals(1, loginAttempts)
+            assertEquals("network_error", error.code)
+            assertTrue(!error.message.contains("connection reset"), error.message)
+        } finally {
+            client.close()
         }
     }
 }

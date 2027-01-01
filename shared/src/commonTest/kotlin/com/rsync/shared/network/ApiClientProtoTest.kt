@@ -10,6 +10,9 @@ import com.rsync.shared.protocol.PurgeRequest
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.HttpClientEngineBase
 import io.ktor.client.engine.HttpClientEngineConfig
+import io.ktor.client.engine.HttpClientEngineCapability
+import io.ktor.client.plugins.HttpTimeout
+import io.ktor.client.plugins.HttpTimeoutCapability
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.plugins.websocket.WebSockets
 import io.ktor.client.request.HttpRequestData
@@ -60,6 +63,8 @@ class ApiClientProtoTest {
         fun httpClient(): HttpClient {
             val engine = object : HttpClientEngineBase("fake") {
                 override val config: HttpClientEngineConfig = HttpClientEngineConfig()
+                override val supportedCapabilities: Set<HttpClientEngineCapability<*>> =
+                    setOf(HttpTimeoutCapability)
                 override suspend fun execute(data: HttpRequestData): HttpResponseData {
                     val recorded = Recorded(
                         data.method,
@@ -86,6 +91,7 @@ class ApiClientProtoTest {
                 }
             }
             return HttpClient(engine) {
+                install(HttpTimeout)
                 install(ContentNegotiation) { json(apiJson) }
                 install(WebSockets)
             }

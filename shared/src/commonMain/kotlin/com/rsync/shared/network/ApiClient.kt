@@ -8,6 +8,7 @@ import com.rsync.shared.crypto.KeyEnvelopeDto
 import com.rsync.shared.nowMillis
 import com.rsync.shared.protocol.*
 import io.ktor.client.HttpClient
+import io.ktor.client.plugins.timeout
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
@@ -75,8 +76,9 @@ class ApiException(
     val code: String,
     override val message: String,
     /** Typed/sanitized details, or null when the server sent none usable. */
-    val details: ApiErrorDetails? = null
-) : Exception("$code ($status): $message") {
+    val details: ApiErrorDetails? = null,
+    cause: Throwable? = null
+) : Exception("$code ($status): $message", cause) {
     /** True for the terminal `410 vault_deleted` (stop syncing that vault). */
     val isVaultDeleted: Boolean get() = code == "vault_deleted"
 
@@ -623,6 +625,13 @@ internal const val MAX_RETRY_AFTER_SECONDS = 86_400L
 /** Total attempts for one [ApiClient.commit] call (initial + retries). */
 internal const val COMMIT_MAX_ATTEMPTS = 3
 
+/** Per-request timeouts for small JSON REST calls (see ApiClient.send). */
+internal const val REST_SOCKET_TIMEOUT_MS = 30_000L
+internal const val REST_REQUEST_TIMEOUT_MS = 60_000L
+
+/** Pause before the single transparent GET transport retry. */
+internal const val TRANSPORT_RETRY_DELAY_MS = 500L
+
 /** First commit-retry backoff; doubles per failed attempt (250ms, 500ms). */
 internal const val COMMIT_RETRY_BASE_DELAY_MILLIS = 250L
 
@@ -646,7 +655,8 @@ internal const val COMMIT_RETRY_AFTER_MAX_MILLIS = 5_000L
 internal fun isRetryableCommitError(error: Exception): Boolean = when (error) {
     is CancellationException -> false
     is ApiException ->
-        error.status == 408 || error.status == 429 || error.status in 500..599
+        error.isTransportFailure() ||
+            error.status == 408 || error.status == 429 || error.status in 500..599
     is IOException -> true
     else -> false
 }
@@ -784,6 +794,32 @@ private suspend fun HttpResponse.toAuthError(turnstileGated: Boolean = false): A
     }
 }
 
+/**
+ * Wraps a transport-level failure (no HTTP response at all: socket /
+ * connect / request timeout, connection reset, DNS, TLS) into a typed
+ * [ApiException] with status 0 and a fixed local message. Raw Ktor /
+ * OkHttp exception text ("Socket timeout has expired [url=...]") must
+ * never reach UI or logs: it is unlocalized and embeds the request URL.
+ * Timeout flavours get `network_timeout`, everything else
+ * `network_error`; callers retry/branch on the code, and the original
+ * exception survives only as [ApiException.cause] for diagnosis.
+ */
+internal fun transportApiException(e: Exception): ApiException {
+    if (e is ApiException) return e
+    val name = e::class.simpleName.orEmpty()
+    val timedOut = name.contains("Timeout", ignoreCase = true) ||
+        e.message?.contains("timeout", ignoreCase = true) == true
+    return if (timedOut) {
+        ApiException(0, "network_timeout", "网络连接超时，请检查网络后重试", cause = e)
+    } else {
+        ApiException(0, "network_error", "网络连接失败，请检查网络与服务器地址", cause = e)
+    }
+}
+
+/** True for transport failures worth an automatic retry (see above). */
+internal fun ApiException.isTransportFailure(): Boolean =
+    status == 0 && (code == "network_timeout" || code == "network_error")
+
 class ApiClient(
     baseUrl: String,
     val http: HttpClient = createHttpClient(),
@@ -912,7 +948,8 @@ class ApiClient(
         contentType: ContentType? = null,
         accessToken: String? = null,
         rawBytes: ByteArray? = null,
-        acceptBytes: Boolean = false
+        acceptBytes: Boolean = false,
+        blobTransfer: Boolean = false
     ): HttpResponse {
         // accessToken is explicit: null means "send no Authorization header"
         // (login/register/refresh), never "fall back to the stored token".
@@ -921,18 +958,48 @@ class ApiClient(
             throw ApiException(0, "token_origin_mismatch", "登录令牌与当前服务器不匹配，已清除")
         }
         val token = accessToken
-        return http.request(url(path)) {
-            this.method = method
-            if (token != null) header(HttpHeaders.Authorization, "Bearer $token")
-            if (contentType != null) header(HttpHeaders.ContentType, contentType.toString())
-            if (rawBytes != null) {
-                setBody(rawBytes)
-            } else if (body != null) {
-                setBody(body)
+        suspend fun attempt(): HttpResponse = try {
+            http.request(url(path)) {
+                this.method = method
+                if (token != null) header(HttpHeaders.Authorization, "Bearer $token")
+                if (contentType != null) header(HttpHeaders.ContentType, contentType.toString())
+                if (rawBytes != null) {
+                    setBody(rawBytes)
+                } else if (body != null) {
+                    setBody(body)
+                }
+                if (!blobTransfer) {
+                    // Tiered timeouts: small JSON calls fail fast instead
+                    // of hanging on a half-open pooled connection (VPN /
+                    // network switch) for the full engine-level 90s socket
+                    // timeout, which is sized for 2 MiB blob transfers and
+                    // the WS heartbeat. Blob up/download keeps the
+                    // engine-level defaults.
+                    timeout {
+                        socketTimeoutMillis = REST_SOCKET_TIMEOUT_MS
+                        requestTimeoutMillis = REST_REQUEST_TIMEOUT_MS
+                    }
+                }
+                if (acceptBytes) {
+                    // Caller reads bytes from the response body.
+                }
             }
-            if (acceptBytes) {
-                // Caller reads bytes from the response body.
-            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw transportApiException(e)
+        }
+        return try {
+            attempt()
+        } catch (e: ApiException) {
+            // One transparent retry for idempotent GETs: the classic
+            // failure is a dead pooled connection after a network/VPN
+            // switch, and the retry lands on a fresh connection. POSTs
+            // are never replayed here (Turnstile tokens are single-use;
+            // commit has its own idempotency-key retry).
+            if (method != HttpMethod.Get || !e.isTransportFailure()) throw e
+            delay(TRANSPORT_RETRY_DELAY_MS)
+            attempt()
         }
     }
 
@@ -998,11 +1065,12 @@ class ApiClient(
         body: String? = null,
         contentType: ContentType? = null,
         rawBytes: ByteArray? = null,
-        idempotentPost: Boolean = false
+        idempotentPost: Boolean = false,
+        blobTransfer: Boolean = false
     ): HttpResponse {
         refreshIfExpiringSoon()
         val usedToken = tokens.accessToken
-        var resp = send(method, path, body, contentType, usedToken, rawBytes)
+        var resp = send(method, path, body, contentType, usedToken, rawBytes, blobTransfer = blobTransfer)
         if (resp.status == HttpStatusCode.Unauthorized) {
             val err = resp.toError()
             if (err.code == "unauthorized") {
@@ -1014,7 +1082,7 @@ class ApiClient(
                         "登录状态已刷新，请重试 (HTTP ${err.status})"
                     )
                 }
-                resp = send(method, path, body, contentType, tokens.accessToken, rawBytes)
+                resp = send(method, path, body, contentType, tokens.accessToken, rawBytes, blobTransfer = blobTransfer)
             } else {
                 // session_revoked (or any other 401): login state is
                 // gone; clear it and let the controller tear down.
@@ -1033,7 +1101,7 @@ class ApiClient(
             val err = resp.toError()
             if (err.code != "step_up_required") throw noteTerminalError(path, err)
             refreshAccessToken(tokens.accessToken)
-            resp = send(method, path, body, contentType, tokens.accessToken, rawBytes)
+            resp = send(method, path, body, contentType, tokens.accessToken, rawBytes, blobTransfer = blobTransfer)
             if (!resp.status.isSuccess()) throw noteTerminalError(path, resp.toError())
             return resp
         }
@@ -1093,7 +1161,17 @@ class ApiClient(
     }
 
     private suspend inline fun <reified T> decode(resp: HttpResponse): T {
-        val text = resp.readBodyLimited(MAX_JSON_RESPONSE_BYTES).decodeToString()
+        val text = try {
+            resp.readBodyLimited(MAX_JSON_RESPONSE_BYTES).decodeToString()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ApiException) {
+            throw e
+        } catch (e: Exception) {
+            // Body-read stall/reset after headers arrived is still a
+            // transport failure, not a decode error.
+            throw transportApiException(e)
+        }
         return apiJson.decodeFromString<T>(text)
     }
 
@@ -1475,14 +1553,21 @@ class ApiClient(
         require(bytes.size <= MAX_BLOB_RESPONSE_BYTES) { "blob exceeds maximum chunk size" }
         authorize(
             HttpMethod.Put, path,
-            contentType = ContentType.Application.OctetStream, rawBytes = bytes
+            contentType = ContentType.Application.OctetStream, rawBytes = bytes,
+            blobTransfer = true
         ).discardBody()
     }
 
     suspend fun downloadBlob(vaultId: String, hash: String): ByteArray {
         val path = "/vaults/${idSegment("vaultId", vaultId)}/blobs/${hashSegment(hash)}"
-        val resp = authorize(HttpMethod.Get, path)
-        return resp.readBodyLimited(MAX_BLOB_RESPONSE_BYTES)
+        val resp = authorize(HttpMethod.Get, path, blobTransfer = true)
+        return try {
+            resp.readBodyLimited(MAX_BLOB_RESPONSE_BYTES)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw transportApiException(e)
+        }
     }
 
     /**

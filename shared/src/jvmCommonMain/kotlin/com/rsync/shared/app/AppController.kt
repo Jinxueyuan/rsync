@@ -2495,6 +2495,7 @@ class RsyncAppController(
         e.status == 409 -> "err_conflict"
         e.status == 429 -> "err_rate_limited"
         e.status >= 500 -> "err_server"
+        e.code == "network_timeout" -> "err_network_timeout"
         e.status == 0 -> "err_network"
         e.status == 400 || e.status == 422 -> "err_bad_request"
         else -> "err_api"

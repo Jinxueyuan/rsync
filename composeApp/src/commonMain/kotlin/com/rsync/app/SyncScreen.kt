@@ -616,7 +616,18 @@ private fun statusLabel(raw: String): String {
         "scan_delete_aborted" -> t("status_scan_delete_aborted")
         "root_missing" -> t("status_root_missing")
         "root_unreadable" -> t("status_root_unreadable")
-        else -> if (head.endsWith("_failed")) t("status_failed", tail) else raw
+        else -> when {
+            // Transport failures arrive as *_failed:<localized message>
+            // (older builds embedded raw Ktor text); never show either
+            // verbatim — map to a localized, actionable label.
+            raw.contains("网络连接超时") || raw.contains("Socket timeout") ||
+                raw.contains("network_timeout") ->
+                t("status_failed", t("status_network_timeout"))
+            raw.contains("网络连接失败") || raw.contains("network_error") ->
+                t("status_failed", t("status_network_error"))
+            head.endsWith("_failed") -> t("status_failed", tail)
+            else -> raw
+        }
     }
 }
 
