@@ -258,7 +258,7 @@ private class AndroidSafBridge(
 
         try {
             val root = DocumentFile.fromTreeUri(context, treeUri)
-            if (!root.exists() || !root.isDirectory) {
+            if (root == null || !root.exists() || !root.isDirectory) {
                 throw BridgeAbort("root_missing")
             }
         } catch (e: BridgeAbort) {
