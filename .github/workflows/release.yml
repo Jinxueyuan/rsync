@@ -63,7 +63,7 @@ jobs:
             echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/android-release.keystore"
             export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/android-release.keystore"
           fi
-          ./gradlew :shared:desktopTest :composeApp:assembleRelease --no-daemon -PappVersionName=${GITHUB_REF_NAME#v}
+          ./gradlew :shared:desktopTest :composeApp:desktopTest :composeApp:assembleRelease --no-daemon -PappVersionName=${GITHUB_REF_NAME#v}
 
       - name: Collect Android release artifact
         run: |

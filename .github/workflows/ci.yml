@@ -5,6 +5,7 @@ on:
     branches:
       - main
   pull_request:
+  workflow_dispatch:
 
 # CI only reads the repo and builds; it never publishes anything.
 permissions:
@@ -17,7 +18,7 @@ concurrency:
 
 jobs:
   build:
-    name: Test, assemble debug APK and lint
+    name: Test, compile Desktop/Android, assemble debug APK and lint
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -38,8 +39,35 @@ jobs:
       - name: Make Gradle wrapper executable
         run: chmod +x gradlew
 
-      - name: Run unit tests, assemble debug APK and lint
-        run: ./gradlew :shared:desktopTest :composeApp:assembleDebug :composeApp:lintDebug --no-daemon
+      - name: Run unit tests, compile Desktop, assemble debug APK and lint
+        run: ./gradlew :shared:desktopTest :composeApp:desktopTest :composeApp:compileKotlinDesktop :composeApp:assembleDebug :composeApp:lintDebug --no-daemon
+
+      - name: Publish unit test summary
+        if: always()
+        run: |
+          python3 - << 'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          print("### Unit Test Summary")
+          print("")
+          print("| Module | Tests | Failures | Errors | Skipped |")
+          print("| --- | ---: | ---: | ---: | ---: |")
+          grand_t = grand_f = grand_e = grand_s = 0
+          for mod in ("shared", "composeApp"):
+              d = Path(f"{mod}/build/test-results/desktopTest")
+              t = f = e = s = 0
+              if d.is_dir():
+                  for xml in sorted(d.glob("TEST-*.xml")):
+                      root = ET.parse(xml).getroot()
+                      t += int(root.attrib.get("tests", 0))
+                      f += int(root.attrib.get("failures", 0))
+                      e += int(root.attrib.get("errors", 0))
+                      s += int(root.attrib.get("skipped", 0))
+              grand_t += t; grand_f += f; grand_e += e; grand_s += s
+              print(f"| `:{mod}:desktopTest` | {t} | {f} | {e} | {s} |")
+          print(f"| **Total** | **{grand_t}** | **{grand_f}** | **{grand_e}** | **{grand_s}** |")
+          EOF
 
       - name: Upload debug APK
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -48,6 +76,18 @@ jobs:
           path: composeApp/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
+
+      - name: Upload test reports on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unit-test-reports-linux
+          path: |
+            shared/build/reports/tests/desktopTest/**
+            composeApp/build/reports/tests/desktopTest/**
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: Upload lint report on failure
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -55,6 +95,7 @@ jobs:
           name: lint-report
           path: composeApp/build/reports/lint-results-debug.*
           if-no-files-found: ignore
+          retention-days: 14
 
   windows-desktop:
     name: Build Windows desktop app (installer + portable)
@@ -78,7 +119,18 @@ jobs:
       # SmartScreen will warn because the binaries are unsigned.
       - name: Run unit tests and build Windows portable distributable and MSI installer
         shell: pwsh
-        run: .\gradlew.bat :shared:desktopTest :composeApp:createDistributable :composeApp:packageMsi --no-daemon
+        run: .\gradlew.bat :shared:desktopTest :composeApp:desktopTest :composeApp:createDistributable :composeApp:packageMsi --no-daemon
+
+      - name: Upload test reports on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unit-test-reports-windows
+          path: |
+            shared/build/reports/tests/desktopTest/**
+            composeApp/build/reports/tests/desktopTest/**
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Archive portable distributable and collect MSI
         shell: pwsh

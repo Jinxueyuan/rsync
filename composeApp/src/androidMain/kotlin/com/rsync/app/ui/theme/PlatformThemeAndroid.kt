@@ -5,6 +5,7 @@ import android.graphics.Color
 import android.os.Build
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.LocalActivity
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
@@ -16,6 +17,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.edit
 
 private const val THEME_PREFS_NAME = "rsync_ui_prefs"
 private const val THEME_MODE_KEY = "theme_mode"
@@ -45,7 +47,7 @@ actual fun rememberPlatformThemeMode(): Pair<ThemeMode, (ThemeMode) -> Unit> {
     }
     return mode to { next ->
         mode = next
-        prefs.edit().putString(THEME_MODE_KEY, next.name).apply()
+        prefs.edit { putString(THEME_MODE_KEY, next.name) }
     }
 }
 
@@ -61,13 +63,13 @@ actual fun rememberPlatformDynamicColor(): Pair<Boolean, (Boolean) -> Unit> {
     }
     return enabled to { next ->
         enabled = next
-        prefs.edit().putBoolean(DYNAMIC_COLOR_KEY, next).apply()
+        prefs.edit { putBoolean(DYNAMIC_COLOR_KEY, next) }
     }
 }
 
 @Composable
 actual fun ApplyPlatformSystemBars(darkTheme: Boolean) {
-    val activity = LocalContext.current as? ComponentActivity ?: return
+    val activity = LocalActivity.current as? ComponentActivity ?: return
     SideEffect {
         val barStyle = if (darkTheme) {
             SystemBarStyle.dark(Color.TRANSPARENT)
