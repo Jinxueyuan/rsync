@@ -96,7 +96,6 @@ private const val MAX_ROUND_ITERATIONS = 3
 private const val MAX_DEPTH = 64
 private const val MAX_ENTRIES = 200_000
 private const val TEMP_PREFIX = ".rsync-bridge-tmp-"
-private val INTERNAL_ROOT_NAMES = setOf(".sync-tmp", ".rsync-state")
 
 private class BridgeAbort(message: String) : Exception(message)
 
@@ -495,7 +494,7 @@ private class AndroidSafBridge(
                     val docId = it.getString(idIdx) ?: continue
                     val rawName = it.getString(nameIdx) ?: continue
                     val name = normalizeSegment(rawName) ?: continue
-                    if (parentPath.isEmpty() && name in INTERNAL_ROOT_NAMES) continue
+                    if (SyncPathFilter.isIgnoredSegment(name, isRootSegment = parentPath.isEmpty())) continue
                     val path = if (parentPath.isEmpty()) name else "$parentPath/$name"
                     if (nodes.containsKey(path)) continue // NFC collision: first wins
                     if (!visitedDocIds.add(docId)) continue // provider cycle guard
@@ -540,7 +539,7 @@ private class AndroidSafBridge(
             for (child in children) {
                 if (Files.isSymbolicLink(child.toPath())) continue
                 val name = normalizeSegment(child.name) ?: continue
-                if (dirPath.isEmpty() && name in INTERNAL_ROOT_NAMES) continue
+                if (SyncPathFilter.isIgnoredSegment(name, isRootSegment = dirPath.isEmpty())) continue
                 if (name.startsWith(TEMP_PREFIX)) continue
                 val path = if (dirPath.isEmpty()) name else "$dirPath/$name"
                 if (result.containsKey(path)) continue

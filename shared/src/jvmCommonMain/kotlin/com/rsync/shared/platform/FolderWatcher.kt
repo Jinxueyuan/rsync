@@ -1,6 +1,7 @@
 package com.rsync.shared.platform
 
 import com.rsync.shared.nowMillis
+import com.rsync.shared.sync.SyncPathFilter
 import kotlinx.coroutines.runBlocking
 import java.io.File
 import java.nio.file.ClosedWatchServiceException
@@ -193,6 +194,7 @@ class FolderWatcher(
     }
 
     private fun addPending(path: String, now: Long = nowMillis()) {
+        if (SyncPathFilter.isIgnoredRelativePath(path)) return
         synchronized(pending) {
             if (pending.isEmpty()) firstEventAt = now
             pending.add(path)
@@ -201,8 +203,14 @@ class FolderWatcher(
     }
 
     private fun registerRecursive(dir: Path, service: WatchService) {
+        val rootPath = rootDir.toPath()
         Files.walk(dir).use { stream ->
-            stream.filter { Files.isDirectory(it) && !Files.isSymbolicLink(it) }.forEach { path ->
+            stream.filter { path ->
+                Files.isDirectory(path) && !Files.isSymbolicLink(path) && (
+                    path == rootPath ||
+                        normalizeRel(path.toFile())?.let { !SyncPathFilter.isIgnoredRelativePath(it) } == true
+                    )
+            }.forEach { path ->
                 path.register(
                     service,
                     StandardWatchEventKinds.ENTRY_CREATE,
@@ -255,11 +263,16 @@ class FolderWatcher(
     private fun collectSnapshot(out: MutableMap<String, Pair<Long, Long>>) {
         if (!rootDir.exists()) return
         rootDir.walkTopDown()
-            .onEnter { it == rootDir || !Files.isSymbolicLink(it.toPath()) }
+            .onEnter { dir ->
+                dir == rootDir || (
+                    !Files.isSymbolicLink(dir.toPath()) &&
+                        normalizeRel(dir)?.let { !SyncPathFilter.isIgnoredRelativePath(it) } == true
+                    )
+            }
             .forEach { file ->
             if (file.isFile && !Files.isSymbolicLink(file.toPath())) {
                 val rel = file.relativeTo(rootDir).path.replace('\\', '/')
-                if (!rel.startsWith(".sync-tmp/") && !rel.startsWith(".rsync-state/")) {
+                if (!SyncPathFilter.isIgnoredRelativePath(rel)) {
                     out[rel] = file.lastModified() to file.length()
                 }
             }

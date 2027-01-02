@@ -264,7 +264,8 @@ class RsyncAppController(
     }
 
     private fun stopAllEngines() {
-        stopAllEngines()
+        engines.values.forEach { runCatching { it.stop() } }
+        engines.clear()
         if (engineActivityCounts.isNotEmpty()) {
             engineActivityCounts.clear()
             publishSyncingVaults()

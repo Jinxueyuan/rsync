@@ -1022,7 +1022,7 @@ class SyncEngine(
         file.relativeTo(rootDir).path.replace('\\', '/')
 
     private fun skipInternal(path: String): Boolean =
-        path.startsWith(".sync-tmp/") || path.startsWith(".rsync-state/")
+        SyncPathFilter.isIgnoredRelativePath(path)
 
     private fun normalizeOrNull(raw: String): String? = try {
         E2eeEngine.normalizePath(raw)
@@ -2018,7 +2018,10 @@ class SyncEngine(
             return
         }
 
-        val previousChunks = if (existingState != null && !existingState.isDeleted) {
+        // Also reuse chunks from a soft-deleted state at the same path:
+        // fileId is preserved above, and the missingBlobs check below
+        // transparently re-encrypts any chunk already GC'd on the server.
+        val previousChunks = if (existingState != null) {
             decodeChunks(existingState.chunksJson)
         } else {
             emptyList()
