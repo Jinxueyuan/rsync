@@ -215,7 +215,12 @@ data class AppState(
      * after an automatic token refresh + retry. The UI offers an explicit
      * "refresh session and retry" entry while this is set.
      */
-    val trashStepUpRetryVaultId: String? = null
+    val trashStepUpRetryVaultId: String? = null,
+    /**
+     * Count of remote changes skipped under the poison-change policy per
+     * vault in this session. Cleared when a manual full resync succeeds.
+     */
+    val skippedChangesByVault: Map<String, Int> = emptyMap()
 ) {
     val busy: Boolean get() = busyCount > 0
 }
@@ -349,6 +354,8 @@ interface RsyncController {
     fun setBootStartEnabled(enabled: Boolean)
     /** Immediate pull + local scan on every open space (and SAF bridge pass). */
     fun syncNow()
+    /** Forces a full snapshot resync for [vaultId] to recover from skipped changes or state drift. */
+    suspend fun forceFullResync(vaultId: String)
     /**
      * Pauses/resumes all syncing without closing spaces: pause stops
      * engines/bridges but keeps keys and the open list; resume reopens

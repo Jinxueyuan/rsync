@@ -31,6 +31,13 @@ actual fun platformName(): String = "android"
 actual fun nowMillis(): Long = System.currentTimeMillis()
 
 actual fun createHttpClient(): HttpClient = HttpClient(OkHttp) {
+    followRedirects = false
+    engine {
+        config {
+            followRedirects(false)
+            followSslRedirects(false)
+        }
+    }
     install(ContentNegotiation) {
         json(apiJson)
     }
@@ -99,13 +106,17 @@ class AndroidKeystoreSecureStore : SecureStore {
         }
     }
 
-    private fun encrypt(plain: ByteArray): String {
+    private fun aadForKey(key: String): ByteArray =
+        (AAD_PREFIX + key).encodeToByteArray()
+
+    private fun encrypt(key: String, plain: ByteArray): String {
         try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+            cipher.updateAAD(aadForKey(key))
             val iv = cipher.iv
             val encrypted = cipher.doFinal(plain)
-            return Base64Url.encode(iv) + "." + Base64Url.encode(encrypted)
+            return ENTRY_VERSION_V2 + "." + Base64Url.encode(iv) + "." + Base64Url.encode(encrypted)
         } catch (e: SecureStoreException) {
             throw e
         } catch (e: Exception) {
@@ -113,15 +124,27 @@ class AndroidKeystoreSecureStore : SecureStore {
         }
     }
 
-    private fun decrypt(key: String, encoded: String): ByteArray {
+    /**
+     * Decrypts a stored entry and returns `(plaintextBytes, needsV2Migration)`.
+     * - `v2.<iv>.<ct>` entries MUST pass GCM AAD verification bound to [key]
+     *   (prevents cross-key ciphertext substitution; never falls back).
+     * - Legacy `<iv>.<ct>` entries decrypt without AAD and are flagged for
+     *   in-place re-encryption to `v2.` on read.
+     */
+    private fun decrypt(key: String, encoded: String): Pair<ByteArray, Boolean> {
         try {
             val parts = encoded.split('.')
-            require(parts.size == 2) { "malformed secure store entry" }
-            val iv = Base64Url.decode(parts[0])
-            val ct = Base64Url.decode(parts[1])
+            val isV2 = parts.size == 3 && parts[0] == ENTRY_VERSION_V2
+            val isLegacy = parts.size == 2
+            require(isV2 || isLegacy) { "malformed secure store entry" }
+            val iv = Base64Url.decode(if (isV2) parts[1] else parts[0])
+            val ct = Base64Url.decode(if (isV2) parts[2] else parts[1])
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, iv))
-            return cipher.doFinal(ct)
+            if (isV2) {
+                cipher.updateAAD(aadForKey(key))
+            }
+            return cipher.doFinal(ct) to isLegacy
         } catch (e: SecureStoreException) {
             throw e
         } catch (e: Exception) {
@@ -136,8 +159,14 @@ class AndroidKeystoreSecureStore : SecureStore {
     }
 
     override suspend fun put(key: String, value: String) = mutex.withLock {
+        val plain = value.encodeToByteArray()
+        val encrypted = try {
+            encrypt(key, plain)
+        } finally {
+            plain.fill(0)
+        }
         val committed = prefs().edit()
-            .putString(key, encrypt(value.encodeToByteArray()))
+            .putString(key, encrypted)
             .commit()
         if (!committed) {
             throw SecureStoreException("Failed to persist secure store value for '$key'")
@@ -146,7 +175,19 @@ class AndroidKeystoreSecureStore : SecureStore {
 
     override suspend fun get(key: String): String? = mutex.withLock {
         val stored = prefs().getString(key, null) ?: return null
-        decrypt(key, stored).decodeToString()
+        val (plain, needsMigration) = decrypt(key, stored)
+        try {
+            if (needsMigration) {
+                // Best-effort upgrade of legacy unauthenticated-key entry to v2 AAD.
+                runCatching {
+                    val upgraded = encrypt(key, plain)
+                    prefs().edit().putString(key, upgraded).commit()
+                }
+            }
+            plain.decodeToString()
+        } finally {
+            plain.fill(0)
+        }
     }
 
     override suspend fun remove(key: String) {
@@ -160,6 +201,8 @@ class AndroidKeystoreSecureStore : SecureStore {
 
     companion object {
         private const val KEY_ALIAS = "rsync_vault_master_key"
+        private const val ENTRY_VERSION_V2 = "v2"
+        private const val AAD_PREFIX = "rsync.secure.v1:"
     }
 }
 

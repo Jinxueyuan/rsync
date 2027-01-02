@@ -43,6 +43,7 @@ actual fun platformName(): String {
 actual fun nowMillis(): Long = System.currentTimeMillis()
 
 actual fun createHttpClient(): HttpClient = HttpClient(CIO) {
+    followRedirects = false
     install(ContentNegotiation) {
         json(apiJson)
     }
@@ -126,7 +127,12 @@ class DesktopDpapiSecureStore : SecureStore {
                 null
             }
             if (plain != null) {
-                return parse(plain) ?: throw IllegalStateException(
+                val parsed = try {
+                    parse(plain)
+                } finally {
+                    plain.fill(0)
+                }
+                return parsed ?: throw IllegalStateException(
                     "Secure store decrypted but its contents are corrupted: " +
                         "${file.absolutePath}. Refusing to treat it as empty or " +
                         "overwrite it; restore a backup or delete the file " +
@@ -240,6 +246,8 @@ class DesktopDpapiSecureStore : SecureStore {
                     "plaintext. Any existing secure store was left untouched.",
                 e
             )
+        } finally {
+            plain.fill(0)
         }
         if (bytes.isEmpty()) {
             throw IllegalStateException(

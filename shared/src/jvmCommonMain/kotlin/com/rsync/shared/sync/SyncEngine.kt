@@ -889,6 +889,41 @@ class SyncEngine(
         }
     }
 
+    /**
+     * Forces a full snapshot reconciliation against the server, clearing
+     * in-memory poison-change retry/skip bookkeeping so any previously
+     * skipped remote changes are re-evaluated against the authoritative
+     * server snapshot, followed by a local scan.
+     */
+    suspend fun forceFullResync(): Boolean {
+        if (lifecycle != Lifecycle.RUNNING || vaultDeleted) return false
+        if (apiPaused()) {
+            onEvent("full_resync_deferred:rate_limited")
+            return false
+        }
+        return withSyncWork {
+            var ok = true
+            syncMutex.withLock {
+                if (vaultDeleted || lifecycle != Lifecycle.RUNNING) {
+                    ok = false
+                } else {
+                    try {
+                        changeFailureCounts.clear()
+                        skippedChanges.clear()
+                        fullResync(forceFileId = null, reason = "manual")
+                        scanLocalInternal()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (!noteApiError(e)) onEvent("full_resync_failed:${e.message}")
+                        ok = false
+                    }
+                }
+            }
+            ok
+        }
+    }
+
     fun syncNow() {
         if (lifecycle != Lifecycle.RUNNING || vaultDeleted) return
         // Hold activity from the request itself, not from when the

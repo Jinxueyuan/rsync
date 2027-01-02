@@ -4,11 +4,14 @@ import android.annotation.SuppressLint
 import android.graphics.Color
 import android.os.Handler
 import android.os.Looper
+import android.net.Uri
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import java.io.ByteArrayInputStream
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.Composable
@@ -54,8 +57,26 @@ class TurnstileBridge(private val tokenCallback: (String?) -> Unit) {
  * main frame. Everything else is blocked: the WebView exists solely to
  * run Cloudflare's challenge, never arbitrary content.
  */
-private fun isAllowedWidgetHost(host: String?): Boolean =
-    host == "challenges.cloudflare.com" || host == "static.cloudflareinsights.com"
+private fun isAllowedWidgetHost(host: String?): Boolean {
+    if (host.isNullOrEmpty()) return false
+    val h = host.lowercase()
+    return h == "challenges.cloudflare.com" ||
+        h.endsWith(".challenges.cloudflare.com") ||
+        h == "static.cloudflareinsights.com"
+}
+
+private fun isAllowedWidgetUrl(url: Uri): Boolean =
+    url.scheme.equals("https", ignoreCase = true) && isAllowedWidgetHost(url.host)
+
+private fun blockedResponse(): WebResourceResponse =
+    WebResourceResponse(
+        "text/plain",
+        "utf-8",
+        403,
+        "Forbidden",
+        emptyMap(),
+        ByteArrayInputStream(ByteArray(0))
+    )
 
 private fun widgetHtml(siteKey: String): String {
     // siteKey is charset-validated before it reaches here
@@ -66,6 +87,7 @@ private fun widgetHtml(siteKey: String): String {
         <html>
         <head>
           <meta name="viewport" content="width=device-width, initial-scale=1">
+          <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' https://challenges.cloudflare.com https://*.challenges.cloudflare.com https://static.cloudflareinsights.com; frame-src https://challenges.cloudflare.com https://*.challenges.cloudflare.com; connect-src https://challenges.cloudflare.com https://*.challenges.cloudflare.com https://static.cloudflareinsights.com; style-src 'unsafe-inline'; font-src https://challenges.cloudflare.com https://*.challenges.cloudflare.com data:; img-src https://challenges.cloudflare.com https://*.challenges.cloudflare.com data: blob:;">
           <script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" async defer></script>
           <style>
             html, body { margin: 0; padding: 0; background: transparent; }
@@ -146,10 +168,25 @@ actual fun TurnstileWidget(
                         request: WebResourceRequest?
                     ): Boolean {
                         val url = request?.url ?: return true
-                        if (url.scheme == "about") return false
-                        // Block main-frame navigation anywhere but
-                        // Cloudflare's challenge hosts.
-                        return request.isForMainFrame && !isAllowedWidgetHost(url.host)
+                        if (url.scheme.equals("about", ignoreCase = true)) return false
+                        // Block any navigation (main frame or iframe) outside
+                        // HTTPS Cloudflare Turnstile hosts.
+                        return !isAllowedWidgetUrl(url)
+                    }
+
+                    override fun shouldInterceptRequest(
+                        view: WebView?,
+                        request: WebResourceRequest?
+                    ): WebResourceResponse? {
+                        val url = request?.url ?: return blockedResponse()
+                        val scheme = url.scheme?.lowercase()
+                        if (scheme == "about" || scheme == "data" || scheme == "blob") {
+                            return null
+                        }
+                        if (isAllowedWidgetUrl(url)) {
+                            return null
+                        }
+                        return blockedResponse()
                     }
                 }
                 addJavascriptInterface(

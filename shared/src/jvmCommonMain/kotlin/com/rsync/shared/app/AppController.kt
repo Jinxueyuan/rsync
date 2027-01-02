@@ -463,6 +463,7 @@ class RsyncAppController(
                 selectedVault = nextActive?.let { id -> open.firstOrNull { it.id == id } }
                     ?: s.selectedVault?.takeIf { it.id != vaultId },
                 files = s.files.filterNot { it.vaultId == vaultId },
+                skippedChangesByVault = s.skippedChangesByVault - vaultId,
                 syncStatuses = s.syncStatuses - vaultId,
                 folderPaths = s.folderPaths - vaultId,
                 safFolders = s.safFolders - vaultId,
@@ -1504,6 +1505,11 @@ class RsyncAppController(
                             event.startsWith("quota_exceeded") -> true
                             event.startsWith("uploaded:") -> false
                             else -> s.quotaExceeded
+                        },
+                        skippedChangesByVault = when {
+                            event.startsWith("change_skipped:") ->
+                                s.skippedChangesByVault + (vault.id to ((s.skippedChangesByVault[vault.id] ?: 0) + 1))
+                            else -> s.skippedChangesByVault
                         }
                     )
                 }
@@ -1799,6 +1805,7 @@ class RsyncAppController(
                 // Drop the stopped vault's transient state; folderPaths is
                 // kept on purpose (its root is still its root).
                 files = s.files.filterNot { it.vaultId == vaultId },
+                skippedChangesByVault = s.skippedChangesByVault - vaultId,
                 syncStatuses = s.syncStatuses - vaultId,
                 folderPath = nextActive?.let { id -> s.folderPaths[id] } ?: "",
                 syncStatus = nextActive?.let { id -> s.syncStatuses[id] } ?: "",
@@ -2434,6 +2441,29 @@ class RsyncAppController(
                 log("保存开机自启设置失败: ${e::class.simpleName}")
             }
             notifyBackgroundSettings()
+        }
+    }
+
+    override suspend fun forceFullResync(vaultId: String) {
+        if (_state.value.busy) return
+        if (_state.value.syncPaused) {
+            log("同步已暂停，未执行全量校准")
+            return
+        }
+        val engine = engines[vaultId] ?: return
+        runBusy {
+            val ok = withContext(Dispatchers.IO) { engine.forceFullResync() }
+            if (ok) {
+                update { s ->
+                    s.copy(skippedChangesByVault = s.skippedChangesByVault - vaultId)
+                }
+                bridges[vaultId]?.syncNow()
+                db?.let { scheduleFileListRefresh(vaultId, it) }
+                api?.let { refreshVaultsInternal(it) }
+                log("已完成全量快照校准")
+            } else {
+                log("全量快照校准未完成，请稍后重试")
+            }
         }
     }
 

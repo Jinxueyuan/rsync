@@ -565,6 +565,10 @@ internal fun mapServerError(status: Int, rawCode: String?): Pair<String, String>
             413 -> "请求或存储配额超限"
             429 -> "请求过于频繁，请稍后再试"
             in 500..599 -> "服务器内部错误"
+            // Redirects are never followed (followRedirects=false on both
+            // platforms): a 3xx means the configured origin is not the
+            // API origin itself (e.g. a proxy canonicalising the host).
+            in 300..399 -> "服务器返回重定向，客户端不跟随跳转，请检查服务器地址是否为 API 源站"
             else -> "服务器返回错误"
         }
     }

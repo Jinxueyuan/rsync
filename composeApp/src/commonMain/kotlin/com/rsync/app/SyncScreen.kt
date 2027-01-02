@@ -282,7 +282,45 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
             }
         } else {
             item(key = "files-header") {
-                FilesHeader(vault.name, vaultFiles)
+                FilesHeader(
+                    vaultName = vault.name,
+                    files = vaultFiles,
+                    busy = state.busy || state.syncPaused,
+                    onFullResync = {
+                        scope.launch { controller.forceFullResync(vault.id) }
+                    }
+                )
+            }
+            val skippedCount = state.skippedChangesByVault[vault.id] ?: 0
+            if (skippedCount > 0) {
+                item(key = "skipped-changes-banner") {
+                    AppCard {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(AppTheme.spacing.sm)
+                        ) {
+                            Text(
+                                t("skipped_changes_banner", skippedCount),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = AppTheme.colors.warn,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = {
+                                    scope.launch { controller.forceFullResync(vault.id) }
+                                },
+                                enabled = !state.busy && !state.syncPaused
+                            ) {
+                                Text(
+                                    t("full_resync"),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = AppTheme.colors.accent
+                                )
+                            }
+                        }
+                    }
+                }
             }
             if (vaultFiles.isEmpty()) {
                 item(key = "files-empty") {
@@ -666,17 +704,44 @@ private fun eventLabel(raw: String): String {
 }
 
 @Composable
-private fun FilesHeader(vaultName: String, files: List<SyncFileEntry>) {
+private fun FilesHeader(
+    vaultName: String,
+    files: List<SyncFileEntry>,
+    busy: Boolean,
+    onFullResync: () -> Unit
+) {
     val counts = remember(files) { files.count { !it.deleted } to files.count { it.deleted } }
     SectionHeader(
         title = t("files_title"),
         subtitle = "$vaultName · " + t("files_n", counts.first) + " · " + t("trash_n", counts.second),
         action = {
-            StatusChip(
-                text = "${files.size}",
-                tone = Tone.Neutral,
-                leadingIcon = Icons.Rounded.Description
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(AppTheme.spacing.xs)
+            ) {
+                TextButton(
+                    onClick = onFullResync,
+                    enabled = !busy
+                ) {
+                    Icon(
+                        Icons.Rounded.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                        tint = AppTheme.colors.accent
+                    )
+                    Spacer(Modifier.width(AppTheme.spacing.xs))
+                    Text(
+                        t("full_resync"),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = AppTheme.colors.accent
+                    )
+                }
+                StatusChip(
+                    text = "${files.size}",
+                    tone = Tone.Neutral,
+                    leadingIcon = Icons.Rounded.Description
+                )
+            }
         }
     )
 }
