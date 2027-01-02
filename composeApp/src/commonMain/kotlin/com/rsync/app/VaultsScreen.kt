@@ -58,8 +58,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.semantics.Role
@@ -120,7 +119,7 @@ fun VaultsScreen(controller: RsyncController, state: AppState) {
 
     state.pendingRecoveryKey?.let { pending ->
         var saved by remember(pending.vaultId, pending.displayKey) { mutableStateOf(false) }
-        val clipboard = LocalClipboardManager.current
+        val clipboard = LocalClipboard.current
         var copied by remember(pending.vaultId) { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { /* must acknowledge explicitly */ },
@@ -133,7 +132,12 @@ fun VaultsScreen(controller: RsyncController, state: AppState) {
                     }
                     Text(pending.displayKey, style = monoStyle(14.sp), color = AppTheme.colors.textMain)
                     OutlinedButton(onClick = {
-                        clipboard.setText(AnnotatedString(pending.displayKey)); copied = true
+                        scope.launch {
+                            clipboard.setClipEntry(
+                                plainTextClipEntry("recovery_key", pending.displayKey, sensitive = true)
+                            )
+                            copied = true
+                        }
                     }) { Text(if (copied) t("copied") else t("copy")) }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(checked = saved, onCheckedChange = { saved = it })

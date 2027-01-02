@@ -22,16 +22,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
-import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
-import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
-import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
 import java.text.Normalizer
 import java.text.SimpleDateFormat
@@ -1286,100 +1283,14 @@ private class AndroidSafBridge(
         outB.flush()
     }
 
-    private fun fsyncDir(dir: File?) {
-        if (dir == null) return
-        try {
-            FileChannel.open(dir.toPath(), StandardOpenOption.READ).use { it.force(true) }
-        } catch (_: Exception) {
-            // Best effort: some filesystems refuse directory fsync.
-        }
-    }
 
-    // ------------------------------------------------------------------
-    // State persistence: filesDir/saf-bridge/<vaultId>.json, atomic.
-    // ------------------------------------------------------------------
+    private fun fsyncDir(dir: File?) = SyncFileIo.fsyncDir(dir)
 
-    private fun stateFile(context: Context): File {
-        val safeVaultId = vaultId.replace(Regex("[^A-Za-z0-9._-]"), "_")
-            .ifEmpty { "vault" }
-        val dir = File(context.filesDir, "saf-bridge").apply { mkdirs() }
-        return File(dir, "$safeVaultId.json")
-    }
-
-    private fun loadState(context: Context): MutableMap<String, BridgeStateEntry> {
-        val file = stateFile(context)
-        if (!file.exists()) return mutableMapOf()
-        return try {
-            val root = JSONObject(file.readText())
-            val entries = root.getJSONObject("entries")
-            val result = mutableMapOf<String, BridgeStateEntry>()
-            val keys = entries.keys()
-            while (keys.hasNext()) {
-                val path = keys.next()
-                val obj = entries.getJSONObject(path)
-                result[path] = BridgeStateEntry(
-                    hash = obj.getString("hash"),
-                    safSize = obj.optLong("safSize", 0),
-                    safModifiedMs = obj.optLong("safModifiedMs", 0),
-                    mirrorSize = obj.optLong("mirrorSize", 0),
-                    mirrorModifiedMs = obj.optLong("mirrorModifiedMs", 0)
-                )
-            }
-            result
-        } catch (e: Exception) {
-            // Corrupt state: keep it for forensics and start from an
-            // empty baseline. Empty baseline is the safe direction —
-            // the planner copies/adopts/conflicts but never deletes —
-            // whereas guessing at a half-parsed baseline could delete.
-            try {
-                val backup = File(
-                    file.parentFile,
-                    file.name + ".corrupt-" + System.currentTimeMillis()
-                )
-                file.renameTo(backup)
-            } catch (_: Exception) {
-            }
+    private fun loadState(context: Context): MutableMap<String, BridgeStateEntry> =
+        SafBridgeStateStore.load(context, vaultId) {
             onEvent("saf_unavailable:state_reset")
-            mutableMapOf()
         }
-    }
 
-    private fun saveState(context: Context, state: Map<String, BridgeStateEntry>) {
-        val entries = JSONObject()
-        for ((path, entry) in state) {
-            entries.put(
-                path,
-                JSONObject()
-                    .put("hash", entry.hash)
-                    .put("safSize", entry.safSize)
-                    .put("safModifiedMs", entry.safModifiedMs)
-                    .put("mirrorSize", entry.mirrorSize)
-                    .put("mirrorModifiedMs", entry.mirrorModifiedMs)
-            )
-        }
-        val root = JSONObject().put("version", 1).put("entries", entries)
-        val file = stateFile(context)
-        val tmp = File(file.parentFile, file.name + ".tmp-" + UUID.randomUUID())
-        try {
-            FileOutputStream(tmp).use { out ->
-                out.write(root.toString().toByteArray(Charsets.UTF_8))
-                out.fd.sync()
-            }
-            try {
-                Files.move(
-                    tmp.toPath(), file.toPath(),
-                    StandardCopyOption.ATOMIC_MOVE,
-                    StandardCopyOption.REPLACE_EXISTING
-                )
-            } catch (_: Exception) {
-                Files.move(
-                    tmp.toPath(), file.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING
-                )
-            }
-            fsyncDir(file.parentFile)
-        } finally {
-            if (tmp.exists()) tmp.delete()
-        }
-    }
+    private fun saveState(context: Context, state: Map<String, BridgeStateEntry>) =
+        SafBridgeStateStore.save(context, vaultId, state)
 }

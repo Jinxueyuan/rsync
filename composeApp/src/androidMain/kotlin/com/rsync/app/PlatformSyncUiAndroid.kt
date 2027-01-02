@@ -2,7 +2,11 @@ package com.rsync.app
 
 import android.Manifest
 import android.content.Context
+import android.content.ClipData
+import android.content.ClipDescription
 import android.content.Intent
+import android.os.PersistableBundle
+import androidx.compose.ui.platform.ClipEntry
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -328,4 +332,14 @@ private fun SwitchRow(
         Switch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
     }
     Spacer(Modifier.height(AppTheme.spacing.sm))
+}
+
+actual fun plainTextClipEntry(label: String, text: String, sensitive: Boolean): ClipEntry {
+    val clip = ClipData.newPlainText(label, text)
+    if (sensitive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        clip.description.extras = PersistableBundle().apply {
+            putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+        }
+    }
+    return ClipEntry(clip)
 }

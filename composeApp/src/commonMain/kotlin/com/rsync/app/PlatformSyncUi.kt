@@ -1,6 +1,7 @@
 package com.rsync.app
 
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.platform.ClipEntry
 import com.rsync.shared.app.AppState
 import com.rsync.shared.app.RsyncController
 
@@ -22,3 +23,10 @@ expect fun SafFolderPickerButton(enabled: Boolean, onPicked: (String) -> Unit)
  */
 @Composable
 expect fun AndroidBackgroundSyncSection(controller: RsyncController, state: AppState)
+
+/**
+ * Builds a platform [ClipEntry] for plain text; when [sensitive] is true,
+ * marks the clipboard entry as sensitive on platforms that support it
+ * (e.g. Android 13+ hides the text in the system clipboard overlay).
+ */
+expect fun plainTextClipEntry(label: String, text: String, sensitive: Boolean = false): ClipEntry

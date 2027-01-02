@@ -453,4 +453,24 @@ class SyncEngineP2Test {
         val variants = db.syncDao().caseVariantStates(vaultId, "A.TXT")
         assertEquals(listOf("a.txt"), variants.map { it.path })
     }
+
+    // --- ⑤ manual forceFullResync ---------------------------------------------
+
+    @Test
+    fun forceFullResyncReplaysMissedRemoteChange() = runFixture {
+        // Server has cursor 1 (missed) and cursor 10 (already synced at local cursor 10).
+        // Incremental pull asks after_cursor=10 and sees nothing; manual forceFullResync
+        // replays from cursor 0 and recovers the missed file.
+        seedState("file_a", "a.txt", "a".encodeToByteArray())
+        db.syncDao().upsertCursor(com.rsync.shared.db.VaultCursor(vaultId, lastCursor = 10L))
+        server.changes.add(remoteUpsert(1L, "file_missed", "recovered.txt", "from-resync".encodeToByteArray()))
+        server.changes.add(remoteUpsert(10L, "file_a", "a.txt", "a".encodeToByteArray()))
+        engine.start()
+        assertFalse(File(root, "recovered.txt").exists(), "incremental pull should not see cursor 1; events=${eventSnapshot()}")
+
+        val ok = engine.forceFullResync()
+        assertTrue(ok, "forceFullResync succeeded; events=${eventSnapshot()}")
+        assertEquals("from-resync", File(root, "recovered.txt").readText())
+        assertTrue(eventSnapshot().any { it.startsWith("full_resync_started:manual") })
+    }
 }

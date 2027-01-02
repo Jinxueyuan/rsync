@@ -334,7 +334,7 @@ class SyncEngine(
     private val sentinelFile: File
         get() = File(
             File(rootDir, ".rsync-state"),
-            "vault-" + vaultId.replace(Regex("[^A-Za-z0-9._-]"), "_") + ".sentinel"
+            "vault-" + SyncFileIo.sanitizeVaultId(vaultId) + ".sentinel"
         )
 
     suspend fun start() {
@@ -2343,90 +2343,13 @@ class SyncEngine(
      * Returns the first page's snapshot_cursor (the catch-up point
      * for /changes, per §4.6) with every collected file.
      */
-    private suspend fun collectSnapshot(): Pair<Long, List<SnapshotFileItem>> {
-        val files = mutableListOf<SnapshotFileItem>()
-        val seen = mutableSetOf<String>()
-        var afterFileId: String? = null
-        var snapshotCursor: Long? = null
-        var pages = 0
-        while (true) {
-            if (++pages > SNAPSHOT_MAX_PAGES) {
-                throw IllegalStateException(
-                    "snapshot pagination exceeded $SNAPSHOT_MAX_PAGES pages"
-                )
-            }
-            val page = api.snapshot(vaultId, afterFileId, SNAPSHOT_PAGE_LIMIT)
-            if (page.snapshotCursor < 0) {
-                throw IllegalStateException(
-                    "snapshot_cursor negative: ${page.snapshotCursor}"
-                )
-            }
-            val firstCursor = snapshotCursor
-            if (firstCursor == null) {
-                snapshotCursor = page.snapshotCursor
-            } else if (page.snapshotCursor < firstCursor) {
-                throw IllegalStateException(
-                    "snapshot_cursor regressed: $firstCursor -> ${page.snapshotCursor}"
-                )
-            }
-            if (page.files.size > SNAPSHOT_PAGE_LIMIT) {
-                throw IllegalStateException(
-                    "snapshot page size ${page.files.size} exceeds limit " +
-                        SNAPSHOT_PAGE_LIMIT
-                )
-            }
-            var previousFileId = afterFileId
-            for (item in page.files) {
-                if (item.fileId.isEmpty()) {
-                    throw IllegalStateException("snapshot file with empty file_id")
-                }
-                if (previousFileId != null && item.fileId <= previousFileId) {
-                    throw IllegalStateException(
-                        "snapshot file_id not strictly increasing: " +
-                            "$previousFileId -> ${item.fileId}"
-                    )
-                }
-                if (!seen.add(item.fileId)) {
-                    throw IllegalStateException(
-                        "snapshot duplicate file_id: ${item.fileId}"
-                    )
-                }
-                previousFileId = item.fileId
-                files.add(item)
-            }
-            if (!page.hasMore) {
-                if (page.nextAfterFileId != null) {
-                    throw IllegalStateException(
-                        "snapshot next_after_file_id set on final page: " +
-                            page.nextAfterFileId
-                    )
-                }
-                break
-            }
-            if (page.files.isEmpty()) {
-                throw IllegalStateException(
-                    "snapshot empty page with has_more after $afterFileId"
-                )
-            }
-            val next = page.nextAfterFileId
-                ?: throw IllegalStateException(
-                    "snapshot has_more without next_after_file_id"
-                )
-            if (next != page.files.last().fileId) {
-                throw IllegalStateException(
-                    "snapshot next_after_file_id $next != last file_id " +
-                        page.files.last().fileId
-                )
-            }
-            afterFileId = next
+    private suspend fun collectSnapshot(): Pair<Long, List<SnapshotFileItem>> =
+        SyncSnapshotCollector.collect(api, vaultId) { fileCount, cursor, pages ->
+            onEvent(
+                "full_resync_snapshot_collected:files=$fileCount" +
+                    ":snapshot_cursor=$cursor:pages=$pages"
+            )
         }
-        val cursor = snapshotCursor
-        onEvent(
-            "full_resync_snapshot_collected:files=${files.size}" +
-                ":snapshot_cursor=$cursor:pages=$pages"
-        )
-        return cursor to files
-    }
 
     /**
      * Applies a fully collected snapshot. Each file goes through the
@@ -3377,11 +3300,6 @@ class SyncEngine(
         // 409 conflict on blob upload = GC claim in progress; brief
         // in-place retries before giving up to the pause machinery.
         const val MAX_BLOB_UPLOAD_CONFLICT_RETRIES = 3
-        // Snapshot pagination (protocol §4.6: limit 1..200). The page
-        // cap is a runaway-server backstop only; strictly increasing
-        // file_ids already guarantee progress per page.
-        const val SNAPSHOT_PAGE_LIMIT = 200
-        const val SNAPSHOT_MAX_PAGES = 100_000
         // Empty snapshot + more than this many absent tracked files
         // skips absence deletion (see reconcileAbsentAfterSnapshot);
         // matches the scan guard's empty-root threshold.

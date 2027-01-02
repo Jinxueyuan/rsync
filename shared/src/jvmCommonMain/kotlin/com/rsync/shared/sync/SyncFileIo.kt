@@ -14,6 +14,12 @@ import java.security.MessageDigest
  * Stateless local filesystem and streaming-I/O helpers shared by [SyncEngine].
  */
 internal object SyncFileIo {
+    private val UNSAFE_VAULT_ID_CHARS = Regex("[^A-Za-z0-9._-]")
+
+    /** Sanitizes [vaultId] for safe use in local state/sentinel filenames. */
+    fun sanitizeVaultId(vaultId: String): String =
+        vaultId.replace(UNSAFE_VAULT_ID_CHARS, "_").ifEmpty { "vault" }
+
     fun isSymlink(file: File): Boolean =
         Files.isSymbolicLink(file.toPath())
 
