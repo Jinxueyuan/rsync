@@ -505,3 +505,46 @@ private fun orderActions(actions: List<BridgeAction>): List<BridgeAction> {
             .thenBy { it.path }
     )
 }
+
+
+/**
+ * Generates a unique `.conflict-<stamp>` path beside [path], preserving file
+ * extensions (ignoring leading dot on dotfiles such as `.gitignore`) and
+ * appending `-2`, `-3`, ... while [isTaken] reports a collision.
+ */
+internal fun buildSafConflictPath(
+    path: String,
+    stamp: String,
+    isTaken: (String) -> Boolean
+): String {
+    val dir = path.substringBeforeLast('/', "")
+    val name = path.substringAfterLast('/')
+    val dot = name.lastIndexOf('.')
+    val base = if (dot > 0) name.substring(0, dot) else name
+    val ext = if (dot > 0) name.substring(dot) else ""
+    var candidateName = "$base.conflict-$stamp$ext"
+    var suffix = 2
+    while (true) {
+        val candidate = if (dir.isEmpty()) candidateName else "$dir/$candidateName"
+        if (!isTaken(candidate)) return candidate
+        candidateName = "$base.conflict-$stamp-${suffix++}$ext"
+    }
+}
+
+/**
+ * Extracts and normalizes the target filename encoded inside a SAF crash-recovery
+ * temp document name (`<tempPrefix><uuid-36>-<targetName>`). Returns null if the
+ * prefix/UUID separator is missing or [normalizeSegment] rejects the target name.
+ */
+internal fun parseSafTempTargetName(
+    tempName: String,
+    tempPrefix: String,
+    normalizeSegment: (String) -> String?
+): String? {
+    if (!tempName.startsWith(tempPrefix)) return null
+    val remainder = tempName.removePrefix(tempPrefix)
+    if (remainder.length <= 37 || remainder[36] != '-') return null
+    val rawTarget = remainder.substring(37)
+    if (rawTarget.isEmpty()) return null
+    return normalizeSegment(rawTarget)
+}
