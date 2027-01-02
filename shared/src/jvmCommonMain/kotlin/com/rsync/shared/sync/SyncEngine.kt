@@ -16,7 +16,6 @@ import com.rsync.shared.platform.WsClient
 import com.rsync.shared.protocol.ChangeItem
 import com.rsync.shared.protocol.CommitMutation
 import com.rsync.shared.protocol.CommitRequest
-import com.rsync.shared.protocol.SnapshotFileItem
 import com.rsync.shared.protocol.newFileId
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -41,8 +40,6 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.security.MessageDigest
-import java.time.LocalDateTime
-import java.time.format.DateTimeFormatter
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -128,6 +125,46 @@ class SyncEngine(
     private var watcher: FolderWatcher? = null
     private var wsClient: WsClient? = null
     private val tmpDir = File(rootDir, ".sync-tmp")
+
+    private val blobUploader = SyncBlobUploader(
+        vaultId = vaultId,
+        contentKey = contentKey,
+        api = api,
+        uploadSemaphore = uploadSemaphore,
+        onEvent = onEvent
+    )
+
+    private val conflictResolver = SyncConflictResolver(
+        vaultId = vaultId,
+        deviceId = deviceId,
+        contentKey = contentKey,
+        dao = dao,
+        fileFor = ::fileFor,
+        suppress = ::suppress,
+        writeAtomic = ::writeAtomic,
+        writeAtomicFromFile = ::writeAtomicFromFile,
+        pullChanges = { forceFileId -> pullChangesInternal(forceFileId) },
+        upsertLocal = { path, force -> handleLocalUpsertInternal(path, force) },
+        onEvent = onEvent
+    )
+
+    private val fullResyncCoordinator = SyncFullResyncCoordinator(
+        vaultId = vaultId,
+        api = api,
+        dao = dao,
+        fileFor = ::fileFor,
+        suppress = ::suppress,
+        isLocalDirty = ::isLocalDirty,
+        snapshotLocalFile = ::snapshotLocalFile,
+        saveConflictCopyFromFile = ::saveConflictCopyFromFile,
+        applyWithPoisonPolicy = ::applyWithPoisonPolicy,
+        applyRemoteChange = ::applyRemoteChange,
+        advanceCursorMonotonic = ::advanceCursorMonotonic,
+        pullCatchup = { forceFileId -> pullChangesInternal(forceFileId, allowResync = false) },
+        clearChangeFailures = { changeFailureCounts.clear() },
+        noteApiError = ::noteApiError,
+        onEvent = onEvent
+    )
 
     // Pull/commit coordination (all mutated only while syncMutex is held):
     // pullDepth > 0 while a pullChangesInternal loop is on the stack;
@@ -1498,130 +1535,25 @@ class SyncEngine(
         return true // mtime/size already differ and no hash to compare
     }
 
-    /** Saves [content] as a conflict copy next to [normalizedPath] and uploads it as a new file. */
-    private suspend fun saveConflictCopy(normalizedPath: String, content: ByteArray): String {
-        val conflictPath = uniqueConflictPath(normalizedPath)
-        writeAtomic(conflictPath, fileFor(conflictPath), content)
-        try {
-            handleLocalUpsertInternal(conflictPath, forceReencrypt = false)
-        } catch (e: Exception) {
-            // The copy stays on disk; the next scan/watcher pass uploads it.
-            onEvent("conflict_upload_failed:$conflictPath:${e.message}")
-        }
-        onEvent("conflict:$normalizedPath -> $conflictPath")
-        return conflictPath
-    }
+    private suspend fun uniqueConflictPath(normalizedPath: String): String =
+        conflictResolver.uniqueConflictPath(normalizedPath)
 
-    /** Streaming variant of [saveConflictCopy] for large local snapshots. */
-    private suspend fun saveConflictCopyFromFile(normalizedPath: String, source: File): String {
-        val conflictPath = uniqueConflictPath(normalizedPath)
-        val dest = fileFor(conflictPath)
-        suppress(conflictPath)
-        copyFileStreaming(source, dest)
-        try {
-            handleLocalUpsertInternal(conflictPath, forceReencrypt = false)
-        } catch (e: Exception) {
-            onEvent("conflict_upload_failed:$conflictPath:${e.message}")
-        }
-        onEvent("conflict:$normalizedPath -> $conflictPath")
-        return conflictPath
-    }
+    private suspend fun saveConflictCopy(normalizedPath: String, content: ByteArray): String =
+        conflictResolver.saveConflictCopy(normalizedPath, content)
 
-    /**
-     * Streaming two-pass upload.
-     *
-     * Pass 1 streams the file once computing the whole-file hash and
-     * per-chunk plaintext hashes, deciding per chunk whether the
-     * previous version's ciphertext can be reused (same index + same
-     * plaintext hash; the AAD binds the index). The server is then
-     * asked which reused blobs it is missing. Pass 2 streams the file
-     * again, encrypting and uploading only chunks that are new or
-     * missing, with at most 4 wires in flight; chunk hashes are
-     * re-verified so a file modified mid-upload aborts instead of
-     * committing a mix of two versions (already-uploaded blobs become
-     * harmless orphans for server GC).
-     */
-    /**
-     * Uploads one blob with bounded in-place retries for the two
-     * transient protocol conflicts: 409 `conflict` (blob is being GC
-     * claimed; protocol says retry shortly) and 429 with a short
-     * `Retry-After` (<= 10s; longer waits go through the pause
-     * machinery instead of blocking the sync mutex). 413/429-long/
-     * terminal errors propagate to the caller's [noteApiError].
-     */
-    private suspend fun uploadBlobWithRetry(hash: String, wire: ByteArray) {
-        var conflictRetries = 0
-        var rateLimitRetried = false
-        while (true) {
-            try {
-                api.uploadBlob(vaultId, hash, wire)
-                return
-            } catch (e: ApiException) {
-                when {
-                    e.code == "conflict" && conflictRetries < MAX_BLOB_UPLOAD_CONFLICT_RETRIES -> {
-                        conflictRetries++
-                        delay(500L shl (conflictRetries - 1))
-                    }
-                    (e.code == "rate_limited" || e.status == 429) && !rateLimitRetried -> {
-                        val waitSeconds = e.details?.retryAfterSeconds ?: throw e
-                        if (waitSeconds > 10) throw e
-                        rateLimitRetried = true
-                        delay(waitSeconds.coerceAtLeast(1) * 1000)
-                    }
-                    else -> throw e
-                }
-            }
-        }
-    }
+    private suspend fun saveConflictCopyFromFile(normalizedPath: String, source: File): String =
+        conflictResolver.saveConflictCopyFromFile(normalizedPath, source)
 
-    /**
-     * Re-uploads exactly the chunks the server named in
-     * `details.missing` (protocol §4.2: unreferenced blobs are GC'd
-     * after a 120s grace, so a slow large-file upload can lose its
-     * earliest chunks before commit). The original wire bytes are not
-     * retained, so each missing chunk is re-encrypted from the local
-     * file (fresh nonce => new cipher hash, same index/plain hash)
-     * and [refs] is updated in place; the caller then retries the
-     * commit with the new hashes. Returns false when none of the
-     * missing hashes belong to [refs] (nothing repairable here).
-     */
+    private suspend fun uploadBlobWithRetry(hash: String, wire: ByteArray) =
+        blobUploader.uploadBlobWithRetry(hash, wire)
+
     private suspend fun repairMissingBlobs(
         target: File,
         fileId: String,
         refs: MutableList<ChunkRef>,
         missing: Set<String>,
         pathForError: String
-    ): Boolean {
-        val indices = refs.indices.filter { refs[it].cipherHash in missing }.toSet()
-        if (indices.isEmpty()) return false
-        onEvent("missing_blobs_repair:$pathForError:chunks=${indices.size}")
-        coroutineScope {
-            val uploads = mutableListOf<kotlinx.coroutines.Deferred<Unit>>()
-            streamChunks(target) { index, chunk ->
-                if (index in indices) {
-                    if (sha256Hex(chunk) != refs[index].plainHash) {
-                        throw IllegalStateException("file changed during upload: $pathForError")
-                    }
-                    uploadSemaphore.acquire()
-                    uploads.add(async {
-                        try {
-                            val encrypted = E2eeEngine.encryptChunk(
-                                contentKey, vaultId, fileId, index, chunk
-                            )
-                            refs[index] = ChunkRef(
-                                encrypted.ciphertextSha256, encrypted.plainSha256
-                            )
-                            uploadBlobWithRetry(encrypted.ciphertextSha256, encrypted.wire)
-                        } finally {
-                            uploadSemaphore.release()
-                        }
-                    })
-                }
-            }
-            uploads.awaitAll()
-        }
-        return true
-    }
+    ): Boolean = blobUploader.repairMissingBlobs(target, fileId, refs, missing, pathForError)
 
     private suspend fun handleLocalUpsertInternal(path: String, forceReencrypt: Boolean) {
         val target = fileFor(path)
@@ -1978,149 +1910,22 @@ class SyncEngine(
     // Conflict resolution
     // -----------------------------------------------------------------------
 
-    /**
-     * [localSnapshot] is a temp copy of the local content taken before
-     * the pull below can overwrite the file; it is owned by the caller.
-     */
     private suspend fun resolveStaleConflict(
         normalizedPath: String,
         fileId: String,
         localSnapshot: File,
         oldState: LocalSyncState?
-    ) {
-        val base = oldState?.baseContentEncrypted?.let {
-            try {
-                E2eeEngine.decryptBaseSnapshot(contentKey, vaultId, fileId, it)
-            } catch (_: Exception) {
-                null
-            }
-        }
-        pullChangesInternal(forceFileId = fileId)
-        val refreshed = dao.stateFor(fileId)
-        if (refreshed == null || refreshed.isDeleted) {
-            // Remote deleted the file while it was modified locally; local edit wins via upsert.
-            writeAtomicFromFile(normalizedPath, fileFor(normalizedPath), localSnapshot, moveSource = false)
-            handleLocalUpsertInternal(normalizedPath, forceReencrypt = false)
-            return
-        }
-        // The remote version may live at a renamed path; merge/resurrect
-        // there instead of recreating the old path.
-        val effectivePath = refreshed.path
-        val target = fileFor(effectivePath)
-        if (!target.exists()) {
-            writeAtomicFromFile(effectivePath, target, localSnapshot, moveSource = false)
-            handleLocalUpsertInternal(effectivePath, forceReencrypt = false)
-            return
-        }
-        if (sha256HexStreaming(localSnapshot) == sha256HexStreaming(target)) return
-        if (localSnapshot.length() <= MERGE_MAX_BYTES && target.length() <= MERGE_MAX_BYTES) {
-            resolveConflictContent(
-                effectivePath, fileId, localSnapshot.readBytes(), target.readBytes(), base
-            )
-        } else {
-            saveConflictCopyFromFile(effectivePath, localSnapshot)
-        }
-    }
+    ) = conflictResolver.resolveStaleConflict(normalizedPath, fileId, localSnapshot, oldState)
 
-    /**
-     * Commit-side `path_conflict`: another active file owns this path
-     * server-side. [conflictingFileId]/[reportedPathHash] come from the
-     * error details when present: the pull below must materialise that
-     * file at the original path before our content is re-uploaded as a
-     * conflict copy, and a reported path_hash that does not match ours
-     * is surfaced (server inconsistency) without changing the safe
-     * conflict-copy outcome. (Restore-side path_conflict is handled by
-     * the restore caller with override path fields; see ApiClient.)
-     */
     private suspend fun resolvePathConflict(
         normalizedPath: String,
         localSnapshot: File,
         conflictingFileId: String? = null,
         expectedPathHash: String? = null,
         reportedPathHash: String? = null
-    ) {
-        if (reportedPathHash != null && expectedPathHash != null &&
-            reportedPathHash != expectedPathHash
-        ) {
-            onEvent("path_conflict_hash_mismatch:$normalizedPath")
-        }
-        val conflictPath = uniqueConflictPath(normalizedPath)
-        val conflictFile = fileFor(conflictPath)
-        suppress(conflictPath)
-        copyFileStreaming(localSnapshot, conflictFile)
-        // Remove the local file at the original path so the remote file can be pulled cleanly.
-        val original = fileFor(normalizedPath)
-        if (original.exists()) original.delete()
-        pullChangesInternal(forceFileId = conflictingFileId)
-        if (conflictingFileId != null && dao.stateFor(conflictingFileId) == null) {
-            // The conflicting file did not arrive via pull (already
-            // past our cursor, or deleted since): the conflict copy
-            // still preserves local content; the original path will
-            // converge on the next pull/scan.
-            onEvent("path_conflict_unseen:$normalizedPath:$conflictingFileId")
-        }
-        handleLocalUpsertInternal(conflictPath, forceReencrypt = false)
-        onEvent("conflict:$normalizedPath -> $conflictPath")
-    }
-
-    private suspend fun resolveConflictContent(
-        normalizedPath: String,
-        fileId: String,
-        localContent: ByteArray,
-        remoteContent: ByteArray,
-        base: ByteArray?
-    ) {
-        if (localContent.contentEquals(remoteContent)) return
-        // Strict UTF-8 on all three sides: GBK/Latin-1 content must go
-        // to a conflict copy byte-for-byte, never through a lenient
-        // decode that would replace invalid sequences with U+FFFD.
-        val baseText = base?.let { ThreeWayMerge.decodeUtf8Strict(it) }
-        val localText = ThreeWayMerge.decodeUtf8Strict(localContent)
-        val remoteText = ThreeWayMerge.decodeUtf8Strict(remoteContent)
-        val merged = if (baseText != null && localText != null && remoteText != null &&
-            localContent.size <= MERGE_MAX_BYTES && remoteContent.size <= MERGE_MAX_BYTES
-        ) {
-            ThreeWayMerge.merge(baseText, localText, remoteText)
-        } else {
-            null
-        }
-        if (merged != null) {
-            val target = fileFor(normalizedPath)
-            writeAtomic(normalizedPath, target, merged.encodeToByteArray())
-            onEvent("merged:$normalizedPath")
-            handleLocalUpsertInternal(normalizedPath, forceReencrypt = false)
-            return
-        }
-        saveConflictCopy(normalizedPath, localContent)
-    }
-
-    private suspend fun uniqueConflictPath(normalizedPath: String): String {
-        val dir = normalizedPath.substringBeforeLast('/', "")
-        val name = normalizedPath.substringAfterLast('/')
-        val dot = name.lastIndexOf('.')
-        val stem = if (dot > 0) name.substring(0, dot) else name
-        val ext = if (dot > 0) name.substring(dot) else ""
-        val ts = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss").format(LocalDateTime.now())
-        val baseName = "$stem.conflict-$deviceId-$ts$ext"
-        var candidate = if (dir.isEmpty()) baseName else "$dir/$baseName"
-        var counter = 2
-        // Also avoid paths already tracked in the DB (including
-        // tombstones) whose file is currently absent: reusing one
-        // would silently take over that fileId's path slot.
-        while (fileFor(candidate).exists() || dao.stateForPath(vaultId, candidate) != null ||
-            dao.caseVariantStates(vaultId, candidate).any { !it.isDeleted }
-        ) {
-            val suffix = "-$counter"
-            val altName = if (dot > 0) {
-                "$stem.conflict-$deviceId-$ts$suffix$ext"
-            } else {
-                "$baseName-$counter"
-            }
-            candidate = if (dir.isEmpty()) altName else "$dir/$altName"
-            counter++
-        }
-        return candidate
-    }
+    ) = conflictResolver.resolvePathConflict(
+        normalizedPath, localSnapshot, conflictingFileId, expectedPathHash, reportedPathHash
+    )
 
     // -----------------------------------------------------------------------
     // Remote pull / apply
@@ -2297,438 +2102,8 @@ class SyncEngine(
         }
     }
 
-    private suspend fun fullResyncInternal(forceFileId: String?, reason: String) {
-        onEvent("full_resync_started:$reason")
-        val collected = try {
-            collectSnapshot()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: ApiException) {
-            if ((e.status == 404 || e.status == 405) &&
-                e.code != "vault_deleted" && e.code != "session_revoked"
-            ) {
-                onEvent(
-                    "full_resync_snapshot_unavailable:status=${e.status}:code=${e.code}"
-                )
-                null
-            } else {
-                noteApiError(e)
-                onEvent(
-                    "full_resync_snapshot_failed:status=${e.status}:code=${e.code}"
-                )
-                throw e
-            }
-        } catch (e: Exception) {
-            onEvent("full_resync_snapshot_failed:${e.message}")
-            throw e
-        }
-        if (collected == null) {
-            fullResyncReplay(forceFileId)
-            return
-        }
-        applySnapshotResync(forceFileId, collected.first, collected.second)
-    }
-
-    /**
-     * Collects the complete snapshot (protocol §4.6) before anything
-     * is applied or deleted: a partial snapshot must never act as
-     * authoritative absence. Pages are keyed by file_id in dictionary
-     * order; the sequence is validated strictly — file_ids strictly
-     * increasing across page boundaries (which also rejects
-     * duplicates), `next_after_file_id` present exactly when
-     * `has_more` and equal to the page's last file_id, no empty page
-     * claiming `has_more`, page size within the requested limit, and
-     * `snapshot_cursor` never regressing. Any violation throws and
-     * the caller aborts without touching local state or the cursor.
-     * Returns the first page's snapshot_cursor (the catch-up point
-     * for /changes, per §4.6) with every collected file.
-     */
-    private suspend fun collectSnapshot(): Pair<Long, List<SnapshotFileItem>> =
-        SyncSnapshotCollector.collect(api, vaultId) { fileCount, cursor, pages ->
-            onEvent(
-                "full_resync_snapshot_collected:files=$fileCount" +
-                    ":snapshot_cursor=$cursor:pages=$pages"
-            )
-        }
-
-    /**
-     * Applies a fully collected snapshot. Each file goes through the
-     * same [applyResyncChange] conflict preservation as changelog
-     * replay (dirty local content merges / conflict-copies, a clean
-     * ahead/divergent local version is preserved before the snapshot
-     * version takes the path), as a synthetic upsert with cursor 0:
-     * the stored cursor must not move while applying, because it is
-     * either expired or ahead of the server and therefore re-triggers
-     * a full resync on the next pull if this one crashes or fails
-     * partway. (A synthetic cursor of snapshot_cursor would advance
-     * the stored cursor on the first applied file and strand the
-     * rest.) Only after every file and the absence reconciliation
-     * complete is the cursor set — directly via upsertCursor, since
-     * the cursor-ahead case must move it backwards — to the first
-     * page's snapshot_cursor, then /changes catches up whatever
-     * landed during pagination. The catch-up pull runs with
-     * allowResync=false: this resync is already on the stack (inside
-     * the outer pull, pullDepth > 0), and a still-expired/ahead
-     * catch-up must surface to the next ordinary pull rather than
-     * recurse into another resync here.
-     */
-    private suspend fun applySnapshotResync(
-        forceFileId: String?,
-        snapshotCursor: Long,
-        items: List<SnapshotFileItem>
-    ) {
-        // Absence may only judge files tracked before this resync:
-        // conflict copies / case-collision states created while
-        // applying are not in the snapshot but must never be deleted
-        // as "absent".
-        val preExistingIds = dao.stateSummariesForVault(vaultId)
-            .map { it.fileId }.toSet()
-        val snapshotIds = items.map { it.fileId }.toSet()
-        for (item in items) {
-            val change = ChangeItem(
-                cursor = 0L,
-                op = "upsert",
-                fileId = item.fileId,
-                versionId = item.versionId,
-                revision = item.revision,
-                encryptedPath = item.encryptedPath,
-                pathHash = item.pathHash,
-                encryptedMeta = item.encryptedMeta,
-                ciphertextBytes = item.ciphertextBytes,
-                chunks = item.chunks,
-                deletedAt = null,
-                updatedAt = item.updatedAt
-            )
-            applyWithPoisonPolicy(change) {
-                applyResyncChange(change, forceFileId)
-            }
-        }
-        val (absentDeleted, absentDirtyPreserved) =
-            reconcileAbsentAfterSnapshot(
-                preExistingIds, snapshotIds, forceFileId,
-                snapshotEmpty = items.isEmpty()
-            )
-        dao.upsertCursor(VaultCursor(vaultId, snapshotCursor, nowMillis()))
-        onEvent(
-            "full_resync_snapshot_applied:files=${items.size}" +
-                ":absent_deleted=$absentDeleted" +
-                ":absent_dirty_preserved=$absentDirtyPreserved" +
-                ":snapshot_cursor=$snapshotCursor"
-        )
-        pullChangesInternal(forceFileId, allowResync = false)
-        onEvent(
-            "full_resync_snapshot_completed:files=${items.size}" +
-                ":snapshot_cursor=$snapshotCursor"
-        )
-    }
-
-    /**
-     * Reconciles pre-existing tracked files absent from a complete
-     * snapshot. Absence is authoritative here (unlike changelog
-     * replay): the file was deleted remotely or never existed on
-     * this server fork. A clean file is deleted locally and its
-     * state row kept as a tombstone — revision and encrypted fields
-     * retained so the path slot stays claimed and a later stale
-     * upsert is recognised, but versionId cleared so the same
-     * version reappearing in a future snapshot (server restored
-     * back) is applied instead of early-returning as already-applied
-     * over a missing file. A dirty file's content is never deleted
-     * outright: it is first saved (and uploaded) as a conflict copy
-     * under a new fileId, mirroring the remote-delete path in
-     * [applyRemoteChange], and only then is the original removed
-     * and tombstoned. Keeping it in place instead would wedge: its
-     * next upload commits against a base_revision the server has
-     * moved past (remote delete) or never had (fork), and the
-     * stale-conflict pull cannot re-deliver a delete already behind
-     * the snapshot cursor. The forced file is the exception: the
-     * stale-conflict caller holds its own snapshot and decides, so
-     * it is kept untouched. Existing tombstones and untracked local
-     * files are never touched.
-     *
-     * Mass-delete guard: an empty snapshot while more than
-     * [SNAPSHOT_EMPTY_ABSENT_GUARD_THRESHOLD] tracked files are
-     * absent is far more likely a wrong/rebuilt-empty server than a
-     * genuine delete-all, so the whole absence phase is skipped
-     * (snapshot files still apply and the cursor still advances;
-     * kept clean files are not re-uploaded, so nothing resurrects
-     * server-side). Trade-off, as with the scan bulk-delete guard: a
-     * genuine delete-all of many files while this device was away
-     * past cursor expiry leaves the local copies in place until the
-     * user deletes them locally.
-     *
-     * Returns (clean deleted, dirty preserved) counts. A per-file
-     * failure is reported and that file kept; it does not abort the
-     * resync or block the cursor.
-     */
-    private suspend fun reconcileAbsentAfterSnapshot(
-        preExistingIds: Set<String>,
-        snapshotIds: Set<String>,
-        forceFileId: String?,
-        snapshotEmpty: Boolean
-    ): Pair<Int, Int> {
-        val candidates = dao.stateSummariesForVault(vaultId).filter {
-            !it.isDeleted && it.fileId in preExistingIds && it.fileId !in snapshotIds
-        }
-        if (candidates.isEmpty()) return 0 to 0
-        if (snapshotEmpty &&
-            candidates.size > SNAPSHOT_EMPTY_ABSENT_GUARD_THRESHOLD
-        ) {
-            onEvent(
-                "full_resync_snapshot_mass_delete_guard:absent=${candidates.size}" +
-                    ":threshold=$SNAPSHOT_EMPTY_ABSENT_GUARD_THRESHOLD" +
-                    ":kept=${candidates.size}"
-            )
-            return 0 to 0
-        }
-        var deleted = 0
-        var dirtyPreserved = 0
-        for (summary in candidates) {
-            // Re-read: applying the snapshot may have taken over this
-            // path (dedup removes the row) or tombstoned the file.
-            val state = dao.stateFor(summary.fileId) ?: continue
-            if (state.isDeleted) continue
-            try {
-                val file = fileFor(state.path)
-                when {
-                    state.fileId == forceFileId ->
-                        onEvent(
-                            "full_resync_snapshot_absent_force_kept:${state.path}"
-                        )
-                    file.exists() && !file.isFile ->
-                        // Directory/symlink at the tracked path is not
-                        // ours to remove; leave state and content for
-                        // scan/watcher to sort out.
-                        onEvent(
-                            "full_resync_snapshot_absent_nonregular_kept:${state.path}"
-                        )
-                    isLocalDirty(state, file) -> {
-                        val snapshot = snapshotLocalFile(file)
-                        val conflictPath = try {
-                            saveConflictCopyFromFile(state.path, snapshot)
-                        } finally {
-                            snapshot.delete()
-                        }
-                        suppress(state.path)
-                        file.delete()
-                        if (file.exists()) {
-                            throw IllegalStateException(
-                                "could not delete absent dirty file ${state.path}"
-                            )
-                        }
-                        tombstoneAbsentAfterSnapshot(state)
-                        dirtyPreserved++
-                        onEvent(
-                            "full_resync_snapshot_absent_dirty_preserved:" +
-                                "${state.path} -> $conflictPath"
-                        )
-                    }
-                    else -> {
-                        if (file.isFile) {
-                            suppress(state.path)
-                            file.delete()
-                            if (file.exists()) {
-                                throw IllegalStateException(
-                                    "could not delete absent clean file ${state.path}"
-                                )
-                            }
-                        }
-                        tombstoneAbsentAfterSnapshot(state)
-                        deleted++
-                        onEvent(
-                            "full_resync_snapshot_absent_deleted:${state.path}"
-                        )
-                    }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (noteApiError(e)) throw e
-                onEvent(
-                    "full_resync_snapshot_absent_failed:${state.path}:${e.message}"
-                )
-            }
-        }
-        return deleted to dirtyPreserved
-    }
-
-    /** Tombstone for a snapshot-absent file; see [reconcileAbsentAfterSnapshot]. */
-    private suspend fun tombstoneAbsentAfterSnapshot(state: LocalSyncState) {
-        dao.upsertState(
-            state.copy(
-                isDeleted = true,
-                versionId = "",
-                baseContentEncrypted = null,
-                localMtimeMs = 0,
-                localSizeBytes = 0,
-                updatedAt = nowMillis()
-            )
-        )
-    }
-
-    /**
-     * Changelog-replay full resync, for servers without the snapshot
-     * endpoint: replay the retained changelog from cursor 0 and
-     * reconcile against local state, instead of wedging on a cursor
-     * the server can no longer serve incrementally.
-     *
-     * Only the latest change per fileId is applied (in cursor order):
-     * replaying every intermediate version would downgrade clean files
-     * through history and manufacture spurious conflicts. Local
-     * unsynced edits are preserved through the normal conflict paths
-     * in [applyRemoteChange] (merge / conflict copy); a clean local
-     * version that is ahead of (or divergent from) the remote latest —
-     * the fork case — is likewise preserved as a conflict copy before
-     * the remote latest takes the path (see [applyResyncChange]).
-     *
-     * Tracked files absent from the replay are kept, never deleted:
-     * absence does not prove remote deletion, because a file created
-     * before the retention window and unchanged since has no retained
-     * changelog row at all, and without a snapshot there is no way to
-     * distinguish that from a long-ago delete. Keeping them risks a
-     * stale local copy surviving a remote delete, but deleting them
-     * would destroy the only local copy of a live file. Dirty absent
-     * files stay dirty and upload via scan/watcher, hitting the
-     * stale-revision conflict flow if the remote moved.
-     *
-     * The stored cursor is reset to 0 only after the full changelog
-     * has been collected, then advanced as each latest change applies,
-     * so a crash mid-resync resumes incrementally (or re-enters resync
-     * if still expired) instead of losing track. If even cursor 0 is
-     * expired (retention pruned past it and the server does not exempt
-     * 0), the failure is surfaced once per pull via event + throw
-     * rather than looping.
-     */
-    private suspend fun fullResyncReplay(forceFileId: String?) {
-        val latestByFile = linkedMapOf<String, ChangeItem>()
-        var cursor = 0L
-        var latestCursor = 0L
-        var safety = 0
-        while (safety++ < 10_000) {
-            val response = try {
-                api.changes(vaultId, cursor, 100)
-            } catch (e: ApiException) {
-                if (e.code == "cursor_expired") {
-                    onEvent("full_resync_failed:cursor_expired_at:$cursor")
-                }
-                throw e
-            }
-            latestCursor = maxOf(latestCursor, response.latestCursor)
-            if (response.changes.isEmpty()) {
-                if (response.hasMore) {
-                    onEvent(
-                        "full_resync_failed:empty_page_has_more:cursor=$cursor" +
-                            ":latest=${response.latestCursor}"
-                    )
-                    throw IllegalStateException(
-                        "full resync: empty page with has_more at cursor $cursor"
-                    )
-                }
-                break
-            }
-            val pageStartCursor = cursor
-            for (change in response.changes) {
-                val previous = latestByFile[change.fileId]
-                if (previous == null || change.cursor >= previous.cursor) {
-                    latestByFile[change.fileId] = change
-                }
-                cursor = maxOf(cursor, change.cursor)
-            }
-            if (!response.hasMore) break
-            if (cursor <= pageStartCursor) {
-                onEvent("full_resync_failed:no_progress:cursor=$cursor")
-                throw IllegalStateException("full resync: no progress at cursor $cursor")
-            }
-        }
-        // Collection succeeded: now reset the stored cursor and replay.
-        dao.upsertCursor(VaultCursor(vaultId, 0L, nowMillis()))
-        changeFailureCounts.clear()
-        val ordered = latestByFile.values.sortedBy { it.cursor }
-        for (change in ordered) {
-            applyWithPoisonPolicy(change) {
-                applyResyncChange(change, forceFileId)
-            }
-            advanceCursorMonotonic(change.cursor)
-        }
-        if (latestCursor > 0L) advanceCursorMonotonic(latestCursor)
-        reconcileAbsentAfterResync(latestByFile.keys)
-        onEvent(
-            "full_resync_completed:files=${ordered.size}:latest_cursor=$latestCursor"
-        )
-    }
-
-    /**
-     * Applies the remote latest change for one file during a full
-     * resync, preserving a clean-but-ahead/divergent local version as
-     * a conflict copy first. (Dirty local content needs no extra
-     * snapshot here: [applyRemoteChange] already merges/conflict-copies
-     * it, and the forced file's caller holds its own snapshot.)
-     */
-    private suspend fun applyResyncChange(change: ChangeItem, forceFileId: String?) {
-        val existing = dao.stateFor(change.fileId)
-        if (existing != null && existing.isDeleted &&
-            change.op != "delete" && change.deletedAt == null &&
-            existing.revision > change.revision
-        ) {
-            // Local delete is newer than the remote latest the server
-            // still has (its delete commit was lost in a fork/restore):
-            // do not resurrect the file from the older upsert.
-            onEvent(
-                "full_resync_local_delete_ahead:${existing.path}" +
-                    ":local_revision=${existing.revision}" +
-                    ":remote_revision=${change.revision}"
-            )
-            return
-        }
-        var aheadSnapshot: File? = null
-        var aheadPath: String? = null
-        if (existing != null && !existing.isDeleted &&
-            forceFileId != change.fileId &&
-            existing.versionId.isNotEmpty() &&
-            existing.versionId != change.versionId &&
-            existing.revision >= change.revision
-        ) {
-            val file = fileFor(existing.path)
-            if (file.isFile && !isLocalDirty(existing, file)) {
-                aheadSnapshot = snapshotLocalFile(file)
-                aheadPath = existing.path
-            }
-        }
-        try {
-            applyRemoteChange(change, forceFileId)
-            if (aheadSnapshot != null && aheadPath != null) {
-                val refreshed = dao.stateFor(change.fileId)
-                val remoteHash = refreshed?.takeIf { !it.isDeleted }?.wholePlainSha256
-                if (sha256HexStreaming(aheadSnapshot) != remoteHash) {
-                    onEvent("full_resync_local_ahead_preserved:$aheadPath")
-                    saveConflictCopyFromFile(aheadPath, aheadSnapshot)
-                }
-            }
-        } finally {
-            aheadSnapshot?.delete()
-        }
-    }
-
-    /**
-     * Reconciles tracked files the resync replay never mentioned.
-     * They are kept (see [fullResyncReplay] for why absence is not proof of
-     * deletion); unsynced local edits among them are reported so the
-     * preservation is visible, and remain for scan/watcher to upload.
-     */
-    private suspend fun reconcileAbsentAfterResync(remoteFileIds: Set<String>) {
-        val absent = dao.stateSummariesForVault(vaultId)
-            .filter { !it.isDeleted && it.fileId !in remoteFileIds }
-        if (absent.isEmpty()) return
-        var dirty = 0
-        for (summary in absent) {
-            val state = dao.stateFor(summary.fileId) ?: continue
-            val file = fileFor(state.path)
-            if (file.isFile && isLocalDirty(state, file)) {
-                dirty++
-                onEvent("full_resync_local_unsynced_preserved:${state.path}")
-            }
-        }
-        onEvent("full_resync_local_absent_kept:count=${absent.size}:dirty=$dirty")
-    }
+    private suspend fun fullResyncInternal(forceFileId: String?, reason: String) =
+        fullResyncCoordinator.run(forceFileId, reason)
 
     private fun isSessionRevoked(e: Exception): Boolean =
         e is ApiException && (e.code == "session_revoked" || (e.status == 401 && e.code != "unauthorized"))
@@ -3064,37 +2439,20 @@ class SyncEngine(
         }
     }
 
-    /**
-     * Preserves the local side of a remote-vs-dirty conflict: three-way
-     * merge when both sides are small text, otherwise a conflict copy.
-     * [downloaded] content is already written at [normalizedPath].
-     */
     private suspend fun preserveLocalConflict(
         normalizedPath: String,
         fileId: String,
         localSnapshot: File,
         downloaded: DownloadedContent,
         existingById: LocalSyncState?
-    ) {
-        if (sha256HexStreaming(localSnapshot) == downloaded.wholeSha256) return
-        val base = existingById?.baseContentEncrypted?.let {
-            try {
-                E2eeEngine.decryptBaseSnapshot(contentKey, vaultId, fileId, it)
-            } catch (_: Exception) {
-                null
-            }
-        }
-        if (localSnapshot.length() <= MERGE_MAX_BYTES &&
-            downloaded.sizeBytes <= MERGE_MAX_BYTES
-        ) {
-            val remoteBytes = fileFor(normalizedPath).readBytes()
-            resolveConflictContent(
-                normalizedPath, fileId, localSnapshot.readBytes(), remoteBytes, base
-            )
-        } else {
-            saveConflictCopyFromFile(normalizedPath, localSnapshot)
-        }
-    }
+    ) = conflictResolver.preserveLocalConflict(
+        normalizedPath = normalizedPath,
+        fileId = fileId,
+        localSnapshot = localSnapshot,
+        remoteSizeBytes = downloaded.sizeBytes,
+        remoteWholeSha256 = downloaded.wholeSha256,
+        existingById = existingById
+    )
 
     private class DownloadedContent(
         val file: File,
@@ -3283,8 +2641,7 @@ class SyncEngine(
         // accept, so the two caps stay equal. Capped at 1 MiB (above
         // the old 512 KiB floor, while staying safely below Android
         // SQLite's 2 MiB CursorWindow row limit after AEAD overhead).
-        const val MERGE_MAX_BYTES = 1024L * 1024
-        const val BASE_SNAPSHOT_MAX_BYTES = MERGE_MAX_BYTES
+        const val BASE_SNAPSHOT_MAX_BYTES = SyncConflictResolver.MERGE_MAX_BYTES
         // 413 quota pause: matches the server's 120s quota-reservation
         // double-count window, after which a false positive clears.
         const val QUOTA_PAUSE_MS = 120_000L
@@ -3297,12 +2654,5 @@ class SyncEngine(
         // missing_blobs repair rounds per commit (each round only
         // re-uploads the hashes the server named in details.missing).
         const val MAX_MISSING_BLOB_REPAIRS = 3
-        // 409 conflict on blob upload = GC claim in progress; brief
-        // in-place retries before giving up to the pause machinery.
-        const val MAX_BLOB_UPLOAD_CONFLICT_RETRIES = 3
-        // Empty snapshot + more than this many absent tracked files
-        // skips absence deletion (see reconcileAbsentAfterSnapshot);
-        // matches the scan guard's empty-root threshold.
-        const val SNAPSHOT_EMPTY_ABSENT_GUARD_THRESHOLD = 10
     }
 }
