@@ -76,3 +76,8 @@ dependencies {
 
 // Room only needs KSP for production source sets; skip KSP test tasks (KSP2 bug with custom source sets).
 tasks.matching { it.name.startsWith("kspTest") }.configureEach { enabled = false }
+
+// Run independent test classes across parallel JVM workers to amortize Argon2id cost.
+tasks.withType<Test>().configureEach {
+    maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)
+}

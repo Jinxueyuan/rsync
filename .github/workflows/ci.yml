@@ -40,7 +40,7 @@ jobs:
         run: chmod +x gradlew
 
       - name: Run unit tests, compile Desktop, assemble debug APK and lint
-        run: ./gradlew :shared:desktopTest :composeApp:desktopTest :composeApp:compileKotlinDesktop :composeApp:assembleDebug :composeApp:lintDebug --no-daemon
+        run: ./gradlew :shared:desktopTest :composeApp:desktopTest :composeApp:compileKotlinDesktop :composeApp:assembleDebug :composeApp:lintDebug --continue --no-daemon
 
       - name: Publish unit test summary
         if: always()
@@ -120,6 +120,34 @@ jobs:
       - name: Run unit tests and build Windows portable distributable and MSI installer
         shell: pwsh
         run: .\gradlew.bat :shared:desktopTest :composeApp:desktopTest :composeApp:createDistributable :composeApp:packageMsi --no-daemon
+
+      - name: Publish unit test summary
+        if: always()
+        shell: bash
+        run: |
+          python - << 'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          print("### Unit Test Summary (Windows)")
+          print("")
+          print("| Module | Tests | Failures | Errors | Skipped |")
+          print("| --- | ---: | ---: | ---: | ---: |")
+          grand_t = grand_f = grand_e = grand_s = 0
+          for mod in ("shared", "composeApp"):
+              d = Path(f"{mod}/build/test-results/desktopTest")
+              t = f = e = s = 0
+              if d.is_dir():
+                  for xml in sorted(d.glob("TEST-*.xml")):
+                      root = ET.parse(xml).getroot()
+                      t += int(root.attrib.get("tests", 0))
+                      f += int(root.attrib.get("failures", 0))
+                      e += int(root.attrib.get("errors", 0))
+                      s += int(root.attrib.get("skipped", 0))
+              grand_t += t; grand_f += f; grand_e += e; grand_s += s
+              print(f"| `:{mod}:desktopTest` | {t} | {f} | {e} | {s} |")
+          print(f"| **Total** | **{grand_t}** | **{grand_f}** | **{grand_e}** | **{grand_s}** |")
+          EOF
 
       - name: Upload test reports on failure
         if: failure()

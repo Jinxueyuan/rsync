@@ -12,6 +12,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import java.io.File
 import java.nio.file.Files
+import org.junit.Assume.assumeTrue
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertTrue
@@ -35,7 +36,9 @@ class SyncIntegrationTest {
 
     @Test
     fun twoDevicesRealTimeSync() = runBlocking {
-        val base = serverUrl() ?: return@runBlocking
+        val base = serverUrl()?.takeIf { it.isNotBlank() }
+        assumeTrue("RSYNC_TEST_SERVER is not set; skipping live integration test", base != null)
+        base!!
         E2eeEngine.ensureInitialized()
 
         val tmpRoot = Files.createTempDirectory("rsync-it-").toFile()

@@ -450,8 +450,13 @@ class SyncEngineDirRenameTest {
             }
         }
         assertTrue(ok, "renamed states keep fileIds; events=${eventSnapshot()}")
-        // Give any erroneous delete/create follow-up a chance to land.
-        Thread.sleep(1_500)
+        // Poll briefly for any erroneous delete/create follow-up instead of a long blind sleep.
+        val strayDelete = awaitCondition(timeoutMs = 350) {
+            server.deleteCommitCount() > 0 || runBlocking {
+                db.syncDao().stateSummariesForVault(vaultId).any { it.isDeleted }
+            }
+        }
+        assertFalse(strayDelete, "unexpected tombstone or delete commit after rename")
         val summaries = db.syncDao().stateSummariesForVault(vaultId)
         assertTrue(summaries.none { it.isDeleted }, "no tombstones: $summaries")
         assertEquals(0, server.deleteCommitCount(), "commits=${server.commits()}")
