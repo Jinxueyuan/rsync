@@ -15,13 +15,15 @@ class NotificationStatusTest {
         syncStatuses: Map<String, String> = mapOf("vault-a" to "ws:synced"),
         offline: Boolean = false,
         syncPaused: Boolean = false,
-        language: String = "zh"
+        language: String = "zh",
+        syncingVaultIds: Set<String> = emptySet()
     ): AppState = AppState(
         openVaults = openVaults,
         syncStatuses = syncStatuses,
         offline = offline,
         syncPaused = syncPaused,
-        language = language
+        language = language,
+        syncingVaultIds = syncingVaultIds
     )
 
     @Test
@@ -46,8 +48,8 @@ class NotificationStatusTest {
             // Socket up but catch-up not confirmed yet.
             "ws:connected",
             "started:A",
-            "uploaded:notes.txt",
-            "downloaded:notes.txt",
+            "sync_now:A",
+            "full_resync_started:cursor_expired",
             // Just opened, no engine event yet.
             ""
         )) {
@@ -164,6 +166,55 @@ class NotificationStatusTest {
                 )
             ).second
         )
+    }
+
+    @Test
+    fun syncingWhileActivityRunningDespiteSyncedEvent() {
+        // Regression: notification read "已同步" while sync_now /
+        // upload work was still queued or running, because only the
+        // last event string was consulted.
+        assertEquals(
+            "同步中…",
+            deriveNotificationText(
+                state(syncingVaultIds = setOf("vault-a"))
+            ).second
+        )
+        // Activity in a closed vault does not count.
+        assertEquals(
+            "已同步",
+            deriveNotificationText(
+                state(syncingVaultIds = setOf("vault-b"))
+            ).second
+        )
+        // A retry in flight supersedes the stale failure event.
+        assertEquals(
+            "同步中…",
+            deriveNotificationText(
+                state(
+                    syncStatuses = mapOf("vault-a" to "pull_failed:boom"),
+                    syncingVaultIds = setOf("vault-a")
+                )
+            ).second
+        )
+    }
+
+    @Test
+    fun completionEventsAloneMeanSynced() {
+        // uploaded:/downloaded: are emitted as files finish; without
+        // running activity they must not pin "syncing" forever.
+        for (raw in listOf(
+            "uploaded:notes.txt",
+            "downloaded:notes.txt",
+            "deleted:notes.txt",
+            "renamed:a.txt -> b.txt",
+            "merged:notes.txt"
+        )) {
+            assertEquals(
+                "已同步",
+                deriveNotificationText(state(syncStatuses = mapOf("vault-a" to raw))).second,
+                "raw status: $raw"
+            )
+        }
     }
 
     @Test

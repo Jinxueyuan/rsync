@@ -422,7 +422,7 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
                     key = { index, event -> "$index-${event.hashCode()}" }
                 ) { _, event ->
                     Text(
-                        event,
+                        eventLabel(event),
                         style = monoStyle(11.sp),
                         color = AppTheme.colors.textDim,
                         modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
@@ -607,15 +607,34 @@ private fun statusLabel(raw: String): String {
             else -> raw
         }
         "started" -> t("status_started")
+        "already_started" -> t("status_already_started")
         "uploaded" -> t("status_uploaded", tail)
         "downloaded" -> t("status_downloaded", tail)
         "deleted" -> t("status_deleted", tail)
+        "renamed" -> t("status_renamed", tail)
         "merged" -> t("status_merged", tail)
         "conflict" -> t("status_conflict", tail)
         "delete_conflict" -> t("status_delete_conflict", tail)
         "scan_delete_aborted" -> t("status_scan_delete_aborted")
         "root_missing" -> t("status_root_missing")
         "root_unreadable" -> t("status_root_unreadable")
+        "saf_synced" -> t("status_saf_synced", tail)
+        "saf_conflict" -> t("status_saf_conflict", tail)
+        "saf_permission_lost" -> t("status_saf_permission_lost")
+        "saf_unavailable" -> t("status_saf_unavailable")
+        "saf_mass_delete_guard" -> t("status_saf_mass_delete_guard")
+        "quota_exceeded" -> t("status_quota_exceeded")
+        "rate_limited" -> t("status_rate_limited")
+        "upload_paused" -> t("status_upload_paused", tail)
+        "delete_paused" -> t("status_delete_paused", tail)
+        "full_resync_started" -> t("status_full_resync")
+        "session_revoked" -> t("status_session_revoked")
+        "vault_deleted" -> t("status_vault_deleted")
+        "symlink_skipped" -> t("status_symlink_skipped", tail)
+        "path_normalized" -> t("status_path_normalized", tail)
+        "change_skipped" -> t("status_change_skipped")
+        "missing_blobs_repair" -> t("status_missing_blobs_repair", tail)
+        "path_collision", "path_case_collision" -> t("status_path_collision", tail)
         else -> when {
             // Transport failures arrive as *_failed:<localized message>
             // (older builds embedded raw Ktor text); never show either
@@ -625,10 +644,25 @@ private fun statusLabel(raw: String): String {
                 t("status_failed", t("status_network_timeout"))
             raw.contains("网络连接失败") || raw.contains("network_error") ->
                 t("status_failed", t("status_network_error"))
-            head.endsWith("_failed") -> t("status_failed", tail)
+            head.endsWith("_failed") -> t("status_generic_failed")
             else -> raw
         }
     }
+}
+
+/**
+ * Localizes one realtime-event line (`[vault name] raw-event`) by the
+ * UI language: the vault name is kept verbatim, the event type goes
+ * through [statusLabel], and unknown events degrade to the raw line.
+ */
+@Composable
+private fun eventLabel(raw: String): String {
+    if (!raw.startsWith("[")) return statusLabel(raw)
+    val close = raw.indexOf("] ")
+    if (close < 0) return raw
+    val vaultName = raw.substring(1, close)
+    val event = raw.substring(close + 2)
+    return "[$vaultName] " + statusLabel(event)
 }
 
 @Composable

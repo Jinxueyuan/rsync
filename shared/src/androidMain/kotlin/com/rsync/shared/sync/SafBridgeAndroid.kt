@@ -17,6 +17,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import org.json.JSONObject
@@ -117,6 +120,23 @@ private class AndroidSafBridge(
     private val roundMutex = Mutex()
     private val scheduleLock = Any()
 
+    // Activity accounting for the FGS notification (see
+    // SafBridge.isSyncing). Guarded by scheduleLock; recomputed into
+    // _isSyncing on every transition so a state change is never
+    // swallowed by debouncing.
+    private val _isSyncing = MutableStateFlow(false)
+    override val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
+    private var debouncePending = false
+    private var explicitRoundPending = false
+    private var explicitRoundRunning = false
+    private var executingActions = false
+
+    private fun refreshSyncingLocked() {
+        _isSyncing.value = running.get() &&
+            (debouncePending || explicitRoundPending ||
+                explicitRoundRunning || executingActions)
+    }
+
     @Volatile
     private var scope: CoroutineScope? = null
     private var debounceJob: Job? = null
@@ -136,6 +156,10 @@ private class AndroidSafBridge(
         val newScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         scope = newScope
         registerObserverIfPossible()
+        synchronized(scheduleLock) {
+            explicitRoundPending = true
+            refreshSyncingLocked()
+        }
         // Full reconciliation first, then periodic safety net. The
         // ContentObserver covers SAF-side edits between periods;
         // mirror-side (engine) changes are picked up by the period or
@@ -161,6 +185,13 @@ private class AndroidSafBridge(
         scope?.cancel()
         scope = null
         pending.set(false)
+        synchronized(scheduleLock) {
+            debouncePending = false
+            explicitRoundPending = false
+            explicitRoundRunning = false
+            executingActions = false
+            refreshSyncingLocked()
+        }
     }
 
     override fun syncNow() {
@@ -175,9 +206,18 @@ private class AndroidSafBridge(
     private fun scheduleDebounced() {
         val currentScope = scope ?: return
         synchronized(scheduleLock) {
+            // Counted from the request, through the debounce, until
+            // the round it triggers has finished.
+            debouncePending = true
+            explicitRoundPending = true
+            refreshSyncingLocked()
             debounceJob?.cancel()
             debounceJob = currentScope.launch {
                 delay(DEBOUNCE_MS)
+                synchronized(scheduleLock) {
+                    debouncePending = false
+                    refreshSyncingLocked()
+                }
                 runRounds()
             }
         }
@@ -186,14 +226,29 @@ private class AndroidSafBridge(
     private suspend fun runRounds() {
         if (!roundMutex.tryLock()) {
             // A round is already running; make it loop once more so
-            // changes that landed mid-round are not missed.
+            // changes that landed mid-round are not missed. Any
+            // explicit request stays pending (and "syncing") until
+            // that follow-up round runs.
             pending.set(true)
             return
         }
         try {
             do {
                 pending.set(false)
-                runOneRound()
+                synchronized(scheduleLock) {
+                    explicitRoundRunning = explicitRoundPending
+                    explicitRoundPending = false
+                    refreshSyncingLocked()
+                }
+                try {
+                    runOneRound()
+                } finally {
+                    synchronized(scheduleLock) {
+                        explicitRoundRunning = false
+                        executingActions = false
+                        refreshSyncingLocked()
+                    }
+                }
             } while (pending.get() && running.get())
         } finally {
             roundMutex.unlock()
@@ -296,6 +351,12 @@ private class AndroidSafBridge(
                     return
                 }
                 if (round.actions.isEmpty()) break
+                // A periodic round that found work counts as syncing
+                // while it applies it (see SafBridge.isSyncing).
+                synchronized(scheduleLock) {
+                    executingActions = true
+                    refreshSyncingLocked()
+                }
                 val result = execute(context, round, state)
                 totalApplied += result.applied
                 if (result.stateDirty) saveState(context, state)

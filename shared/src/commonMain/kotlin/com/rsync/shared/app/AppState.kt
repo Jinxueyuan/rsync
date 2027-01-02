@@ -99,6 +99,15 @@ data class AppState(
     val folderPaths: Map<String, String> = emptyMap(),
     val syncStatus: String = "",
     val syncStatuses: Map<String, String> = emptyMap(),
+    /**
+     * Vaults with sync work queued or running right now (engine
+     * pull/push/scan/sync-now, SAF bridge round). This is the
+     * authoritative "syncing" signal for the foreground-service
+     * notification: [syncStatuses] only holds the last engine event,
+     * which can read `ws:synced` while an upload is still in flight
+     * (or `uploaded:<file>` long after the batch finished).
+     */
+    val syncingVaultIds: Set<String> = emptySet(),
     val events: List<String> = emptyList(),
     val files: List<SyncFileEntry> = emptyList(),
     val sessions: List<SessionDto> = emptyList(),

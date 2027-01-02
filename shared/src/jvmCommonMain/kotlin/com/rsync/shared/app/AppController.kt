@@ -54,6 +54,7 @@ import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Shared application controller used by both Desktop and Android compose UIs.
@@ -73,6 +74,14 @@ class RsyncAppController(
     // engine still syncs the private mirror; the bridge reconciles it
     // with the user-picked SAF tree). Always empty on desktop.
     private val bridges = ConcurrentHashMap<String, SafBridge>()
+    // Per-vault sync activity by source, mirrored into
+    // AppState.syncingVaultIds (the FGS notification's authoritative
+    // "syncing" signal). Engine counts arrive via callback, bridge
+    // state via a collected StateFlow; both identity-checked so a
+    // stopped predecessor cannot clear its successor's activity.
+    private val engineActivityCounts = ConcurrentHashMap<String, Int>()
+    private val bridgeActivity = ConcurrentHashMap<String, Boolean>()
+    private val bridgeActivityJobs = ConcurrentHashMap<String, Job>()
     private val vaultKeys = ConcurrentHashMap<String, ByteArray>()
 
     private val closed = AtomicBoolean(false)
@@ -207,14 +216,59 @@ class RsyncAppController(
 
     private fun safUriKey(vaultId: String): String = "vault_saf_uri_$vaultId"
 
+    /** Republishes the union of engine/bridge activity into state. */
+    private fun publishSyncingVaults() {
+        val syncing = engineActivityCounts.filterValues { it > 0 }.keys +
+            bridgeActivity.filterValues { it }.keys
+        update { state ->
+            if (state.syncingVaultIds == syncing) state
+            else state.copy(syncingVaultIds = syncing)
+        }
+    }
+
+    private fun clearEngineActivity(vaultId: String) {
+        if (engineActivityCounts.remove(vaultId) != null) publishSyncingVaults()
+    }
+
+    private fun clearBridgeActivity(vaultId: String) {
+        bridgeActivityJobs.remove(vaultId)?.cancel()
+        if (bridgeActivity.remove(vaultId) != null) publishSyncingVaults()
+    }
+
     /** Stops and drops the SAF bridge of [vaultId], if any. Files stay put. */
     private fun stopBridge(vaultId: String) {
         bridges.remove(vaultId)?.let { runCatching { it.stop() } }
+        clearBridgeActivity(vaultId)
     }
 
     private fun stopAllBridges() {
         bridges.values.forEach { runCatching { it.stop() } }
         bridges.clear()
+        bridgeActivityJobs.values.forEach { it.cancel() }
+        bridgeActivityJobs.clear()
+        if (bridgeActivity.isNotEmpty()) {
+            bridgeActivity.clear()
+            publishSyncingVaults()
+        }
+    }
+
+    /** Stops and drops the engine of [vaultId]; true if one was running. */
+    private fun stopEngine(vaultId: String): Boolean {
+        val engine = engines.remove(vaultId) ?: run {
+            clearEngineActivity(vaultId)
+            return false
+        }
+        runCatching { engine.stop() }
+        clearEngineActivity(vaultId)
+        return true
+    }
+
+    private fun stopAllEngines() {
+        stopAllEngines()
+        if (engineActivityCounts.isNotEmpty()) {
+            engineActivityCounts.clear()
+            publishSyncingVaults()
+        }
     }
 
     /**
@@ -386,7 +440,7 @@ class RsyncAppController(
             ?: _state.value.openVaults.firstOrNull { it.id == vaultId }?.name
             ?: vaultId
         stopBridge(vaultId)
-        engines.remove(vaultId)?.stop()
+        stopEngine(vaultId)
         vaultKeys.remove(vaultId)?.fill(0)
         fileRefreshJobs.remove(vaultId)?.cancel()
         currentAccountScope()?.let { secure.remove("vault_key:$it:$vaultId") }
@@ -457,8 +511,7 @@ class RsyncAppController(
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         stopAllBridges()
-        engines.values.forEach { runCatching { it.stop() } }
-        engines.clear()
+        stopAllEngines()
         vaultKeys.values.forEach { it.fill(0) }
         vaultKeys.clear()
         fileRefreshJobs.values.forEach { it.cancel() }
@@ -519,8 +572,7 @@ class RsyncAppController(
                 // previous engines/client first so nothing is duplicated.
                 // The db instance is reused (Room allows one per file).
                 stopAllBridges()
-                engines.values.forEach { runCatching { it.stop() } }
-                engines.clear()
+                stopAllEngines()
                 vaultKeys.values.forEach { it.fill(0) }
                 vaultKeys.clear()
                 runCatching { api?.close() }
@@ -1404,10 +1456,13 @@ class RsyncAppController(
         // Bridge first: it writes the mirror, so it must be quiet before
         // the old engine stops and the new one scans.
         stopBridge(vault.id)
-        engines.remove(vault.id)?.stop()
+        stopEngine(vault.id)
         vaultKeys[vault.id] = vaultKey
         val client = api ?: throw AppErrorException("err_not_logged_in")
         val database = db ?: openSyncDatabase(databasePath).also { db = it }
+        // Identity guard for activity callbacks: a stopped engine's
+        // late token releases must not clear its successor's count.
+        val engineRef = AtomicReference<SyncEngine?>(null)
         val newEngine = SyncEngine(
             vaultId = vault.id,
             vaultName = vault.name,
@@ -1453,6 +1508,16 @@ class RsyncAppController(
                 }
                 scheduleFileListRefresh(vault.id, database)
             },
+            onActivityChanged = { count ->
+                if (engines[vault.id] === engineRef.get()) {
+                    if (count > 0) {
+                        engineActivityCounts[vault.id] = count
+                    } else {
+                        engineActivityCounts.remove(vault.id)
+                    }
+                    publishSyncingVaults()
+                }
+            },
             onSessionRevoked = {
                 // Never block the WS/engine thread on the logout network
                 // call; run it on the controller scope, once at a time.
@@ -1471,6 +1536,7 @@ class RsyncAppController(
             },
             onVaultDeleted = { onVaultDeleted(vault.id) }
         )
+        engineRef.set(newEngine)
         engines[vault.id] = newEngine
         // With a SAF folder bound, the folder shown to the user is the
         // SAF tree URI; the mirror path stays an implementation detail.
@@ -1517,6 +1583,14 @@ class RsyncAppController(
                 }
                 if (bridge != null) {
                     bridges[vault.id] = bridge
+                    bridgeActivityJobs[vault.id] = actionScope.launch {
+                        bridge.isSyncing.collect { syncing ->
+                            if (bridges[vault.id] === bridge) {
+                                bridgeActivity[vault.id] = syncing
+                                publishSyncingVaults()
+                            }
+                        }
+                    }
                     bridge.start()
                 } else if (platformName() == "android") {
                     // Null on Android = unparseable URI (desktop has no
@@ -1526,6 +1600,7 @@ class RsyncAppController(
                 }
             } catch (e: Exception) {
                 bridges.remove(vault.id)
+                clearBridgeActivity(vault.id)
                 update { it.copy(error = errorKey("err_warn_saf", vault.name)) }
                 log("SAF 桥启动失败，镜像继续同步: ${vault.name} ${e::class.simpleName}")
             }
@@ -1535,7 +1610,7 @@ class RsyncAppController(
             // opens clear the pause first, so this is the race): honor
             // it — space stays open with its key, engine/bridge stop.
             stopBridge(vault.id)
-            engines.remove(vault.id)?.stop()
+            stopEngine(vault.id)
             update { s ->
                 s.copy(syncStatuses = s.syncStatuses + (vault.id to "paused"))
             }
@@ -1703,7 +1778,7 @@ class RsyncAppController(
 
     override fun stopVault(vaultId: String) {
         stopBridge(vaultId)
-        val wasOpen = engines.remove(vaultId)?.also { it.stop() } != null ||
+        val wasOpen = stopEngine(vaultId) ||
             _state.value.openVaults.any { it.id == vaultId }
         vaultKeys.remove(vaultId)?.fill(0)
         fileRefreshJobs.remove(vaultId)?.cancel()
@@ -2052,7 +2127,7 @@ class RsyncAppController(
             }
             update { it.copy(stepUpRequired = false) }
             stopBridge(vault.id)
-            engines.remove(vault.id)?.stop()
+            stopEngine(vault.id)
             vaultKeys.remove(vault.id)?.fill(0)
             fileRefreshJobs.remove(vault.id)?.cancel()
             currentAccountScope()?.let { secure.remove("vault_key:$it:${vault.id}") }
@@ -2128,8 +2203,7 @@ class RsyncAppController(
 
     private suspend fun logoutInternal() {
         stopAllBridges()
-        engines.values.forEach { it.stop() }
-        engines.clear()
+        stopAllEngines()
         vaultKeys.values.forEach { it.fill(0) }
         vaultKeys.clear()
         fileRefreshJobs.values.forEach { it.cancel() }
@@ -2193,8 +2267,7 @@ class RsyncAppController(
     override suspend fun lockVaults() {
         runBusy {
             stopAllBridges()
-            engines.values.forEach { it.stop() }
-            engines.clear()
+            stopAllEngines()
             vaultKeys.values.forEach { it.fill(0) }
             vaultKeys.clear()
             fileRefreshJobs.values.forEach { it.cancel() }
@@ -2391,8 +2464,7 @@ class RsyncAppController(
             // Stop engines/bridges but keep openVaults + vaultKeys, so
             // resume needs no passphrase and loses no place.
             stopAllBridges()
-            engines.values.forEach { runCatching { it.stop() } }
-            engines.clear()
+            stopAllEngines()
             update { s ->
                 s.copy(
                     syncStatuses = s.openVaults.associate { it.id to "paused" },

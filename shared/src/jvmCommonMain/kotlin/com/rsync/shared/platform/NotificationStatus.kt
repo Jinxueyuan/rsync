@@ -16,11 +16,16 @@ import com.rsync.shared.app.AppState
  *    until the user opens the app and unlocks.
  * 4. conflict — at least one open vault reported a conflict that needs
  *    the user's attention in the app.
- * 5. error — an open vault reported a failure / missing root / quota
- *    problem; the engine keeps retrying, details live in the app.
- * 6. syncing — an open vault is preparing, connecting, or transferring.
- * 7. synced — every open vault is caught up (`ws:synced` / `ws:connected`
- *    is not enough on its own: `connected` is transient, see below).
+ * 5. syncing — sync work is queued/running for an open vault
+ *    ([AppState.syncingVaultIds], the authoritative signal), or the
+ *    last event says preparing/connecting/sync-now. Ranked above
+ *    error: a retry in flight supersedes the stale failure event
+ *    that preceded it; if it fails again the activity ends and the
+ *    error surfaces.
+ * 6. error — an open vault reported a failure / missing root / quota
+ *    problem and no retry is currently running.
+ * 7. synced — every open vault is caught up and no work is queued
+ *    or running.
  *
  * Raw per-vault statuses are the engine event strings stored in
  * [AppState.syncStatuses] (e.g. `preparing`, `ws:synced`,
@@ -51,6 +56,34 @@ fun deriveNotificationText(state: AppState): Pair<String, String> {
         )
     }
 
+    // Authoritative activity signal first: queued/running pull, push,
+    // scan, sync-now or SAF bridge work. The last-event string alone
+    // cannot express this — `sync_now:<vault>` used to fall through
+    // to "synced", and `ws:synced` can arrive while an upload batch
+    // is still running.
+    val activitySyncing = state.openVaults.any { it.id in state.syncingVaultIds }
+    val eventSyncing = statuses.any { status ->
+        when {
+            // No event yet for a just-opened vault: it is still preparing.
+            status.isBlank() -> true
+            status == "preparing" -> true
+            // `ws:connected` only means the socket is up; catch-up may
+            // still be running. `ws:synced` is the caught-up signal.
+            status == "ws:connecting" || status == "ws:connected" -> true
+            status.startsWith("started:") -> true
+            // Explicit sync request whose work has not finished yet.
+            status.startsWith("sync_now:") -> true
+            status.startsWith("full_resync_started:") -> true
+            // Completion events (uploaded:/downloaded:/deleted:/
+            // renamed:/merged:) deliberately do NOT imply syncing:
+            // they are emitted as each file finishes and would pin
+            // the notification to "syncing" after the batch ends.
+            // In-flight transfers are covered by syncingVaultIds.
+            else -> false
+        }
+    }
+    if (activitySyncing || eventSyncing) return text("同步中…", "Syncing…")
+
     val hasError = statuses.any { status ->
         status.startsWith("root_missing") ||
             status.startsWith("root_unreadable") ||
@@ -65,23 +98,6 @@ fun deriveNotificationText(state: AppState): Pair<String, String> {
             "Sync error, open rsync for details"
         )
     }
-
-    val syncing = statuses.any { status ->
-        when {
-            // No event yet for a just-opened vault: it is still preparing.
-            status.isBlank() -> true
-            status == "preparing" -> true
-            // `ws:connected` only means the socket is up; catch-up may
-            // still be running. `ws:synced` is the caught-up signal.
-            status == "ws:connecting" || status == "ws:connected" -> true
-            status.startsWith("started:") -> true
-            status.startsWith("uploaded:") || status.startsWith("downloaded:") ||
-                status.startsWith("deleted:") || status.startsWith("renamed:") ||
-                status.startsWith("merged:") -> true
-            else -> false
-        }
-    }
-    if (syncing) return text("同步中…", "Syncing…")
 
     return text("已同步", "Synced")
 }

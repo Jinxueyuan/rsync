@@ -1,6 +1,8 @@
 package com.rsync.shared.sync
 
 import java.io.File
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 
 /**
  * SAF mirror bridge contract.
@@ -18,6 +20,17 @@ import java.io.File
  * engine against the user folder directly, as before.
  */
 interface SafBridge {
+    /**
+     * True while bridge work the user is waiting on is queued or
+     * running: the initial pass, an explicit [syncNow] / observer-
+     * triggered round (including its debounce), or a round that is
+     * actually applying actions. A periodic safety-net round that
+     * finds nothing to do does not flip this, so the notification
+     * does not blink "syncing" every period.
+     */
+    val isSyncing: StateFlow<Boolean>
+        get() = MutableStateFlow(false)
+
     /** Start observing + periodic reconciliation; runs one full pass first. */
     fun start()
 

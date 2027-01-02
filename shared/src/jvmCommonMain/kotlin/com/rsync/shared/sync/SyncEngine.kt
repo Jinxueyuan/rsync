@@ -49,6 +49,8 @@ import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /** Wire overhead per chunk: 1 version byte + 24 nonce + 16 Poly1305 tag. */
 internal const val CHUNK_WIRE_OVERHEAD_BYTES = 41
@@ -393,6 +395,14 @@ class SyncEngine(
     private val db: SyncDatabase,
     vaultKey: ByteArray,
     private val onEvent: (String) -> Unit = {},
+    /**
+     * Queued-or-running sync work count (initial sync, pull, local
+     * batch/push, scan, sync-now). Fires on every change; 0 means the
+     * engine is idle. The controller mirrors this into
+     * AppState.syncingVaultIds for the FGS notification — the last
+     * [onEvent] string alone cannot express "still working".
+     */
+    private val onActivityChanged: (Int) -> Unit = {},
     private val onSessionRevoked: () -> Unit = {},
     /** Terminal `410 vault_deleted`: engine stops itself, controller updates state. */
     private val onVaultDeleted: () -> Unit = {}
@@ -405,6 +415,36 @@ class SyncEngine(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val syncMutex = Mutex()
+
+    // Activity accounting for the notification (see onActivityChanged).
+    // Every unit of queued or running work holds one token from the
+    // moment it is requested (not merely while it holds syncMutex),
+    // so a pull/scan waiting behind a large upload still reads as
+    // "syncing", and the count only reaches 0 when nothing is left.
+    private val activeWorkCount = AtomicInteger(0)
+
+    private inner class ActivityToken {
+        private val released = AtomicBoolean(false)
+        fun release() {
+            if (!released.compareAndSet(false, true)) return
+            val count = activeWorkCount.updateAndGet { (it - 1).coerceAtLeast(0) }
+            onActivityChanged(count)
+        }
+    }
+
+    private fun beginSyncWork(): ActivityToken {
+        onActivityChanged(activeWorkCount.incrementAndGet())
+        return ActivityToken()
+    }
+
+    private suspend fun <T> withSyncWork(block: suspend () -> T): T {
+        val token = beginSyncWork()
+        try {
+            return block()
+        } finally {
+            token.release()
+        }
+    }
     private val uploadSemaphore = Semaphore(4)
     private val downloadSemaphore = Semaphore(4)
     private val suppressedPaths = ConcurrentHashMap<String, Long>()
@@ -453,6 +493,16 @@ class SyncEngine(
     // still runs to completion under the mutex (see servicePendingPull).
     @Volatile
     private var pullPending = false
+
+    // Activity tokens for the conflated pull queue: one token while a
+    // pull is queued, one while it runs. A request landing mid-pull
+    // adds the queued token, so the count never dips to 0 between the
+    // running pull finishing and the queued one starting.
+    private val pullActivityLock = Any()
+    private var pullQueued = false
+    private var pullRunning = false
+    private var pullQueuedToken: ActivityToken? = null
+    private var pullRunningToken: ActivityToken? = null
 
     // Startup race guard: the watcher starts before the initial
     // pull+scan and buffers events; they are drained afterwards so a
@@ -582,8 +632,10 @@ class SyncEngine(
                     delay(waitMs.coerceAtMost(RESUME_POLL_MAX_MS))
                 }
                 if (isActive && !vaultDeleted && initialSyncDone) {
-                    syncMutex.withLock {
-                        if (!vaultDeleted && !uploadsPaused()) scanLocalInternal()
+                    withSyncWork {
+                        syncMutex.withLock {
+                            if (!vaultDeleted && !uploadsPaused()) scanLocalInternal()
+                        }
                     }
                 }
             } catch (_: CancellationException) {
@@ -609,6 +661,15 @@ class SyncEngine(
         )
 
     suspend fun start() {
+        // Already running: no new work, do not flash "syncing".
+        if (lifecycle == Lifecycle.RUNNING) {
+            startInternal()
+            return
+        }
+        withSyncWork { startInternal() }
+    }
+
+    private suspend fun startInternal() {
         synchronized(lifecycleLock) {
             when (lifecycle) {
                 Lifecycle.RUNNING -> {
@@ -708,6 +769,16 @@ class SyncEngine(
         wsClient?.stop()
         wsClient = null
         scope.cancel()
+        // Queued work will never run now; do not leave the
+        // notification pinned to "syncing" by orphaned tokens.
+        // Late token releases are clamped at 0 and this engine is
+        // terminal, so they cannot eat a successor's count (the
+        // controller also identity-checks activity callbacks).
+        synchronized(pullActivityLock) {
+            pullQueued = false
+            pullRunning = false
+        }
+        if (activeWorkCount.getAndSet(0) != 0) onActivityChanged(0)
         // Derived subkeys must not outlive the engine. In-flight work is
         // being cancelled anyway; wiping now makes lock/logout effective
         // even if a stray coroutine still holds a reference.
@@ -717,22 +788,40 @@ class SyncEngine(
     private fun startPullConsumer() {
         scope.launch {
             for (ignored in pullRequests) {
-                if (vaultDeleted) break
-                // Rate-limit pause: wait out Retry-After before pulling
-                // again instead of hammering a throttled server. The
-                // conflated channel keeps at most one queued pull.
-                while (apiPaused() && !vaultDeleted) {
-                    delay((apiPausedUntilMs - nowMillis()).coerceIn(1, RESUME_POLL_MAX_MS))
+                // Queued -> running: the activity token transfers, so
+                // the count does not dip between queue and execution.
+                synchronized(pullActivityLock) {
+                    pullQueued = false
+                    pullRunning = true
+                    pullRunningToken = pullQueuedToken
+                    pullQueuedToken = null
                 }
-                if (vaultDeleted) break
-                syncMutex.withLock {
-                    try {
-                        pullChangesInternal(forceFileId = null)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        if (!noteApiError(e)) onEvent("pull_failed:${e.message}")
+                try {
+                    if (vaultDeleted) break
+                    // Rate-limit pause: wait out Retry-After before pulling
+                    // again instead of hammering a throttled server. The
+                    // conflated channel keeps at most one queued pull.
+                    while (apiPaused() && !vaultDeleted) {
+                        delay((apiPausedUntilMs - nowMillis()).coerceIn(1, RESUME_POLL_MAX_MS))
                     }
+                    if (vaultDeleted) break
+                    syncMutex.withLock {
+                        try {
+                            pullChangesInternal(forceFileId = null)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            if (!noteApiError(e)) onEvent("pull_failed:${e.message}")
+                        }
+                    }
+                } finally {
+                    val token = synchronized(pullActivityLock) {
+                        pullRunning = false
+                        val running = pullRunningToken
+                        pullRunningToken = null
+                        running
+                    }
+                    token?.release()
                 }
             }
         }
@@ -740,6 +829,12 @@ class SyncEngine(
 
     /** Non-blocking, conflated: bursts collapse into one queued pull. */
     private fun requestPull() {
+        synchronized(pullActivityLock) {
+            if (!pullQueued) {
+                pullQueued = true
+                pullQueuedToken = beginSyncWork()
+            }
+        }
         pullPending = true
         pullRequests.trySend(Unit)
     }
@@ -774,38 +869,60 @@ class SyncEngine(
             requestPull()
             return false
         }
-        syncMutex.withLock {
-            if (vaultDeleted || lifecycle != Lifecycle.RUNNING) return false
-            try {
-                pullChangesInternal(forceFileId = null)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (!noteApiError(e)) onEvent("pull_failed:${e.message}")
-                return false
+        return withSyncWork {
+            var ok = true
+            syncMutex.withLock {
+                if (vaultDeleted || lifecycle != Lifecycle.RUNNING) {
+                    ok = false
+                } else {
+                    try {
+                        pullChangesInternal(forceFileId = null)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (!noteApiError(e)) onEvent("pull_failed:${e.message}")
+                        ok = false
+                    }
+                }
             }
+            ok
         }
-        return true
     }
 
     fun syncNow() {
         if (lifecycle != Lifecycle.RUNNING || vaultDeleted) return
+        // Hold activity from the request itself, not from when the
+        // scan eventually wins the mutex: between the tap and the
+        // scan finishing the notification must read "syncing", even
+        // if the last engine event is still `ws:synced`.
+        val token = beginSyncWork()
         onEvent("sync_now:$vaultName")
         requestPull()
-        if (!initialSyncDone) return
-        scope.launch {
-            syncMutex.withLock {
-                if (!vaultDeleted && lifecycle == Lifecycle.RUNNING) {
-                    try {
-                        scanLocalInternal()
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        if (!noteApiError(e)) onEvent("scan_failed:${e.message}")
+        if (!initialSyncDone) {
+            // Startup pass (already counted) covers the scan.
+            token.release()
+            return
+        }
+        val job = scope.launch {
+            try {
+                syncMutex.withLock {
+                    if (!vaultDeleted && lifecycle == Lifecycle.RUNNING) {
+                        try {
+                            scanLocalInternal()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            if (!noteApiError(e)) onEvent("scan_failed:${e.message}")
+                        }
                     }
                 }
+            } finally {
+                token.release()
             }
         }
+        // If the scope is cancelled before the job ever runs, its
+        // finally may not execute; completion still releases.
+        job.invokeOnCompletion { token.release() }
     }
 
     /**
@@ -1278,9 +1395,14 @@ class SyncEngine(
     private suspend fun handleLocalPaths(paths: Set<String>) {
         if (vaultDeleted) return
         if (!initialSyncDone) {
+            // Covered by the startup activity token.
             synchronized(startupBuffer) { startupBuffer.addAll(paths) }
             return
         }
+        withSyncWork { handleLocalPathsInternal(paths) }
+    }
+
+    private suspend fun handleLocalPathsInternal(paths: Set<String>) {
         syncMutex.withLock {
             E2eeEngine.ensureInitialized()
             deferPullDepth++
