@@ -32,12 +32,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.sync.withPermit
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
-import java.io.RandomAccessFile
-import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.Collections
@@ -163,6 +160,55 @@ class SyncEngine(
         pullCatchup = { forceFileId -> pullChangesInternal(forceFileId, allowResync = false) },
         clearChangeFailures = { changeFailureCounts.clear() },
         noteApiError = ::noteApiError,
+        onEvent = onEvent
+    )
+
+    private val remoteChangeApplier = SyncRemoteChangeApplier(
+        vaultId = vaultId,
+        tmpDir = tmpDir,
+        api = api,
+        dao = dao,
+        pathKey = pathKey,
+        contentKey = contentKey,
+        downloadSemaphore = downloadSemaphore,
+        conflictResolver = conflictResolver,
+        nowMillis = ::nowMillis,
+        fileFor = ::fileFor,
+        hasSymlinkAncestor = ::hasSymlinkAncestor,
+        suppress = ::suppress,
+        isSuppressed = ::isSuppressed,
+        isLocalDirty = ::isLocalDirty,
+        snapshotLocalFile = ::snapshotLocalFile,
+        writeAtomicFromFile = ::writeAtomicFromFile,
+        upsertLocal = { path, force -> handleLocalUpsertInternal(path, force) },
+        onEvent = onEvent
+    )
+
+    private val directoryRenameHandler = SyncDirectoryRenameHandler(
+        vaultId = vaultId,
+        deviceId = deviceId,
+        rootDir = rootDir,
+        api = api,
+        dao = dao,
+        pathKey = pathKey,
+        pathMacKey = pathMacKey,
+        nowMillis = ::nowMillis,
+        isVaultDeleted = { vaultDeleted },
+        apiPaused = ::apiPaused,
+        uploadsPaused = ::uploadsPaused,
+        noteApiError = ::noteApiError,
+        servicePendingPull = ::servicePendingPull,
+        pullAfterCommit = ::pullAfterCommit,
+        fileFor = ::fileFor,
+        relativePath = ::relativePath,
+        skipInternal = ::skipInternal,
+        normalizeOrNull = ::normalizeOrNull,
+        hasSymlinkAncestor = ::hasSymlinkAncestor,
+        canonicalizeOnDisk = ::canonicalizeOnDisk,
+        isSuppressed = ::isSuppressed,
+        repairMissingBlobs = ::repairMissingBlobs,
+        upsertLocal = { path, force -> handleLocalUpsertInternal(path, force) },
+        deleteLocal = ::handleLocalDeleteInternal,
         onEvent = onEvent
     )
 
@@ -840,227 +886,14 @@ class SyncEngine(
      * it can firmly attribute, so only the unmapped remainder under
      * the old prefix is deleted here.)
      */
-    private suspend fun deleteStatesUnderDirectory(dirPath: String) {
-        val prefix = "$dirPath/"
-        val victims = dao.stateSummariesForVault(vaultId)
-            .filter { !it.isDeleted && it.path.startsWith(prefix) }
-        for (victim in victims) {
-            if (vaultDeleted || apiPaused()) return
-            servicePendingPull()
-            // A pull serviced above may have recreated this file.
-            if (fileFor(victim.path).isFile) continue
-            try {
-                handleLocalDeleteInternal(victim.path)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (noteApiError(e)) return
-                onEvent("delete_failed:${victim.path}:${e.message}")
-            }
-        }
-    }
+    private suspend fun deleteStatesUnderDirectory(dirPath: String) =
+        directoryRenameHandler.deleteStatesUnderDirectory(dirPath)
 
-    private class DirectoryRenameOutcome(
-        val mappedOldPaths: Set<String>,
-        val mappedNewPaths: Set<String>
-    )
-
-    /**
-     * Directory-rename detection + application, shared by the watcher
-     * batch path and the startup scan. [disappeared] are tracked files
-     * missing on disk; [appearedPaths] are untracked files present on
-     * disk. Pairs inferred by [detectDirectoryRenames] are committed
-     * as renames (same fileId, new path); everything else is left for
-     * the caller's normal delete/upload processing, so a failed or
-     * unconfident mapping degrades to the old delete + create.
-     *
-     * The protocol has no dedicated rename op: an upsert mutation with
-     * the same file_id and base_revision, a fresh encrypted_path /
-     * path_hash for the new path, and the previous version's
-     * encrypted_meta / chunks / ciphertext_bytes is exactly a rename
-     * (the server only rejects a path_hash owned by another *active*
-     * file). No blobs are re-uploaded for unchanged content. Remote
-     * devices apply it through the existing P0 move semantics in
-     * applyRemoteChange (oldPath removal, dirty-file conflict copy).
-     */
     private suspend fun tryDirectoryRenames(
         disappeared: List<DisappearedFile>,
         appearedPaths: Collection<String>
-    ): DirectoryRenameOutcome {
-        val empty = DirectoryRenameOutcome(emptySet(), emptySet())
-        val gone = disappeared
-            .filter { !fileFor(it.path).isFile }
-            .distinctBy { it.path }
-        if (gone.isEmpty()) return empty
-        // Only hash appeared files that could anchor or counterpart a
-        // disappeared file: exact matches share size (and basename),
-        // content-changed counterparts share the relative path, hence
-        // the basename. Everything else is an unrelated new file.
-        val goneSizes = gone.map { it.sizeBytes }.toSet()
-        val goneNames = gone.map { it.path.substringAfterLast('/') }.toSet()
-        val appeared = mutableListOf<AppearedFile>()
-        for (path in appearedPaths.distinct()) {
-            val file = fileFor(path)
-            if (!file.isFile || isSymlink(file) || hasSymlinkAncestor(path)) continue
-            if (file.length() !in goneSizes &&
-                path.substringAfterLast('/') !in goneNames
-            ) {
-                continue
-            }
-            // Re-check untracked: a pull serviced since discovery may
-            // have claimed this path for a remote file.
-            if (dao.stateForPath(vaultId, path) != null) continue
-            val hash = try {
-                sha256HexStreaming(file)
-            } catch (_: Exception) {
-                continue // unreadable: cannot anchor, upload path reports it
-            }
-            appeared.add(AppearedFile(path, hash, file.length()))
-        }
-        val pairs = detectDirectoryRenames(gone, appeared)
-        if (pairs.isEmpty()) return empty
-
-        val mappedOld = mutableSetOf<String>()
-        val mappedNew = mutableSetOf<String>()
-        for (pair in pairs.sortedBy { it.oldPath }) {
-            servicePendingPull()
-            // Re-validate against current state: the pull above (or an
-            // earlier pair) may have moved/recreated either side.
-            val state = dao.stateFor(pair.fileId)
-            if (state == null || state.isDeleted || state.path != pair.oldPath) continue
-            if (!fileFor(pair.newPath).isFile) continue
-            if (dao.stateForPath(vaultId, pair.newPath) != null) continue
-            val caseVariant = dao.caseVariantStates(vaultId, pair.newPath)
-                .firstOrNull { !it.isDeleted && it.fileId != pair.fileId }
-            if (caseVariant != null) {
-                onEvent("rename_skipped_case_collision:${pair.oldPath} -> ${pair.newPath}")
-                continue
-            }
-            if (!commitRename(state, pair.newPath, invalidateLocalSnapshot = pair.contentChanged)) {
-                continue // fallback: caller deletes old + uploads new
-            }
-            mappedOld.add(pair.oldPath)
-            mappedNew.add(pair.newPath)
-            if (pair.contentChanged) {
-                // Rename landed; now upload the edited content as a
-                // normal upsert of the same fileId at the new path.
-                // If this fails the state already points at the new
-                // path with a stale hash, so the next scan/watcher
-                // pass retries the upload instead of recreating.
-                try {
-                    handleLocalUpsertInternal(pair.newPath, forceReencrypt = false)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    onEvent("rename_upload_failed:${pair.newPath}:${e.message}")
-                }
-            }
-        }
-        for ((prefixes, group) in pairs
-            .filter { it.oldPath in mappedOld }
-            .groupBy { it.oldPrefix to it.newPrefix }
-        ) {
-            onEvent(
-                "directory_renamed:${prefixes.first} -> ${prefixes.second}:files=${group.size}"
-            )
-        }
-        return DirectoryRenameOutcome(mappedOld, mappedNew)
-    }
-
-    /**
-     * Commits a pure rename of [state] to [newPath]: same fileId,
-     * chunks and meta, fresh encrypted path. The recorded local
-     * mtime/size snapshot is kept as-is (a rename preserves both, and
-     * keeping the old values lets the next upsert check notice a touch
-     * and refresh it); [invalidateLocalSnapshot] zeroes the mtime so a
-     * following content upload cannot take the unchanged fast path
-     * when the edited file happens to share size and mtime.
-     * Returns false on any commit failure, leaving state untouched so
-     * the caller falls back to delete + create. That includes
-     * stale_revision (concurrent remote change: the fallback delete
-     * pulls and keeps the remote version, the new side uploads as a
-     * new file — data preserved, fileId not) and path_conflict
-     * (another active file owns the target path server-side).
-     */
-    private suspend fun commitRename(
-        state: LocalSyncState,
-        newPath: String,
-        invalidateLocalSnapshot: Boolean
-    ): Boolean {
-        val chunks = decodeChunks(state.chunksJson)
-        if (state.encryptedMeta.isEmpty() ||
-            (state.localSizeBytes > 0 && chunks.isEmpty())
-        ) {
-            // Incomplete local metadata (should not happen for states
-            // written by upload/download): renaming would publish a
-            // version remote devices cannot decrypt/verify.
-            onEvent("rename_skipped_incomplete_state:${state.path} -> $newPath")
-            return false
-        }
-        val encryptedPath = E2eeEngine.encryptPath(pathKey, vaultId, state.fileId, newPath)
-        val refs = chunks.toMutableList()
-        var response: com.rsync.shared.protocol.CommitResponse? = null
-        var repairs = 0
-        while (response == null) {
-            val mutation = CommitMutation(
-                op = "upsert",
-                fileId = state.fileId,
-                baseRevision = state.revision,
-                encryptedPath = encryptedPath,
-                pathHash = E2eeEngine.pathHash(pathMacKey, newPath),
-                encryptedMeta = state.encryptedMeta,
-                ciphertextBytes = state.ciphertextBytes,
-                chunks = refs.map { it.cipherHash }
-            )
-            try {
-                response = api.commit(vaultId, CommitRequest(deviceId, listOf(mutation)))
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: ApiException) {
-                // A referenced blob can have been GC'd since the last
-                // version: re-upload exactly details.missing from the
-                // local file (plain hashes verified per chunk) and
-                // retry the rename instead of degrading to delete+create.
-                val missing = e.details?.missingBlobs?.toSet().orEmpty()
-                val localFile = fileFor(newPath)
-                val repaired = e.code == "missing_blobs" && missing.isNotEmpty() &&
-                    repairs < MAX_MISSING_BLOB_REPAIRS && localFile.isFile &&
-                    try {
-                        repairMissingBlobs(localFile, state.fileId, refs, missing, newPath)
-                    } catch (repairError: CancellationException) {
-                        throw repairError
-                    } catch (_: Exception) {
-                        false
-                    }
-                if (repaired) {
-                    repairs++
-                    continue
-                }
-                noteApiError(e)
-                onEvent("rename_failed:${state.path} -> $newPath:${e.message}")
-                return false
-            } catch (e: Exception) {
-                onEvent("rename_failed:${state.path} -> $newPath:${e.message}")
-                return false
-            }
-        }
-        val commitResponse = response
-        val result = commitResponse.results.firstOrNull() ?: return false
-        dao.upsertStateDedup(
-            state.copy(
-                path = newPath,
-                revision = result.revision,
-                versionId = result.versionId,
-                encryptedPath = encryptedPath,
-                chunksJson = encodeChunks(refs),
-                localMtimeMs = if (invalidateLocalSnapshot) 0L else state.localMtimeMs,
-                updatedAt = nowMillis()
-            )
-        )
-        onEvent("renamed:${state.path} -> $newPath")
-        pullAfterCommit(commitResponse.cursor)
-        return true
-    }
+    ): DirectoryRenameOutcome =
+        directoryRenameHandler.tryDirectoryRenames(disappeared, appearedPaths)
 
     // -----------------------------------------------------------------------
     // Hashing / streaming helpers
@@ -1209,109 +1042,11 @@ class SyncEngine(
      * paths (our own remote-apply writes/deletes) never count as
      * evidence, so a remote rename echo cannot re-map anything.
      */
-    private suspend fun detectRenamesInBatch(rawPaths: Set<String>) {
-        val batchFiles = mutableListOf<String>()
-        val batchDirs = mutableListOf<String>()
-        val missingPaths = mutableListOf<String>()
-        for (raw in rawPaths) {
-            val path = normalizeOrNull(raw) ?: continue
-            if (skipInternal(path) || isSuppressed(path)) continue
-            val rawFile = fileFor(raw.replace('\\', '/'))
-            if (isSymlink(rawFile) || isSymlink(fileFor(path))) continue
-            if (rawFile.exists() && !canonicalizeOnDisk(raw.replace('\\', '/'), path)) {
-                continue
-            }
-            val target = fileFor(path)
-            when {
-                target.isFile -> batchFiles.add(path)
-                target.isDirectory -> batchDirs.add(path)
-                else -> missingPaths.add(path)
-            }
-        }
-        if (batchFiles.isEmpty() && batchDirs.isEmpty() && missingPaths.isEmpty()) return
-        val summaries = dao.stateSummariesForVault(vaultId)
-        val statePaths = summaries.map { it.path }.toSet()
-        val active = summaries.filter { !it.isDeleted }
-        val untrackedBatchFiles = batchFiles.filter { it !in statePaths }
-        val hasDeleteHint = missingPaths.any { missing ->
-            active.any { it.path == missing || it.path.startsWith("$missing/") }
-        }
-        if (untrackedBatchFiles.isEmpty() && batchDirs.isEmpty() && !hasDeleteHint) return
-        val disappeared = active
-            .filter { !fileFor(it.path).isFile }
-            .map { DisappearedFile(it.path, it.fileId, it.wholePlainSha256, it.localSizeBytes) }
-        if (disappeared.isEmpty()) return
-        val appearedPaths = linkedSetOf<String>()
-        appearedPaths.addAll(untrackedBatchFiles)
-        for (dir in batchDirs) {
-            appearedPaths.addAll(collectUntrackedFiles(fileFor(dir), statePaths))
-        }
-        if (hasDeleteHint) {
-            // The create side may not have been reported yet (split
-            // batch): look for the renamed files anywhere in the tree.
-            appearedPaths.addAll(collectUntrackedFiles(rootDir, statePaths))
-        }
-        if (appearedPaths.isEmpty()) return
-        tryDirectoryRenames(disappeared, appearedPaths)
-    }
+    private suspend fun detectRenamesInBatch(rawPaths: Set<String>) =
+        directoryRenameHandler.detectRenamesInBatch(rawPaths)
 
-    /**
-     * Untracked regular files under [dir] (normalized paths, symlinks
-     * and internal dirs skipped, NFD spellings canonicalised like the
-     * upload path does).
-     */
-    private fun collectUntrackedFiles(dir: File, statePaths: Set<String>): List<String> {
-        if (!dir.isDirectory) return emptyList()
-        val files = mutableListOf<String>()
-        dir.walkTopDown()
-            .onEnter { it == dir || !isSymlink(it) }
-            .forEach { file ->
-                if (file.isFile && !isSymlink(file)) {
-                    val rel = relativePath(file)
-                    if (!skipInternal(rel)) {
-                        normalizeOrNull(rel)?.let { normalized ->
-                            if (normalized !in statePaths && !isSuppressed(normalized) &&
-                                canonicalizeOnDisk(rel, normalized)
-                            ) {
-                                files.add(normalized)
-                            }
-                        }
-                    }
-                }
-            }
-        return files
-    }
-
-    /** Uploads every regular file under a newly appeared directory. */
-    private suspend fun uploadDirectoryContents(dirPath: String) {
-        val dir = fileFor(dirPath)
-        val files = mutableListOf<String>()
-        dir.walkTopDown()
-            .onEnter { it == dir || !isSymlink(it) }
-            .forEach { file ->
-                if (file.isFile && !isSymlink(file)) {
-                    val rel = relativePath(file)
-                    if (!skipInternal(rel)) {
-                        normalizeOrNull(rel)?.let { normalized ->
-                            if (canonicalizeOnDisk(rel, normalized)) files.add(normalized)
-                        }
-                    }
-                }
-            }
-        for (path in files) {
-            if (vaultDeleted || uploadsPaused()) return
-            servicePendingPull()
-            if (isSuppressed(path)) continue
-            try {
-                handleLocalUpsertInternal(path, forceReencrypt = false)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (noteApiError(e)) return
-                onEvent("upload_failed:$path:${e.message}")
-            }
-        }
-    }
+    private suspend fun uploadDirectoryContents(dirPath: String) =
+        directoryRenameHandler.uploadDirectoryContents(dirPath)
 
     // -----------------------------------------------------------------------
     // Local scanning and upload
@@ -2166,418 +1901,8 @@ class SyncEngine(
         pullAfterCommit(cursor)
     }
 
-    private suspend fun applyRemoteChange(change: ChangeItem, forceFileId: String?) {
-        val existingById = dao.stateFor(change.fileId)
-        // Already-applied change (typically our own commit echo seen by the
-        // pull-after-commit): the local state already records this exact
-        // version, so re-applying would at best re-download and at worst
-        // treat a newer local edit as a conflict against ourselves.
-        if (existingById != null && existingById.versionId.isNotEmpty() &&
-            existingById.versionId == change.versionId &&
-            existingById.revision >= change.revision
-        ) {
-            return
-        }
-        // Snapshot fields are null when the version this changelog row
-        // points at was purged (protocol 4.5). A purged delete is still
-        // fully applicable by fileId against local state; a purged
-        // upsert's content is gone and the version was superseded (or
-        // the file later deleted), so it is acknowledged, not treated
-        // as a poison change that wedges/skips with data loss.
-        val normalizedPath = change.encryptedPath?.let {
-            E2eeEngine.decryptPath(pathKey, vaultId, change.fileId, it)
-        }
-        val stateAtPath = normalizedPath?.let { dao.stateForPath(vaultId, it) }
-
-        if (change.op == "delete" || change.deletedAt != null) {
-            val owner = existingById ?: if (stateAtPath?.fileId == change.fileId) stateAtPath else null
-            if (owner != null) {
-                // Preserve unsynced local edits before honouring the remote
-                // delete: a dirty file is first saved (and uploaded) as a
-                // conflict copy, then the original is removed. When this
-                // pull is forced by stale-conflict resolution the caller
-                // already holds the local content and resurrects it, so
-                // copying here would duplicate it.
-                val preserveDirty = forceFileId != change.fileId
-                val conflictSnapshots = mutableListOf<Pair<String, File>>()
-                val savedHashes = mutableSetOf<String>()
-                for (candidate in listOfNotNull(owner.path, normalizedPath).distinct()) {
-                    if (candidate != owner.path && stateAtPath?.fileId != change.fileId) continue
-                    val candidateFile = fileFor(candidate)
-                    if (!candidateFile.exists() || !candidateFile.isFile) continue
-                    if (preserveDirty && isLocalDirty(owner, candidateFile)) {
-                        val hash = sha256HexStreaming(candidateFile)
-                        if (savedHashes.add(hash)) {
-                            conflictSnapshots.add(candidate to snapshotLocalFile(candidateFile))
-                        }
-                    }
-                    suppress(candidate)
-                    candidateFile.delete()
-                }
-                dao.upsertStateAndAdvanceCursor(
-                    owner.copy(
-                        // Purged snapshot: keep the locally known path
-                        // and encrypted fields; only revision/version
-                        // and the tombstone flag move.
-                        path = normalizedPath ?: owner.path,
-                        revision = change.revision,
-                        versionId = change.versionId,
-                        encryptedPath = change.encryptedPath ?: owner.encryptedPath,
-                        encryptedMeta = change.encryptedMeta ?: owner.encryptedMeta,
-                        ciphertextBytes = change.ciphertextBytes ?: owner.ciphertextBytes,
-                        isDeleted = true,
-                        baseContentEncrypted = null,
-                        localMtimeMs = 0,
-                        localSizeBytes = 0,
-                        updatedAt = nowMillis()
-                    ),
-                    change.cursor,
-                    nowMillis()
-                )
-                for ((candidate, snapshot) in conflictSnapshots) {
-                    try {
-                        saveConflictCopyFromFile(candidate, snapshot)
-                    } finally {
-                        snapshot.delete()
-                    }
-                }
-            }
-            return
-        }
-
-        val encryptedMeta = change.encryptedMeta
-        if (normalizedPath == null || encryptedMeta == null ||
-            change.chunks == null
-        ) {
-            // Purged upsert/restore snapshot: nothing downloadable
-            // remains for this version. A later change for the same
-            // file (its successor, or its delete) carries the current
-            // state; acknowledging this row lets the cursor advance
-            // without recording a poison skip.
-            onEvent(
-                "change_snapshot_purged:cursor=${change.cursor}" +
-                    ":fileId=${change.fileId}:op=${change.op}"
-            )
-            return
-        }
-        // A tracked path differing only by case would alias this file
-        // on a case-insensitive filesystem. The remote variant is
-        // preserved as a conflict copy below instead of being skipped
-        // as a poison change (which advanced the cursor and lost it).
-        val caseVariant = dao.caseVariantStates(vaultId, normalizedPath)
-            .firstOrNull { it.fileId != change.fileId && !it.isDeleted }
-        if (hasSymlinkAncestor(normalizedPath)) {
-            throw IllegalStateException("symlink_ancestor:$normalizedPath")
-        }
-        val target = fileFor(normalizedPath)
-
-        val meta = E2eeEngine.decryptMeta(pathKey, vaultId, change.fileId, encryptedMeta)
-        // Integrity gate before any network/disk work; failure here is a
-        // poison change (skipped by the pull loop, nothing recorded).
-        validateDownloadMeta(change, meta)
-        val downloaded = downloadToTempFile(change, meta)
-        var downloadedConsumed = false
-        try {
-            if (caseVariant != null) {
-                // Preserve the remote variant at a conflict path and
-                // rename-commit it there under its own fileId, so both
-                // files survive and the cursor can advance. The state
-                // is recorded at the conflict path with the whole-file
-                // hash blanked: that forces the upload below (and any
-                // later scan, if it fails) to actually commit the
-                // rename instead of taking the unchanged fast path.
-                val destination = uniqueConflictPath(normalizedPath)
-                val dirtySnapshot = if (forceFileId != change.fileId &&
-                    existingById != null && !existingById.isDeleted
-                ) {
-                    fileFor(existingById.path)
-                        .takeIf { it.isFile && isLocalDirty(existingById, it) }
-                        ?.let { snapshotLocalFile(it) }
-                } else {
-                    null
-                }
-                try {
-                    writeAtomicFromFile(
-                        destination, fileFor(destination), downloaded.file,
-                        moveSource = true
-                    )
-                    downloadedConsumed = true
-                    val preservedState = buildRemoteState(
-                        change, destination, meta, downloaded
-                    ).copy(wholePlainSha256 = "", localMtimeMs = 0L)
-                    dao.upsertStateAndAdvanceCursor(
-                        preservedState, change.cursor, nowMillis()
-                    )
-                    onEvent(
-                        "path_case_collision_preserved:$normalizedPath" +
-                            " vs ${caseVariant.path} -> $destination"
-                    )
-                    val oldPath = existingById?.path?.takeIf {
-                        it != destination &&
-                            it.lowercase() != caseVariant.path.lowercase()
-                    }
-                    if (oldPath != null) {
-                        val oldFile = fileFor(oldPath)
-                        if (oldFile.exists()) {
-                            suppress(oldPath)
-                            oldFile.delete()
-                        }
-                    }
-                    if (dirtySnapshot != null && existingById != null &&
-                        sha256HexStreaming(dirtySnapshot) != downloaded.wholeSha256
-                    ) {
-                        saveConflictCopyFromFile(existingById.path, dirtySnapshot)
-                    }
-                    try {
-                        handleLocalUpsertInternal(destination, forceReencrypt = false)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        // Content and state are already preserved
-                        // locally; the next scan retries the rename.
-                        onEvent("case_collision_rename_failed:$destination:${e.message}")
-                    }
-                } finally {
-                    dirtySnapshot?.delete()
-                }
-                return
-            }
-            // Remote rename: the tracked local file still lives at oldPath. A
-            // clean old file is simply removed once the new path is written
-            // (move semantics, watcher suppressed); only a dirty old file goes
-            // through conflict handling, reading its content from the old path.
-            val oldPath = existingById?.path?.takeIf { it != normalizedPath }
-            val trackedDirty = existingById != null && run {
-                when {
-                    oldPath != null -> isLocalDirty(existingById, fileFor(oldPath))
-                    existingById.isDeleted ->
-                        target.exists() && target.isFile && !isSuppressed(normalizedPath)
-                    !target.exists() || !target.isFile -> false
-                    isSuppressed(normalizedPath) -> false
-                    else -> isLocalDirty(existingById, target)
-                }
-            }
-            val otherTrackedAtPath = stateAtPath != null && stateAtPath.fileId != change.fileId
-            val untrackedCollision = existingById == null && stateAtPath == null &&
-                target.exists() && target.isFile
-
-            if (forceFileId != change.fileId && (trackedDirty || otherTrackedAtPath)) {
-                // Snapshot local content (streaming) before overwriting.
-                val localSnapshot: File? = when {
-                    trackedDirty && oldPath != null ->
-                        fileFor(oldPath).takeIf { it.exists() && it.isFile }
-                            ?.let { snapshotLocalFile(it) }
-                    target.exists() && target.isFile -> snapshotLocalFile(target)
-                    else -> null
-                }
-                // A different tracked file displaced at the destination (when
-                // the conflict content came from the old path) is preserved too.
-                val displacedSnapshot: File? = if (otherTrackedAtPath && trackedDirty &&
-                    oldPath != null && target.exists() && target.isFile
-                ) {
-                    snapshotLocalFile(target)
-                } else {
-                    null
-                }
-                try {
-                    writeAtomicFromFile(normalizedPath, target, downloaded.file, moveSource = true)
-                    downloadedConsumed = true
-                    val newState = buildRemoteState(change, normalizedPath, meta, downloaded)
-                    dao.upsertStateAndAdvanceCursor(newState, change.cursor, nowMillis())
-                    if (localSnapshot != null) {
-                        preserveLocalConflict(
-                            normalizedPath, change.fileId, localSnapshot, downloaded, existingById
-                        )
-                    }
-                    if (oldPath != null) {
-                        val oldFile = fileFor(oldPath)
-                        if (oldFile.exists()) {
-                            suppress(oldPath)
-                            oldFile.delete()
-                        }
-                    }
-                    if (displacedSnapshot != null &&
-                        sha256HexStreaming(displacedSnapshot) != downloaded.wholeSha256
-                    ) {
-                        saveConflictCopyFromFile(normalizedPath, displacedSnapshot)
-                    }
-                } finally {
-                    localSnapshot?.delete()
-                    displacedSnapshot?.delete()
-                }
-                return
-            }
-
-            var pendingConflictSnapshot: File? = null
-            if (untrackedCollision) {
-                if (sha256HexStreaming(target) != downloaded.wholeSha256) {
-                    pendingConflictSnapshot = snapshotLocalFile(target)
-                }
-            }
-            try {
-                // Write the decrypted remote file atomically and suppress watcher echo.
-                writeAtomicFromFile(normalizedPath, target, downloaded.file, moveSource = true)
-                downloadedConsumed = true
-                if (oldPath != null) {
-                    val oldFile = fileFor(oldPath)
-                    if (oldFile.exists()) {
-                        suppress(oldPath)
-                        oldFile.delete()
-                    }
-                }
-                val newState = buildRemoteState(change, normalizedPath, meta, downloaded)
-                dao.upsertStateAndAdvanceCursor(newState, change.cursor, nowMillis())
-                onEvent("downloaded:$normalizedPath")
-                if (pendingConflictSnapshot != null) {
-                    saveConflictCopyFromFile(normalizedPath, pendingConflictSnapshot)
-                }
-            } finally {
-                pendingConflictSnapshot?.delete()
-            }
-        } finally {
-            if (!downloadedConsumed) downloaded.file.delete()
-        }
-    }
-
-    private suspend fun preserveLocalConflict(
-        normalizedPath: String,
-        fileId: String,
-        localSnapshot: File,
-        downloaded: DownloadedContent,
-        existingById: LocalSyncState?
-    ) = conflictResolver.preserveLocalConflict(
-        normalizedPath = normalizedPath,
-        fileId = fileId,
-        localSnapshot = localSnapshot,
-        remoteSizeBytes = downloaded.sizeBytes,
-        remoteWholeSha256 = downloaded.wholeSha256,
-        existingById = existingById
-    )
-
-    private class DownloadedContent(
-        val file: File,
-        val sizeBytes: Long,
-        val wholeSha256: String,
-        val baseSnapshot: ByteArray?
-    )
-
-    private fun buildRemoteState(
-        change: ChangeItem,
-        normalizedPath: String,
-        meta: EncryptedMetaPlain,
-        downloaded: DownloadedContent
-    ): LocalSyncState {
-        val target = fileFor(normalizedPath)
-        val chunks = requireNotNull(change.chunks) { "purged snapshot for ${change.fileId}" }
-        val refs = chunks.mapIndexed { index, cipherHash ->
-            ChunkRef(cipherHash, meta.chunkPlainHashes[index])
-        }
-        return LocalSyncState(
-            fileId = change.fileId,
-            vaultId = vaultId,
-            path = normalizedPath,
-            revision = change.revision,
-            versionId = change.versionId,
-            encryptedPath = requireNotNull(change.encryptedPath),
-            encryptedMeta = requireNotNull(change.encryptedMeta),
-            ciphertextBytes = requireNotNull(change.ciphertextBytes),
-            localMtimeMs = if (target.exists()) target.lastModified() else meta.clientMtimeMs,
-            localSizeBytes = downloaded.sizeBytes,
-            wholePlainSha256 = downloaded.wholeSha256,
-            chunksJson = encodeChunks(refs),
-            isDeleted = false,
-            baseContentEncrypted = downloaded.baseSnapshot,
-            updatedAt = nowMillis()
-        )
-    }
-
-    /**
-     * Downloads and decrypts [change] into a temp file with bounded
-     * parallelism (positional writes, so chunks can complete out of
-     * order). Every chunk is verified: wire length, ciphertext hash,
-     * plaintext length (full CHUNK_SIZE except the last chunk), and the
-     * mandatory plaintext hash from the authenticated meta. The total
-     * length must equal meta.plainSizeBytes. Any mismatch deletes the
-     * temp file and throws; nothing reaches the target path.
-     */
-    private suspend fun downloadToTempFile(
-        change: ChangeItem,
-        meta: EncryptedMetaPlain
-    ): DownloadedContent {
-        tmpDir.mkdirs()
-        val temp = File(tmpDir, "dl-${newFileId()}")
-        try {
-            RandomAccessFile(temp, "rw").use { raf ->
-                raf.setLength(meta.plainSizeBytes)
-                val channel = raf.channel
-                coroutineScope {
-                    val chunks = requireNotNull(change.chunks) {
-                        "purged snapshot for ${change.fileId}"
-                    }
-                    chunks.mapIndexed { index, hash ->
-                        async {
-                            downloadSemaphore.withPermit {
-                                val expectedPlainSize =
-                                    expectedChunkPlainSize(meta.plainSizeBytes, index)
-                                val wire = api.downloadBlob(vaultId, hash)
-                                if (wire.size != expectedPlainSize + CHUNK_WIRE_OVERHEAD_BYTES) {
-                                    throw IllegalStateException(
-                                        "blob wire length ${wire.size} != expected " +
-                                            "${expectedPlainSize + CHUNK_WIRE_OVERHEAD_BYTES} " +
-                                            "at index $index for ${change.fileId}"
-                                    )
-                                }
-                                if (sha256Hex(wire) != hash) {
-                                    throw IllegalStateException("blob hash mismatch for $hash")
-                                }
-                                val plain = E2eeEngine.decryptChunk(
-                                    contentKey, vaultId, change.fileId, index, wire
-                                )
-                                if (plain.size != expectedPlainSize) {
-                                    throw IllegalStateException(
-                                        "chunk plaintext length ${plain.size} != expected " +
-                                            "$expectedPlainSize at index $index for ${change.fileId}"
-                                    )
-                                }
-                                if (sha256Hex(plain) != meta.chunkPlainHashes[index]) {
-                                    throw IllegalStateException(
-                                        "chunk plaintext hash mismatch at index $index for ${change.fileId}"
-                                    )
-                                }
-                                val buffer = ByteBuffer.wrap(plain)
-                                var position = index.toLong() * E2eeEngine.CHUNK_SIZE
-                                while (buffer.hasRemaining()) {
-                                    position += channel.write(buffer, position)
-                                }
-                            }
-                        }
-                    }.awaitAll()
-                }
-                raf.channel.force(true)
-            }
-            if (temp.length() != meta.plainSizeBytes) {
-                throw IllegalStateException(
-                    "downloaded length ${temp.length()} != plainSizeBytes ${meta.plainSizeBytes} " +
-                        "for ${change.fileId}"
-                )
-            }
-            val wholeSha256 = sha256HexStreaming(temp)
-            val baseSnapshot = if (meta.plainSizeBytes <= BASE_SNAPSHOT_MAX_BYTES) {
-                val bytes = temp.readBytes()
-                if (ThreeWayMerge.isProbablyText(bytes)) {
-                    E2eeEngine.encryptBaseSnapshot(contentKey, vaultId, change.fileId, bytes)
-                } else {
-                    null
-                }
-            } else {
-                null
-            }
-            return DownloadedContent(temp, meta.plainSizeBytes, wholeSha256, baseSnapshot)
-        } catch (e: Exception) {
-            temp.delete()
-            throw e
-        }
-    }
+    private suspend fun applyRemoteChange(change: ChangeItem, forceFileId: String?) =
+        remoteChangeApplier.applyRemoteChange(change, forceFileId)
 
     // -----------------------------------------------------------------------
     // Filesystem helpers

@@ -1,6 +1,5 @@
 package com.rsync.shared.app
 
-import com.rsync.shared.crypto.Base64Url
 import com.rsync.shared.crypto.E2eeEngine
 import com.rsync.shared.crypto.KeyEnvelopeDto
 import com.rsync.shared.crypto.RecoveryKey
@@ -44,7 +43,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
-import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -105,6 +103,14 @@ class RsyncAppController(
         syncBridgeNow = { vaultId -> safBridges.syncNow(vaultId) },
         refreshVaults = { client -> refreshVaultsInternal(client) },
         log = ::log
+    )
+
+    private val vaultKeyStore = VaultKeyStore(secure = secure)
+
+    private val serverConfig = ServerConfigCoordinator(
+        isClosed = { closed.get() },
+        getState = { _state.value },
+        update = ::update
     )
 
     // Token persistence is serialized on a dedicated single-thread dispatcher:
@@ -189,16 +195,6 @@ class RsyncAppController(
             )
         }
     }
-
-    // Public-config fetch coalescing: one in-flight fetch per address,
-    // stale results for an address the user has since edited away are
-    // dropped by comparing against the address captured at fetch start.
-    private val configFetchMutex = kotlinx.coroutines.sync.Mutex()
-    @Volatile
-    private var configFetchedFor: String? = null
-    /** When [configFetchedFor]'s config was fetched; TTL-gated reuse. */
-    @Volatile
-    private var configFetchedAtMs: Long = 0L
 
     // Coalesced file-list refreshes per vault (see scheduleFileListRefresh).
     private val fileRefreshJobs = ConcurrentHashMap<String, Job>()
@@ -438,18 +434,15 @@ class RsyncAppController(
                 update { s ->
                     s.copy(vaults = s.vaults.filterNot { it.id in s.deletedVaultIds })
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
             }
         }
     }
 
-    private fun accountScopeFor(email: String, origin: String): String? {
-        val normalized = email.trim().lowercase()
-        if (normalized.isEmpty() || origin.isBlank()) return null
-        val digest = MessageDigest.getInstance("SHA-256")
-            .digest((origin + "\n" + normalized).encodeToByteArray())
-        return Base64Url.encode(digest).take(22)
-    }
+    private fun accountScopeFor(email: String, origin: String): String? =
+        vaultKeyStore.accountScopeFor(email, origin)
 
     private fun currentAccountScope(): String? {
         accountScope?.let { return it }
@@ -763,45 +756,21 @@ class RsyncAppController(
         }
     }
 
-    private suspend fun loadUnlockedVaultIds(scope: String? = currentAccountScope()): Set<String> {
-        if (scope == null) return emptySet()
-        val raw = secure.get("vault_ids:$scope") ?: return emptySet()
-        return raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
-    }
+    private suspend fun loadUnlockedVaultIds(scope: String? = currentAccountScope()): Set<String> =
+        vaultKeyStore.loadUnlockedVaultIds(scope)
 
     private suspend fun saveUnlockedVaultIds(ids: Set<String>) {
-        val scope = currentAccountScope()
-        if (scope != null) secure.put("vault_ids:$scope", ids.joinToString(","))
+        vaultKeyStore.saveUnlockedVaultIds(currentAccountScope(), ids)
         update { it.copy(unlockedVaultIds = ids) }
     }
 
-    /**
-     * Moves pre-account-scoping keys (vault_ids / vault_key_<id>) under
-     * [scope]. Only called when a stored session for that account exists,
-     * i.e. this is the same account restarting after an upgrade.
-     */
-    private suspend fun migrateLegacyVaultKeys(scope: String) {
-        if (secure.get("vault_ids:$scope") != null) return
-        val legacyRaw = secure.get("vault_ids") ?: return
-        val ids = legacyRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }
-        for (id in ids) {
-            secure.get("vault_key_$id")?.let { secure.put("vault_key:$scope:$id", it) }
-            secure.remove("vault_key_$id")
-        }
-        secure.put("vault_ids:$scope", ids.joinToString(","))
-        secure.remove("vault_ids")
-    }
+    private suspend fun migrateLegacyVaultKeys(scope: String) =
+        vaultKeyStore.migrateLegacyVaultKeys(scope)
 
-    /** Deletes stored vault keys + unlocked list for [scope] (and any legacy copies). */
     private suspend fun clearStoredVaultKeys(scope: String?, knownVaultIds: Collection<String>) {
-        val ids = (knownVaultIds + _state.value.vaults.map { it.id } +
-            _state.value.openVaults.map { it.id }).toSet()
-        for (id in ids) {
-            if (scope != null) secure.remove("vault_key:$scope:$id")
-            secure.remove("vault_key_$id")
-        }
-        if (scope != null) secure.remove("vault_ids:$scope")
-        secure.remove("vault_ids")
+        val ids = knownVaultIds + _state.value.vaults.map { it.id } +
+            _state.value.openVaults.map { it.id }
+        vaultKeyStore.clearStoredVaultKeys(scope, ids)
     }
 
     private suspend fun persistTokens(t: StoredTokens) {
@@ -812,170 +781,15 @@ class RsyncAppController(
         if (t.origin != null) secure.put("token_origin", t.origin) else secure.remove("token_origin")
     }
 
-    override fun setBaseUrl(url: String) {
-        // Keep the raw text while typing (normalizing here would eat the
-        // slashes of "https://"); it is validated on login/register and
-        // inline in the auth UI. A config fetched for a different
-        // normalized address no longer describes this form: mark it
-        // unknown so a stale site key is never rendered for a new server
-        // (the UI refetches once typing settles).
-        update { state ->
-            val normalized = try {
-                validateServerBaseUrl(url).normalizedUrl
-            } catch (_: ServerUrlException) {
-                null
-            }
-            if (normalized != null && normalized == state.serverConfigBaseUrl) {
-                state.copy(baseUrl = url)
-            } else {
-                state.copy(
-                    baseUrl = url,
-                    serverConfigStatus = ServerConfigStatus.UNKNOWN,
-                    turnstileSiteKey = null,
-                    emailVerificationEnabled = false,
-                    registrationEnabled = true
-                )
-            }
-        }
-    }
+    override fun setBaseUrl(url: String) = serverConfig.setBaseUrl(url)
 
-    override suspend fun refreshServerConfig() {
-        if (closed.get()) return
-        val validated = try {
-            validateServerBaseUrl(_state.value.baseUrl)
-        } catch (_: ServerUrlException) {
-            return // Inline URL error in the UI carries this; nothing to fetch.
-        }
-        val target = validated.normalizedUrl
-        // Config is cached per address only within the TTL: the
-        // protocol says not to cache it long-term (deployer may rotate
-        // the site key / toggle email verification), and login/register
-        // failures invalidate it immediately. An address change always
-        // refetches (setBaseUrl resets the status).
-        fun cacheFresh(): Boolean =
-            _state.value.serverConfigStatus == ServerConfigStatus.LOADED &&
-                isServerConfigFresh(
-                    configFetchedFor, configFetchedAtMs, target,
-                    System.currentTimeMillis()
-                )
-        if (cacheFresh()) return
-        configFetchMutex.lock()
-        try {
-            if (cacheFresh()) return
-            val hadLoadedForTarget =
-                _state.value.serverConfigStatus == ServerConfigStatus.LOADED &&
-                    _state.value.serverConfigBaseUrl == target
-            if (!hadLoadedForTarget) {
-                update {
-                    it.copy(
-                        serverConfigStatus = ServerConfigStatus.LOADING,
-                        serverConfigBaseUrl = target
-                    )
-                }
-            }
-            // Throwaway client: fetching public config must not disturb
-            // the session client or clear tokens while the user is only
-            // exploring an address. fetchServerConfig sends no auth.
-            val probe = ApiClient(target)
-            try {
-                val config = withContext(Dispatchers.IO) { probe.fetchServerConfig() }
-                configFetchedFor = target
-                configFetchedAtMs = System.currentTimeMillis()
-                update { state ->
-                    // Drop the result if the form moved to another server
-                    // while the fetch was in flight.
-                    val current = try {
-                        validateServerBaseUrl(state.baseUrl).normalizedUrl
-                    } catch (_: ServerUrlException) {
-                        null
-                    }
-                    if (current != target) {
-                        state
-                    } else {
-                        // A present-but-malformed site key must not be
-                        // read as "Turnstile off": degrade to manual.
-                        if (config.turnstileSiteKey != null &&
-                            !isValidTurnstileSiteKey(config.turnstileSiteKey)
-                        ) {
-                            state.copy(
-                                serverConfigStatus = ServerConfigStatus.FAILED,
-                                serverConfigBaseUrl = target,
-                                turnstileSiteKey = null,
-                                emailVerificationEnabled = config.emailVerificationEnabled,
-                                registrationEnabled = config.registrationEnabled
-                            )
-                        } else {
-                            state.copy(
-                                serverConfigStatus = ServerConfigStatus.LOADED,
-                                serverConfigBaseUrl = target,
-                                turnstileSiteKey = config.turnstileSiteKey,
-                                emailVerificationEnabled = config.emailVerificationEnabled,
-                                registrationEnabled = config.registrationEnabled
-                            )
-                        }
-                    }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                // Offline or an older server without /config: degrade to
-                // the manual-token flow instead of guessing Turnstile is
-                // off. Not cached, so a later retry can succeed. When a
-                // TTL refresh of an already-loaded config fails, keep
-                // the previous config (still marked stale, so the next
-                // attempt retries) instead of dropping the widget.
-                if (!hadLoadedForTarget) {
-                    update { state ->
-                        if (state.serverConfigBaseUrl == target) {
-                            state.copy(
-                                serverConfigStatus = ServerConfigStatus.FAILED,
-                                turnstileSiteKey = null,
-                                emailVerificationEnabled = false,
-                                registrationEnabled = true
-                            )
-                        } else {
-                            state
-                        }
-                    }
-                }
-            } finally {
-                probe.close()
-            }
-        } finally {
-            configFetchMutex.unlock()
-        }
-    }
+    override suspend fun refreshServerConfig() = serverConfig.refreshServerConfig()
 
-    /**
-     * Token for a login/register submit: the widget/manual token when one
-     * was obtained, the placeholder when the server reported no site
-     * key, otherwise one config fetch attempt and then a hard error —
-     * never an empty token (the server rejects those unconditionally).
-     */
-    /**
-     * A failed login/register invalidates the cached server config and
-     * refetches it: the failure may be a rotated Turnstile site key or
-     * a toggled email-verification flag, and the next submit must not
-     * reuse the stale config. Best-effort — the original auth error is
-     * what the user sees.
-     */
-    private suspend fun invalidateServerConfigAfterAuthFailure() {
-        configFetchedAtMs = 0L
-        try {
-            refreshServerConfig()
-        } catch (_: Exception) {
-        }
-    }
+    private suspend fun invalidateServerConfigAfterAuthFailure() =
+        serverConfig.invalidateAfterAuthFailure()
 
-    private suspend fun resolveSubmitTurnstileToken(entered: String): String {
-        resolveTurnstileToken(
-            entered, _state.value.serverConfigStatus, _state.value.turnstileSiteKey
-        )?.let { return it }
-        refreshServerConfig()
-        return resolveTurnstileToken(
-            entered, _state.value.serverConfigStatus, _state.value.turnstileSiteKey
-        ) ?: throw AppErrorException("err_turnstile_required")
-    }
+    private suspend fun resolveSubmitTurnstileToken(entered: String): String =
+        serverConfig.resolveSubmitTurnstileToken(entered)
 
     /**
      * Returns a client for the address currently in state, validating it
@@ -1346,21 +1160,12 @@ class RsyncAppController(
 
     private suspend fun storeVaultKey(vaultId: String, key: ByteArray) {
         if (_state.value.requirePassphraseOnStart) return
-        val scope = currentAccountScope()
-            ?: throw AppErrorException("err_not_logged_in")
-        secure.put("vault_key:$scope:$vaultId", Base64Url.encode(key))
-        saveUnlockedVaultIds(loadUnlockedVaultIds() + vaultId)
+        val updated = vaultKeyStore.storeVaultKey(currentAccountScope(), vaultId, key)
+        update { it.copy(unlockedVaultIds = updated) }
     }
 
-    private suspend fun loadVaultKey(vaultId: String): ByteArray? {
-        val scope = currentAccountScope() ?: return null
-        val stored = secure.get("vault_key:$scope:$vaultId") ?: return null
-        return try {
-            Base64Url.decode(stored)
-        } catch (_: Exception) {
-            null
-        }
-    }
+    private suspend fun loadVaultKey(vaultId: String): ByteArray? =
+        vaultKeyStore.loadVaultKey(currentAccountScope(), vaultId)
 
     /**
      * Opens [vault] on [rootOverride] (changeFolder) or its saved/default

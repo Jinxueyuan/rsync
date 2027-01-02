@@ -3,6 +3,7 @@ package com.rsync.shared.sync
 import com.rsync.shared.crypto.E2eeEngine
 import com.rsync.shared.db.LocalSyncState
 import com.rsync.shared.db.SyncDao
+import kotlinx.coroutines.CancellationException
 import java.io.File
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
@@ -31,6 +32,8 @@ internal class SyncConflictResolver(
         writeAtomic(conflictPath, fileFor(conflictPath), content)
         try {
             upsertLocal(conflictPath, false)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             // The copy stays on disk; the next scan/watcher pass uploads it.
             onEvent("conflict_upload_failed:$conflictPath:${e.message}")
@@ -47,6 +50,8 @@ internal class SyncConflictResolver(
         SyncFileIo.copyFileStreaming(source, dest)
         try {
             upsertLocal(conflictPath, false)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             onEvent("conflict_upload_failed:$conflictPath:${e.message}")
         }
