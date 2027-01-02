@@ -1,20 +1,25 @@
 package com.rsync.shared
 
 import com.rsync.shared.crypto.E2eeEngine
+import com.rsync.shared.crypto.RecoveryKey
 import com.rsync.shared.db.openSyncDatabase
 import com.rsync.shared.network.ApiClient
-import com.rsync.shared.protocol.CommitMutation
-import com.rsync.shared.protocol.CommitRequest
+import com.rsync.shared.network.ApiException
 import com.rsync.shared.protocol.CreateVaultRequest
+import com.rsync.shared.protocol.PurgeRequest
 import com.rsync.shared.protocol.newDeviceId
 import com.rsync.shared.sync.SyncEngine
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import org.junit.Assume.assumeTrue
 import java.io.File
 import java.nio.file.Files
-import org.junit.Assume.assumeTrue
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 /**
@@ -131,6 +136,125 @@ class SyncIntegrationTest {
                 clientA.dashboard()
             } catch (_: Exception) {
             }
+        }
+    }
+
+    @Test
+    fun stepUpAndRecoveryClearGuardEndToEnd() = runBlocking<Unit> {
+        val base = serverUrl()?.takeIf { it.isNotBlank() }
+        assumeTrue("RSYNC_TEST_SERVER is not set; skipping live integration test", base != null)
+        E2eeEngine.ensureInitialized()
+
+        val email = "client-stepup-${System.currentTimeMillis()}-${(1000..9999).random()}@example.com"
+        val password = "LoginPassword123!"
+        val passphrase = "correct horse battery staple"
+        val client = ApiClient(base!!)
+        val vaultKey = E2eeEngine.generateVaultKey()
+        val recovery = RecoveryKey.generate()
+        try {
+            val deviceId = newDeviceId()
+            client.register(email, password, "dev-bypass", deviceId, "StepUp Test Device", "windows")
+            val auth = client.login(email, password, "dev-bypass", deviceId, "StepUp Test Device", "windows")
+            val userId = auth.user.id
+
+            val v1 = E2eeEngine.createKeyEnvelope(
+                passphrase = passphrase,
+                vaultKey = vaultKey,
+                recoveryRawKey = recovery.rawKey
+            )
+            val vault = client.createVault(CreateVaultRequest("StepUp IT Vault", keyEnvelope = v1))
+            val v2WithRecovery = E2eeEngine.buildKeyEnvelope(
+                passphrase = passphrase,
+                vaultKey = vaultKey,
+                keyVersion = 2,
+                vaultId = vault.id,
+                userId = userId,
+                recoveryRawKey = recovery.rawKey
+            )
+            val v2WithoutRecovery = E2eeEngine.buildKeyEnvelope(
+                passphrase = passphrase,
+                vaultKey = vaultKey,
+                keyVersion = 2,
+                vaultId = vault.id,
+                userId = userId,
+                recoveryRawKey = null
+            )
+
+            // Refresh clears step_up_at on the server.
+            client.forceRefresh()
+            assertFalse(client.hasActiveStepUp())
+
+            // All three sensitive endpoints must reject with 403 step_up_required.
+            assertEquals(
+                "step_up_required",
+                assertFailsWith<ApiException> {
+                    client.purge(vault.id, PurgeRequest(mode = "all_history", dryRun = true))
+                }.code
+            )
+            assertEquals(
+                "step_up_required",
+                assertFailsWith<ApiException> {
+                    client.putKeyEnvelope(vault.id, expectedKeyVersion = 1, envelope = v2WithRecovery)
+                }.code
+            )
+            assertEquals(
+                "step_up_required",
+                assertFailsWith<ApiException> {
+                    client.deleteVault(vault.id)
+                }.code
+            )
+
+            // Wrong password surfaces invalid_password without revoking the session.
+            val badPw = assertFailsWith<ApiException> { client.stepUp("WrongPassword!999") }
+            assertEquals(401, badPw.status)
+            assertEquals("invalid_password", badPw.code)
+            assertTrue(client.dashboard().vaults.any { it.id == vault.id })
+
+            // Valid password mints a fresh step-up access token.
+            val stepUp = client.stepUp(password)
+            assertNotNull(stepUp.accessToken)
+            assertTrue(stepUp.stepUpExpiresIn > 0)
+            assertTrue(client.hasActiveStepUp())
+
+            // Dropping an existing recovery envelope without allow_clear_recovery=true is rejected.
+            val dropErr = assertFailsWith<ApiException> {
+                client.putKeyEnvelope(vault.id, expectedKeyVersion = 1, envelope = v2WithoutRecovery)
+            }
+            assertEquals(400, dropErr.status)
+
+            // Rotating while preserving recovery succeeds.
+            val rotatedV2 = client.putKeyEnvelope(
+                vault.id, expectedKeyVersion = 1, envelope = v2WithRecovery
+            )
+            assertEquals(2, rotatedV2.keyEnvelope.keyVersion)
+            assertTrue(rotatedV2.keyEnvelope.hasRecoveryEnvelope)
+
+            // Explicitly opting in with allowClearRecovery = true clears recovery cleanly.
+            val v3WithoutRecovery = E2eeEngine.buildKeyEnvelope(
+                passphrase = passphrase,
+                vaultKey = vaultKey,
+                keyVersion = 3,
+                vaultId = vault.id,
+                userId = userId,
+                recoveryRawKey = null
+            )
+            val rotatedV3 = client.putKeyEnvelope(
+                vault.id,
+                expectedKeyVersion = 2,
+                envelope = v3WithoutRecovery,
+                allowClearRecovery = true
+            )
+            assertEquals(3, rotatedV3.keyEnvelope.keyVersion)
+            assertFalse(rotatedV3.keyEnvelope.hasRecoveryEnvelope)
+
+            // Purge dry-run and vault deletion now succeed with the stepped-up token.
+            val purgeResp = client.purge(vault.id, PurgeRequest(mode = "all_history", dryRun = true))
+            assertTrue(purgeResp.deletedVersions >= 0)
+            client.deleteVault(vault.id)
+        } finally {
+            vaultKey.fill(0)
+            recovery.rawKey.fill(0)
+            client.close()
         }
     }
 }
