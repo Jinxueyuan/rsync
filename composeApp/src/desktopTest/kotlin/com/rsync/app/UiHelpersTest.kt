@@ -2,7 +2,10 @@ package com.rsync.app
 
 import com.rsync.app.ui.components.Tone
 import com.rsync.app.ui.components.formatBytes
+import com.rsync.app.ui.screens.auth.canSubmitAuth
+import com.rsync.app.ui.screens.auth.nextThemeMode
 import com.rsync.app.ui.screens.auth.turnstileReady
+import com.rsync.app.ui.theme.ThemeMode
 import com.rsync.app.ui.screens.sync.FileSortOrder
 import com.rsync.app.ui.screens.sync.FileStatusFilter
 import com.rsync.app.ui.screens.sync.filterAndSortSyncFiles
@@ -160,5 +163,20 @@ class UiHelpersTest {
         val withSiteKey = AppState(serverConfigStatus = ServerConfigStatus.LOADED, turnstileSiteKey = "site-key")
         assertFalse(turnstileReady(withSiteKey, null, ""))
         assertTrue(turnstileReady(withSiteKey, "tok", ""))
+    }
+
+    @Test
+    fun canSubmitAuthGuardsBusyInvalidUrlAndTurnstile() {
+        assertTrue(canSubmitAuth(busy = false, hasUrlError = false, turnstileReady = true))
+        assertFalse(canSubmitAuth(busy = true, hasUrlError = false, turnstileReady = true))
+        assertFalse(canSubmitAuth(busy = false, hasUrlError = true, turnstileReady = true))
+        assertFalse(canSubmitAuth(busy = false, hasUrlError = false, turnstileReady = false))
+    }
+
+    @Test
+    fun nextThemeModeCyclesSystemLightDark() {
+        assertEquals(ThemeMode.LIGHT, nextThemeMode(ThemeMode.SYSTEM))
+        assertEquals(ThemeMode.DARK, nextThemeMode(ThemeMode.LIGHT))
+        assertEquals(ThemeMode.SYSTEM, nextThemeMode(ThemeMode.DARK))
     }
 }
