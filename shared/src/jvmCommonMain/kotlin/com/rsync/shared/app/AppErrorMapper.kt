@@ -13,6 +13,7 @@ internal object AppErrorMapper {
     /** Maps an API failure to a localization key by status/code family. */
     fun apiErrorKey(e: ApiException): String = when {
         e.code == "step_up_required" -> "err_step_up_required"
+        e.code == "invalid_password" -> "err_step_up_invalid_password"
         e.code == "vault_deleted" -> "err_vault_deleted"
         e.code == "quota_exceeded" || e.status == 413 -> "err_quota_exceeded"
         e.code == "session_revoked" -> "err_session_expired"

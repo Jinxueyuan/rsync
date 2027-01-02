@@ -99,18 +99,23 @@ class ApiClient(
      * preferable to persisting a new field through every token store.
      */
     @Volatile
-    private var accessExpiresAtMillis: Long? = null
+    internal var accessExpiresAtMillis: Long? = null
 
     /**
      * When the current access token was issued (epoch millis, local
-     * clock at login/register/refresh), for step-up age checks:
-     * `history/purge` and `DELETE /vaults/{id}` require token age
-     * <= 600s (protocol §1.4).
-     * In-memory only; unknown (null) after a restart, in which case
-     * step-up operations refresh first instead of guessing.
+     * clock at login/register/refresh/step-up). In-memory only.
      */
     @Volatile
     private var accessIssuedAtMillis: Long? = null
+
+    /**
+     * When the current step-up verification window expires (epoch millis,
+     * local clock), learned from login/register or `POST /auth/step-up`.
+     * Cleared on `/auth/refresh` (the server strips `step_up_at` on refresh)
+     * and unknown (null) after a restart.
+     */
+    @Volatile
+    private var stepUpExpiresAtMillis: Long? = null
 
     internal fun noteAccessExpiry(expiresInSeconds: Long) {
         // Clamp untrusted server values: a bogus huge lifetime must not
@@ -122,9 +127,20 @@ class ApiClient(
         accessExpiresAtMillis = now + clamped * 1000
     }
 
+    internal fun noteStepUpExpiry(expiresInSeconds: Long) {
+        val clamped = expiresInSeconds.coerceIn(0, MAX_ACCESS_LIFETIME_SECONDS)
+        stepUpExpiresAtMillis = clock() + clamped * 1000
+    }
+
+    /** True when the current access token is known to carry an unexpired step-up window. */
+    fun hasActiveStepUp(): Boolean {
+        val exp = stepUpExpiresAtMillis ?: return false
+        return clock() < exp
+    }
+
     /**
      * Age of the current access token in millis, or null when unknown
-     * (restored tokens). Exposed for step-up gating and tests.
+     * (restored tokens). Exposed for diagnostics and tests.
      */
     fun accessTokenAgeMillis(): Long? =
         accessIssuedAtMillis?.let { (clock() - it).coerceAtLeast(0) }
@@ -147,12 +163,14 @@ class ApiClient(
         // Expiry of restored tokens is unknown; rely on the 401 path.
         accessExpiresAtMillis = null
         accessIssuedAtMillis = null
+        stepUpExpiresAtMillis = null
     }
 
     fun clearTokens() {
         tokens = StoredTokens(null, null, null)
         accessExpiresAtMillis = null
         accessIssuedAtMillis = null
+        stepUpExpiresAtMillis = null
         onTokensChanged?.invoke(tokens)
     }
 
@@ -245,7 +263,7 @@ class ApiClient(
      * Callbacks fire outside any lock and must not call back into this
      * client synchronously (the controller hops to its own scope).
      */
-    private fun noteTerminalError(path: String, err: ApiException): ApiException {
+    internal fun noteTerminalError(path: String, err: ApiException): ApiException {
         when {
             err.isSessionRevoked -> {
                 clearTokens()
@@ -286,10 +304,11 @@ class ApiClient(
      * succeeds, then surface the 401 instead of silently replaying a
      * mutation.
      *
-     * Step-up (403 `step_up_required`, token age > 600s on
-     * `history/purge` and `DELETE /vaults/{id}`): refresh once and
-     * retry once, per protocol; a second `step_up_required` surfaces
-     * unchanged for the caller to guide re-login.
+     * Step-up (`403 step_up_required` on `history/purge`,
+     * `DELETE /vaults/{id}`, and `PUT /vaults/{id}/key-envelope`):
+     * never auto-refreshes (on the server, `/auth/refresh` clears
+     * `step_up_at`); surfaces directly so the caller prompts for
+     * password verification via [stepUp].
      * Terminal errors (`session_revoked`, `vault_deleted`) clear/notify
      * via [noteTerminalError] on every path.
      */
@@ -323,23 +342,13 @@ class ApiClient(
                 throw noteTerminalError(path, err)
             }
         }
-        if (resp.status.value == 403) {
-            // Peek at the error without consuming a success body: only
-            // step_up_required is recoverable here. The server rejects
-            // it in the auth layer before the handler runs (token age
-            // > 600s on history/purge / DELETE vault), and the protocol prescribes
-            // "refresh, then retry" — so replaying even a POST is safe
-            // and required. Exactly one refresh+retry; a second
-            // step_up_required surfaces to the caller for re-login
-            // guidance instead of looping.
+        if (!resp.status.isSuccess()) {
             val err = resp.toError()
-            if (err.code != "step_up_required") throw noteTerminalError(path, err)
-            refreshAccessToken(tokens.accessToken)
-            resp = send(method, path, body, contentType, tokens.accessToken, rawBytes, blobTransfer = blobTransfer)
-            if (!resp.status.isSuccess()) throw noteTerminalError(path, resp.toError())
-            return resp
+            if (err.code == "step_up_required") {
+                stepUpExpiresAtMillis = null
+            }
+            throw noteTerminalError(path, err)
         }
-        if (!resp.status.isSuccess()) throw noteTerminalError(path, resp.toError())
         return resp
     }
 
@@ -349,7 +358,7 @@ class ApiClient(
      * valid (skew window / clock drift), so fall through and let the
      * reactive 401 path retry the refresh if the server disagrees.
      */
-    private suspend fun refreshIfExpiringSoon() {
+    internal suspend fun refreshIfExpiringSoon() {
         val expiresAt = accessExpiresAtMillis ?: return
         if (tokens.accessToken == null || tokens.refreshToken == null) return
         if (clock() < expiresAt - REFRESH_SKEW_MILLIS) return
@@ -359,38 +368,6 @@ class ApiClient(
             throw e
         } catch (_: Exception) {
             // Reactive 401 handling in authorize() is the backstop.
-        }
-    }
-
-    /**
-     * Pre-refresh ahead of a step-up operation (`history/purge`,
-     * `DELETE /vaults/{id}`; server requires token age <= 600s,
-     * protocol §1.4). When the token age is unknown (restored session)
-     * or at/past [STEP_UP_REFRESH_AGE_MILLIS] and a refresh token is
-     * available, refresh *before* sending so the common case never eats
-     * the 403; [authorize] still refreshes+retries once if the server
-     * disagrees (clock skew), and a `step_up_required` that survives
-     * that surfaces unchanged for re-login guidance.
-     *
-     * A non-terminal refresh failure (5xx, transport error, ...) does
-     * not abort the operation: the current token may still be inside
-     * the window, so fall through and let the attempt decide. Only a
-     * dead session (`session_revoked` / 401 from refresh) is terminal
-     * and rethrown immediately.
-     */
-    internal suspend fun refreshForStepUp() {
-        val age = accessTokenAgeMillis()
-        if (tokens.refreshToken == null) return
-        if (age != null && age < STEP_UP_REFRESH_AGE_MILLIS) return
-        try {
-            refreshAccessToken(tokens.accessToken)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: ApiException) {
-            if (e.isSessionRevoked || e.status == 401) throw e
-            // Transient: fall through to the operation itself.
-        } catch (_: IOException) {
-            // Transient transport failure: same fall-through.
         }
     }
 
@@ -419,7 +396,7 @@ class ApiClient(
      * or expiring; if the stored token has already changed, another
      * coroutine refreshed and this call is a no-op.
      */
-    private suspend fun refreshAccessToken(failedToken: String?) {
+    internal suspend fun refreshAccessToken(failedToken: String?) {
         refreshMutex.withLock {
             if (tokens.accessToken != null && tokens.accessToken != failedToken) return
             doRefreshLocked()
@@ -481,6 +458,8 @@ class ApiClient(
             )
         )
         noteAccessExpiry(refreshed.accessExpiresIn)
+        // Server clears `step_up_at` on `/auth/refresh`.
+        stepUpExpiresAtMillis = null
         return refreshed
     }
 
@@ -512,6 +491,8 @@ class ApiClient(
 
     suspend fun forgotPassword(email: String, turnstileToken: String) = forgotPasswordImpl(email, turnstileToken)
 
+    suspend fun stepUp(password: String): StepUpResponse = stepUpImpl(password)
+
     suspend fun logout() = logoutImpl()
 
     suspend fun listSessions(): List<SessionDto> = listSessionsImpl()
@@ -531,8 +512,9 @@ class ApiClient(
     suspend fun putKeyEnvelope(
         vaultId: String,
         expectedKeyVersion: Int,
-        envelope: KeyEnvelopeDto
-    ): KeyEnvelopeResponse = putKeyEnvelopeImpl(vaultId, expectedKeyVersion, envelope)
+        envelope: KeyEnvelopeDto,
+        allowClearRecovery: Boolean = false
+    ): KeyEnvelopeResponse = putKeyEnvelopeImpl(vaultId, expectedKeyVersion, envelope, allowClearRecovery)
 
     suspend fun patchVault(vaultId: String, request: PatchVaultRequest): VaultDto = patchVaultImpl(vaultId, request)
 
@@ -590,14 +572,8 @@ class ApiClient(
         /** Refresh this long before the access token actually expires. */
         const val REFRESH_SKEW_MILLIS = 60_000L
 
-        /** Server step-up window (`history/purge`, vault delete): token age <= 600s. */
+        /** Server step-up window (`history/purge`, vault delete, key-envelope rotation): 600s. */
         const val STEP_UP_MAX_TOKEN_AGE_MILLIS = 600_000L
-
-        /**
-         * Refresh ahead of a step-up operation once the token is this
-         * old, leaving margin for clock skew and the request itself.
-         */
-        const val STEP_UP_REFRESH_AGE_MILLIS = STEP_UP_MAX_TOKEN_AGE_MILLIS - 60_000L
 
         /** Upper bound accepted for a server-claimed access-token lifetime. */
         const val MAX_ACCESS_LIFETIME_SECONDS = 24 * 60 * 60L

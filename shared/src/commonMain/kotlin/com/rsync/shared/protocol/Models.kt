@@ -111,6 +111,30 @@ data class RefreshResponse(
             "refreshToken=${if (refreshToken == null) "null" else "***"})"
 }
 
+/**
+ * `POST /auth/step-up` body. Verifies the current account's login password
+ * to mint a fresh access token carrying an active `step_up_at` claim for
+ * sensitive operations (`history/purge`, `DELETE /vaults/:id`,
+ * `PUT /vaults/:id/key-envelope`).
+ */
+@Serializable
+data class StepUpRequest(
+    val password: String
+) {
+    override fun toString(): String = "StepUpRequest(password=***)"
+}
+
+@Serializable
+data class StepUpResponse(
+    val accessToken: String? = null,
+    val accessExpiresIn: Long = 900,
+    val stepUpExpiresIn: Long = 600
+) {
+    override fun toString(): String =
+        "StepUpResponse(accessToken=${if (accessToken == null) "null" else "***"}, " +
+            "accessExpiresIn=$accessExpiresIn, stepUpExpiresIn=$stepUpExpiresIn)"
+}
+
 @Serializable
 data class SessionDto(
     val id: String,
@@ -186,14 +210,15 @@ data class KeyEnvelopeResponse(
 /**
  * PUT /vaults/{id}/key-envelope (CAS rotation). The server requires
  * `keyEnvelope.keyVersion == expectedKeyVersion + 1`, answers 409
- * `conflict` when the stored version has moved on, and replaces the whole
- * envelope — recovery fields omitted here are cleared server-side, so
- * rotations must carry them over explicitly.
+ * `conflict` when the stored version has moved on, and refuses to drop an
+ * existing recovery envelope unless [allowClearRecovery] is explicitly
+ * `true` (default `false`). Step-up gated (`403 step_up_required`).
  */
 @Serializable
 data class UpdateKeyEnvelopeRequest(
     val expectedKeyVersion: Int,
-    val keyEnvelope: KeyEnvelopeDto
+    val keyEnvelope: KeyEnvelopeDto,
+    val allowClearRecovery: Boolean = false
 )
 
 @Serializable

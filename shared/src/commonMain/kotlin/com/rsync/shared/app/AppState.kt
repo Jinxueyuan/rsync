@@ -184,12 +184,11 @@ data class AppState(
      */
     val deletedVaultIds: Set<String> = emptySet(),
     /**
-     * True when a step-up operation (history purge, vault deletion)
-     * still failed with `step_up_required` after a refresh attempt:
-     * the UI should guide the user to sign in again, then retry the
-     * operation (nothing was executed server-side, and for vault
-     * deletion no local state was torn down either). Cleared on a
-     * successful purge/deletion or a fresh login.
+     * True when a step-up-gated operation (history purge, vault deletion,
+     * key-envelope rotation) returned `403 step_up_required`: the UI
+     * prompts for the account login password (`POST /auth/step-up`) so the
+     * user can verify in-place and retry without signing out. Cleared on
+     * successful step-up verification, dismissal, or a fresh login.
      */
     val stepUpRequired: Boolean = false,
     /**
@@ -211,9 +210,8 @@ data class AppState(
      */
     val trashConflictFileId: String? = null,
     /**
-     * Vault whose trash purge was refused with `step_up_required` even
-     * after an automatic token refresh + retry. The UI offers an explicit
-     * "refresh session and retry" entry while this is set.
+     * Vault whose trash purge was refused with `step_up_required`. The UI
+     * prompts for password verification and offers a retry entry while set.
      */
     val trashStepUpRetryVaultId: String? = null,
     /**
@@ -259,6 +257,14 @@ interface RsyncController {
      * master passphrase.
      */
     suspend fun forgotPassword(email: String, turnstileToken: String)
+    /**
+     * Verifies the account login password via `POST /api/v1/auth/step-up`
+     * to unlock step-up-gated operations for ~10 minutes without logging out.
+     * Returns true when verification succeeded.
+     */
+    suspend fun stepUp(password: String): Boolean
+    /** Dismisses the in-app step-up password prompt without verifying. */
+    fun dismissStepUp()
     suspend fun refreshVaults(silent: Boolean = false)
     /**
      * Creates a vault plus a recovery key, upgrading it to AAD v2.
@@ -318,18 +324,17 @@ interface RsyncController {
     suspend fun restoreTrashItem(vaultId: String, fileId: String, newPath: String? = null)
     /**
      * Permanently empties the recycle bin (`history/purge` mode
-     * `deleted_only`). Handles `step_up_required` by refreshing the
-     * session and retrying once; if still refused,
-     * [AppState.trashStepUpRetryVaultId] is set for an explicit retry.
+     * `deleted_only`). On `403 step_up_required`, sets
+     * [AppState.stepUpRequired] and [AppState.trashStepUpRetryVaultId]
+     * so the user can verify their account password and retry.
      */
     suspend fun emptyTrash(vaultId: String)
     suspend fun updatePolicy(vault: VaultDto, retentionDays: Int, maxVersions: Int)
     /**
      * Deletes the vault server-side, then tears down local engine/key/
-     * state. Step-up gated: if the server still refuses with
-     * `step_up_required` after ApiClient's refresh + retry,
-     * [AppState.stepUpRequired] is set, `err_step_up_required` is
-     * surfaced for re-login guidance, and no local state is touched.
+     * state. Step-up gated: if the server refuses with `step_up_required`,
+     * [AppState.stepUpRequired] is set for in-place password verification
+     * and no local state is touched.
      */
     suspend fun deleteVault(vault: VaultDto)
     suspend fun loadSessions(silent: Boolean = false)

@@ -179,7 +179,8 @@ internal fun mapServerError(status: Int, rawCode: String?): Pair<String, String>
         // the server itself answers generic `forbidden` there.
         "turnstile_failed" -> "人机验证未通过，请重新完成验证后再试"
         "account_disabled" -> "账号已被禁用"
-        "step_up_required" -> "需要重新确认登录状态后重试"
+        "step_up_required" -> "需要验证账号登录密码后重试"
+        "invalid_password" -> "账号密码不正确"
         "not_found" -> "请求的资源不存在"
         "conflict" -> "与服务器状态冲突"
         "email_conflict" -> "该邮箱已注册"

@@ -142,65 +142,8 @@ class ApiClientProtoTest {
     }
 
     @Test
-    fun purgeWithOldTokenRefreshesFirst() = runBlocking<Unit> {
+    fun purgeStepUpRequiredSurfacesWithoutAutoRefresh() = runBlocking<Unit> {
         var now = 1_000_000L
-        val fake = FakeApi { req ->
-            when {
-                req.path.endsWith("/auth/login") -> Reply(200, loginBody())
-                req.path.endsWith("/auth/refresh") -> Reply(200, refreshBody())
-                req.path.endsWith("/history/purge") ->
-                    // Only the refreshed token is inside the step-up window.
-                    if (req.auth == "Bearer access2") Reply(200, purgeOk)
-                    else Reply(403, errorBody("step_up_required"))
-                else -> Reply(404, errorBody("not_found"))
-            }
-        }
-        val client = ApiClient("https://example.com", fake.httpClient(), clock = { now })
-        try {
-            client.login("a@example.com", "pw", "turnstile", "dev_1", "pc")
-            now += 700_000 // age 700s > 600s, still inside 900s expiry
-            val resp = client.purge("vlt_1", PurgeRequest(mode = "all_history"))
-            assertEquals(3, resp.deletedVersions)
-            assertEquals(1, fake.count("/auth/refresh"))
-            assertEquals(1, fake.count("/history/purge"))
-        } finally {
-            client.close()
-        }
-    }
-
-    @Test
-    fun purgeStepUpRequiredRefreshesAndRetriesOnce() = runBlocking<Unit> {
-        var now = 1_000_000L
-        var purgeAttempts = 0
-        val fake = FakeApi { req ->
-            when {
-                req.path.endsWith("/auth/login") -> Reply(200, loginBody())
-                req.path.endsWith("/auth/refresh") -> Reply(200, refreshBody())
-                req.path.endsWith("/history/purge") -> {
-                    purgeAttempts++
-                    // Server clock disagrees: first attempt step-up,
-                    // retry with the refreshed token succeeds.
-                    if (req.auth == "Bearer access2") Reply(200, purgeOk)
-                    else Reply(403, errorBody("step_up_required"))
-                }
-                else -> Reply(404, errorBody("not_found"))
-            }
-        }
-        val client = ApiClient("https://example.com", fake.httpClient(), clock = { now })
-        try {
-            client.login("a@example.com", "pw", "turnstile", "dev_1", "pc")
-            now += 60_000 // locally young; server still demands step-up
-            val resp = client.purge("vlt_1", PurgeRequest(mode = "all_history"))
-            assertEquals(3, resp.deletedVersions)
-            assertEquals(2, purgeAttempts)
-            assertEquals(1, fake.count("/auth/refresh"))
-        } finally {
-            client.close()
-        }
-    }
-
-    @Test
-    fun purgeStepUpSurfacesWhenRefreshCannotHelp() = runBlocking<Unit> {
         val fake = FakeApi { req ->
             when {
                 req.path.endsWith("/auth/login") -> Reply(200, loginBody())
@@ -210,16 +153,49 @@ class ApiClientProtoTest {
                 else -> Reply(404, errorBody("not_found"))
             }
         }
-        val client = ApiClient("https://example.com", fake.httpClient())
+        val client = ApiClient("https://example.com", fake.httpClient(), clock = { now })
         try {
             client.login("a@example.com", "pw", "turnstile", "dev_1", "pc")
+            now += 700_000 // past step-up window, still inside 900s access expiry
             val error = assertFailsWith<ApiException> {
                 client.purge("vlt_1", PurgeRequest(mode = "all_history"))
             }
+            assertEquals(403, error.status)
             assertEquals("step_up_required", error.code)
-            // Exactly one refresh+retry, no loop.
+            // Must NOT call /auth/refresh or retry automatically.
+            assertEquals(0, fake.count("/auth/refresh"))
+            assertEquals(1, fake.count("/history/purge"))
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun purgeSucceedsAfterExplicitStepUp() = runBlocking<Unit> {
+        val fake = FakeApi { req ->
+            when {
+                req.path.endsWith("/auth/login") -> Reply(200, loginBody())
+                req.path.endsWith("/auth/step-up") ->
+                    Reply(200, """{"access_token":"step_up_tok","access_expires_in":900,"step_up_expires_in":600}""")
+                req.path.endsWith("/history/purge") ->
+                    if (req.auth == "Bearer step_up_tok") Reply(200, purgeOk)
+                    else Reply(403, errorBody("step_up_required"))
+                else -> Reply(404, errorBody("not_found"))
+            }
+        }
+        val client = ApiClient("https://example.com", fake.httpClient())
+        try {
+            client.login("a@example.com", "pw", "turnstile", "dev_1", "pc")
+            val firstErr = assertFailsWith<ApiException> {
+                client.purge("vlt_1", PurgeRequest(mode = "all_history"))
+            }
+            assertEquals("step_up_required", firstErr.code)
+
+            client.stepUp("pw")
+            val resp = client.purge("vlt_1", PurgeRequest(mode = "all_history"))
+            assertEquals(3, resp.deletedVersions)
+            assertEquals(1, fake.count("/auth/step-up"))
             assertEquals(2, fake.count("/history/purge"))
-            assertEquals(1, fake.count("/auth/refresh"))
         } finally {
             client.close()
         }

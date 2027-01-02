@@ -28,6 +28,10 @@ import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -57,8 +61,10 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,8 +77,12 @@ import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.rsync.app.ui.components.AppTextField
 import com.rsync.app.ui.components.BrandMark
 import com.rsync.app.ui.components.ErrorBanner
 import com.rsync.app.ui.components.LoadingScreen
@@ -197,6 +207,8 @@ private fun MainShell(controller: RsyncController, state: AppState) {
     val syncTriggeredText = t("snackbar_sync_triggered")
     val syncPausedText = t("snackbar_sync_paused")
     val syncResumedText = t("snackbar_sync_resumed")
+    val stepUpSuccessText = t("step_up_success")
+    var stepUpPassword by remember { mutableStateOf("") }
     val showSnackbar: (String) -> Unit = remember(snackbarHostState, scope) {
         { msg ->
             scope.launch {
@@ -217,6 +229,76 @@ private fun MainShell(controller: RsyncController, state: AppState) {
                 duration = SnackbarDuration.Short
             )
         }
+    }
+
+    if (state.stepUpRequired) {
+        val submitStepUp: () -> Unit = {
+            if (!state.busy && stepUpPassword.isNotEmpty()) {
+                val pw = stepUpPassword
+                stepUpPassword = ""
+                scope.launch {
+                    if (controller.stepUp(pw)) {
+                        showSnackbar(stepUpSuccessText)
+                    }
+                }
+            }
+        }
+        AlertDialog(
+            onDismissRequest = {
+                if (!state.busy) {
+                    stepUpPassword = ""
+                    controller.dismissStepUp()
+                }
+            },
+            title = { Text(t("step_up_title")) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(AppTheme.spacing.sm)) {
+                    Text(
+                        t("step_up_message"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    AppTextField(
+                        value = stepUpPassword,
+                        onValueChange = { stepUpPassword = it },
+                        label = t("step_up_password_label"),
+                        modifier = Modifier.fillMaxWidth(),
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            imeAction = ImeAction.Done
+                        ),
+                        keyboardActions = KeyboardActions(onDone = { submitStepUp() })
+                    )
+                    if (errorText != null) {
+                        Text(
+                            errorText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = submitStepUp,
+                    enabled = !state.busy && stepUpPassword.isNotEmpty()
+                ) {
+                    Text(t("step_up_verify"))
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        stepUpPassword = ""
+                        controller.dismissStepUp()
+                    },
+                    enabled = !state.busy
+                ) {
+                    Text(t("cancel"))
+                }
+            }
+        )
     }
 
     CompositionLocalProvider(LocalShowSnackbar provides showSnackbar) {

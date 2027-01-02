@@ -8,7 +8,6 @@ import com.rsync.shared.protocol.PurgeRequest
 import com.rsync.shared.protocol.PurgeResponse
 import com.rsync.shared.protocol.RestoreRequest
 import com.rsync.shared.protocol.VaultDto
-import kotlinx.coroutines.CancellationException
 
 /**
  * Coordinates recycle-bin listing/pagination, restore (with path-conflict
@@ -32,32 +31,22 @@ internal class VaultTrashManager(
     ): T = withVaultPathKeys(vaultId) { pk, mac -> block(pk, mac) } as T
 
     /**
-     * Runs a `/purge` call with one step-up refresh retry. When the
-     * server refuses with `403 step_up_required` (stale access token),
-     * the client refreshes once and retries; a second refusal surfaces
-     * as `AppErrorException("err_step_up_required")`.
+     * Runs a `/purge` call and translates `403 step_up_required` into
+     * `AppErrorException("err_step_up_required")` while flagging
+     * [AppState.stepUpRequired] so the UI prompts for password verification.
+     * Never refreshes the access token here: `/auth/refresh` clears
+     * `step_up_at` on the server.
      */
-    private suspend fun purgeWithStepUpRetry(
+    private suspend fun purgeOrRequireStepUp(
         client: ApiClient,
         vaultId: String,
         request: PurgeRequest
     ): PurgeResponse {
-        try {
-            return client.purge(vaultId, request)
-        } catch (e: ApiException) {
-            if (e.code != "step_up_required") throw e
-        }
-        try {
-            client.forceRefresh()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            throw AppErrorException("err_step_up_required")
-        }
         return try {
             client.purge(vaultId, request)
         } catch (e: ApiException) {
             if (e.code == "step_up_required") {
+                update { it.copy(stepUpRequired = true) }
                 throw AppErrorException("err_step_up_required")
             }
             throw e
@@ -75,18 +64,11 @@ internal class VaultTrashManager(
         if (vault.id in getState().deletedVaultIds) {
             throw AppErrorException("err_vault_deleted", vault.name)
         }
-        val resp = try {
-            purgeWithStepUpRetry(
-                client,
-                vault.id,
-                PurgeRequest(mode = mode, days = days, keepCount = keepCount, dryRun = dryRun)
-            )
-        } catch (e: ApiException) {
-            if (e.code == "step_up_required") {
-                update { it.copy(stepUpRequired = true) }
-            }
-            throw e
-        }
+        val resp = purgeOrRequireStepUp(
+            client,
+            vault.id,
+            PurgeRequest(mode = mode, days = days, keepCount = keepCount, dryRun = dryRun)
+        )
         update { it.copy(stepUpRequired = false) }
         log(
             if (dryRun) "预估清理 ${resp.deletedVersions} 个版本，可释放 ${resp.reclaimableBytes} 字节"
@@ -195,14 +177,14 @@ internal class VaultTrashManager(
     suspend fun emptyTrash(vaultId: String) {
         val client = getApi() ?: throw AppErrorException("err_not_logged_in")
         val resp = try {
-            purgeWithStepUpRetry(
+            purgeOrRequireStepUp(
                 client,
                 vaultId,
                 PurgeRequest(mode = "deleted_only", dryRun = false)
             )
         } catch (e: AppErrorException) {
             if (e.key == "err_step_up_required") {
-                update { it.copy(trashStepUpRetryVaultId = vaultId) }
+                update { it.copy(stepUpRequired = true, trashStepUpRetryVaultId = vaultId) }
             }
             throw e
         }

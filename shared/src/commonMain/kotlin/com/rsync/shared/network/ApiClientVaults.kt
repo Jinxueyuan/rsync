@@ -65,14 +65,15 @@ internal suspend fun ApiClient.getKeyEnvelopeImpl(vaultId: String): KeyEnvelopeR
 internal suspend fun ApiClient.putKeyEnvelopeImpl(
     vaultId: String,
     expectedKeyVersion: Int,
-    envelope: KeyEnvelopeDto
+    envelope: KeyEnvelopeDto,
+    allowClearRecovery: Boolean = false
 ): KeyEnvelopeResponse {
     require(envelope.keyVersion == expectedKeyVersion + 1) {
         "key_envelope.key_version must be expected_key_version + 1"
     }
     val resp = authorize(
         HttpMethod.Put, "/vaults/${idSegment("vaultId", vaultId)}/key-envelope",
-        apiJson.encodeToString(UpdateKeyEnvelopeRequest(expectedKeyVersion, envelope)),
+        apiJson.encodeToString(UpdateKeyEnvelopeRequest(expectedKeyVersion, envelope, allowClearRecovery)),
         ContentType.Application.Json
     )
     val result: KeyEnvelopeResponse = decode(resp)
@@ -107,18 +108,13 @@ internal suspend fun ApiClient.patchVaultImpl(vaultId: String, request: PatchVau
 }
 
 /**
- * `DELETE /vaults/{id}` — step-up gated like `history/purge`: the
- * server requires an access token issued <= 600s ago and answers
- * 403 `step_up_required` otherwise (protocol §3.4). Pre-refreshes
- * when the token age is unknown or near the window (see
- * [ApiClient.refreshForStepUp]); [ApiClient.authorize] refreshes+retries once on a
- * 403 step-up, and a surviving `step_up_required` is thrown as-is
- * for the caller to guide the user through re-login.
+ * `DELETE /vaults/{id}` — step-up gated: requires a recent password
+ * verification (`POST /auth/step-up` or login within 600s). Answers
+ * 403 `step_up_required` otherwise, surfaced as-is so the caller can
+ * prompt for password verification without logging out.
  */
 internal suspend fun ApiClient.deleteVaultImpl(vaultId: String) {
-    // Validate before any refresh side effect.
     val segment = idSegment("vaultId", vaultId)
-    refreshForStepUp()
     authorize(HttpMethod.Delete, "/vaults/$segment").discardBody()
 }
 

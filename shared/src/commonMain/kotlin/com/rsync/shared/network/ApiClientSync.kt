@@ -224,13 +224,12 @@ internal suspend fun ApiClient.restoreImpl(vaultId: String, fileId: String, requ
 }
 
 /**
- * `POST /vaults/{id}/history/purge` — step-up gated: requires an access
- * token issued <= 600s ago.
+ * `POST /vaults/{id}/history/purge` — step-up gated: requires an active
+ * step-up claim (login or `POST /auth/step-up` within 600s).
  */
 internal suspend fun ApiClient.purgeImpl(vaultId: String, request: PurgeRequest): PurgeResponse {
     request.fileId?.let { requireValidId("fileId", it) }
     request.versionIds?.forEach { requireValidId("versionId", it) }
-    refreshForStepUp()
     val resp = authorize(
         HttpMethod.Post, "/vaults/${idSegment("vaultId", vaultId)}/history/purge",
         apiJson.encodeToString(request), ContentType.Application.Json

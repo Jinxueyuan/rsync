@@ -11,9 +11,14 @@ import com.rsync.shared.protocol.ResendVerificationRequest
 import com.rsync.shared.protocol.ServerConfigDto
 import com.rsync.shared.protocol.SessionDto
 import com.rsync.shared.protocol.SessionsResponse
+import com.rsync.shared.protocol.StepUpRequest
+import com.rsync.shared.protocol.StepUpResponse
 import io.ktor.http.ContentType
 import io.ktor.http.HttpMethod
+import io.ktor.http.HttpStatusCode
 import io.ktor.http.isSuccess
+import kotlinx.coroutines.CancellationException
+import kotlinx.io.IOException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 
@@ -68,6 +73,7 @@ internal suspend fun ApiClient.registerImpl(
     val auth: AuthResponse = apiJson.decodeFromString(text)
     updateTokens(StoredTokens(auth.accessToken, auth.refreshToken, auth.sessionId))
     noteAccessExpiry(auth.accessExpiresIn)
+    noteStepUpExpiry(ApiClient.STEP_UP_MAX_TOKEN_AGE_MILLIS / 1000)
     return RegisterOutcome.Authenticated(auth)
 }
 
@@ -90,6 +96,7 @@ internal suspend fun ApiClient.loginImpl(
     val auth: AuthResponse = decode(resp)
     updateTokens(StoredTokens(auth.accessToken, auth.refreshToken, auth.sessionId))
     noteAccessExpiry(auth.accessExpiresIn)
+    noteStepUpExpiry(ApiClient.STEP_UP_MAX_TOKEN_AGE_MILLIS / 1000)
     return auth
 }
 
@@ -123,6 +130,53 @@ internal suspend fun ApiClient.forgotPasswordImpl(email: String, turnstileToken:
     )
     if (!resp.status.isSuccess()) throw resp.toAuthError(turnstileGated = true)
     resp.discardBody()
+}
+
+/**
+ * `POST /auth/step-up` — verifies the current account's login password to
+ * mint a fresh access token with an active `step_up_at` claim (valid ~10 min).
+ *
+ * Refreshes an expiring or restored-unknown-age access token first so any
+ * `401 unauthorized` from `/auth/step-up` unambiguously reflects an invalid
+ * password (mapped to code `invalid_password` without rotating tokens or
+ * revoking the session).
+ */
+internal suspend fun ApiClient.stepUpImpl(password: String): StepUpResponse {
+    requireTokenOrigin()
+    if (tokens.accessToken == null) {
+        throw ApiException(401, "unauthorized", "登录已过期，请重新登录")
+    }
+    if (accessExpiresAtMillis == null && tokens.refreshToken != null) {
+        try {
+            refreshAccessToken(tokens.accessToken)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ApiException) {
+            if (e.isSessionRevoked || e.status == 401) throw e
+        } catch (_: IOException) {
+            // Fall through and let /auth/step-up decide with the current token.
+        }
+    } else {
+        refreshIfExpiringSoon()
+    }
+    val payload = apiJson.encodeToString(StepUpRequest(password))
+    val resp = send(
+        HttpMethod.Post, "/auth/step-up",
+        payload, ContentType.Application.Json,
+        accessToken = tokens.accessToken
+    )
+    if (resp.status == HttpStatusCode.Unauthorized) {
+        val err = resp.toError()
+        if (err.isSessionRevoked) throw noteTerminalError("/auth/step-up", err)
+        throw ApiException(err.status, "invalid_password", "账号密码不正确", err.details)
+    }
+    if (!resp.status.isSuccess()) throw noteTerminalError("/auth/step-up", resp.toError())
+    val result: StepUpResponse = decode(resp)
+    val nextAccess = result.accessToken ?: tokens.accessToken
+    updateTokens(tokens.copy(accessToken = nextAccess))
+    noteAccessExpiry(result.accessExpiresIn)
+    noteStepUpExpiry(result.stepUpExpiresIn)
+    return result
 }
 
 internal suspend fun ApiClient.logoutImpl() {

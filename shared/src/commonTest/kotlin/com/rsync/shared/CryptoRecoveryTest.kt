@@ -205,6 +205,10 @@ class CryptoRecoveryTest {
         val json = com.rsync.shared.apiJson.encodeToString(
             com.rsync.shared.protocol.UpdateKeyEnvelopeRequest(1, envelope)
         )
+        val allowClearJson = com.rsync.shared.apiJson.encodeToString(
+            com.rsync.shared.protocol.UpdateKeyEnvelopeRequest(1, envelope, allowClearRecovery = true)
+        )
+        assertTrue(allowClearJson.contains("\"allow_clear_recovery\":true"), "allow_clear_recovery missing in $allowClearJson")
         // snake_case field names exactly as the server expects.
         for (field in listOf(
             "\"expected_key_version\":1",

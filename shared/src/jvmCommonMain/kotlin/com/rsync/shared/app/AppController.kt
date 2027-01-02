@@ -656,6 +656,26 @@ class RsyncAppController(
         runBusy { authSessions.forgotPassword(email, turnstileToken) }
     }
 
+    override suspend fun stepUp(password: String): Boolean {
+        if (password.isEmpty()) {
+            update { it.copy(error = errorKey("err_step_up_password_required")) }
+            return false
+        }
+        var succeeded = false
+        runBusy {
+            val client = api ?: throw AppErrorException("err_not_logged_in")
+            client.stepUp(password)
+            succeeded = true
+            update { it.copy(stepUpRequired = false, error = null) }
+            log("已完成敏感操作密码验证（step-up）")
+        }
+        return succeeded
+    }
+
+    override fun dismissStepUp() {
+        update { it.copy(stepUpRequired = false) }
+    }
+
     override suspend fun refreshVaults(silent: Boolean) {
         val client = api ?: run {
             if (!silent) update { it.copy(error = errorKey("err_not_logged_in")) }
@@ -858,17 +878,10 @@ class RsyncAppController(
     override suspend fun deleteVault(vault: VaultDto) {
         runBusy {
             val client = api ?: throw AppErrorException("err_not_logged_in")
-            // DELETE /vaults/:id is step-up gated like history/purge
-            // (token age <= 600 s). ApiClient pre-refreshes and retries
-            // once on 403 step_up_required, so a refusal reaching here
-            // means refresh could not help: flag it for re-login
-            // guidance and surface err_step_up_required. The vault was
-            // NOT deleted server-side, so nothing local may be torn
-            // down — engine, key and state all stay exactly as they
-            // were, and the user can retry after signing in again.
-            // Converting to AppErrorException (as purgeWithStepUpRetry
-            // does) also keeps runBusy from mapping the ApiException a
-            // second time via apiErrorKey.
+            // DELETE /vaults/:id is step-up gated (requires login or
+            // POST /auth/step-up within 600s). On 403 step_up_required,
+            // flag stepUpRequired so the UI prompts for in-place
+            // password verification; nothing local is torn down.
             try {
                 client.deleteVault(vault.id)
             } catch (e: ApiException) {
@@ -1161,14 +1174,20 @@ class RsyncAppController(
             } catch (_: CancellationException) {
                 // Action-scope cancellation only happens on controller teardown.
             } catch (e: AppErrorException) {
-                if (!silent) update { it.copy(error = errorKey(e.key, e.arg)) }
+                if (!silent) update {
+                    it.copy(
+                        error = errorKey(e.key, e.arg),
+                        stepUpRequired = it.stepUpRequired || e.key == "err_step_up_required"
+                    )
+                }
             } catch (e: ApiException) {
                 if (!silent) {
                     val arg = AppErrorMapper.apiErrorArg(e)
                     update {
                         it.copy(
                             error = errorKey(apiErrorKey(e), arg),
-                            quotaExceeded = it.quotaExceeded || e.code == "quota_exceeded"
+                            quotaExceeded = it.quotaExceeded || e.code == "quota_exceeded",
+                            stepUpRequired = it.stepUpRequired || e.code == "step_up_required"
                         )
                     }
                 }

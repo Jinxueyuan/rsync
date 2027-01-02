@@ -31,6 +31,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /**
@@ -596,19 +597,24 @@ class ApiClientHardeningTest {
     }
 
     // -------------------------------------------------------------------
-    // deleteVault step-up
+    // deleteVault & POST /auth/step-up (M-2 contract)
     // -------------------------------------------------------------------
 
     @Test
-    fun deleteVaultPreRefreshesWhenTokenOld() = runBlocking<Unit> {
+    fun deleteVaultNeverAutoRefreshesAndSucceedsAfterExplicitStepUp() = runBlocking<Unit> {
         var now = 1_000_000L
-        var requireFresh = false
+        var stepUpBodySeen = ""
+        val tokenChanges = mutableListOf<StoredTokens>()
         val fake = FakeApi { req ->
             when {
                 req.path.endsWith("/auth/login") -> Reply(200, loginBody())
                 req.path.endsWith("/auth/refresh") -> Reply(200, refreshBody())
+                req.path.endsWith("/auth/step-up") -> {
+                    stepUpBodySeen = req.body
+                    Reply(200, """{"access_token":"step_up_tok","access_expires_in":900,"step_up_expires_in":600}""")
+                }
                 req.method == HttpMethod.Delete && req.path.endsWith("/vaults/vlt_1") ->
-                    if (!requireFresh || req.auth == "Bearer access2") {
+                    if (req.auth == "Bearer step_up_tok") {
                         Reply(202, """{"status":"deleting"}""")
                     } else {
                         Reply(403, errorBody("step_up_required"))
@@ -617,82 +623,86 @@ class ApiClientHardeningTest {
             }
         }
         val client = ApiClient("https://example.com", fake.httpClient(), clock = { now })
+        client.onTokensChanged = { tokenChanges.add(it) }
         try {
             client.login("a@example.com", "pw", "turnstile", "dev_1", "pc")
+            assertTrue(client.hasActiveStepUp())
 
-            // Young token: no pre-refresh.
-            now += 60_000
-            client.deleteVault("vlt_1")
+            // Even when token is >540s old, deleteVault must NOT call /auth/refresh
+            // (server strips step_up_at on refresh); 403 step_up_required surfaces directly.
+            now += 700_000
+            assertFalse(client.hasActiveStepUp())
+            val err = assertFailsWith<ApiException> { client.deleteVault("vlt_1") }
+            assertEquals(403, err.status)
+            assertEquals("step_up_required", err.code)
             assertEquals(0, fake.count("/auth/refresh"))
             assertEquals(1, fake.count("/vaults/vlt_1"))
 
-            // Age reaches the 540s pre-refresh threshold: refresh first,
-            // then a single DELETE with the fresh token (no 403 eaten).
-            requireFresh = true
-            now += 480_000 // age 540s, still inside 900s expiry
+            // Explicit password verification via POST /auth/step-up mints a fresh token.
+            val stepUpResp = client.stepUp("my-account-pw")
+            assertEquals("step_up_tok", stepUpResp.accessToken)
+            assertEquals(600L, stepUpResp.stepUpExpiresIn)
+            assertTrue(stepUpBodySeen.contains("\"password\":\"my-account-pw\""))
+            assertEquals("step_up_tok", client.tokens.accessToken)
+            assertEquals("refresh1", client.tokens.refreshToken)
+            assertEquals("step_up_tok", tokenChanges.last().accessToken)
+            assertTrue(client.hasActiveStepUp())
+
+            // Subsequent DELETE succeeds with the stepped-up access token.
             client.deleteVault("vlt_1")
-            assertEquals(1, fake.count("/auth/refresh"))
             assertEquals(2, fake.count("/vaults/vlt_1"))
+            assertEquals(0, fake.count("/auth/refresh"))
             assertEquals(
-                "Bearer access2",
+                "Bearer step_up_tok",
                 fake.requests.last { it.path.endsWith("/vaults/vlt_1") }.auth
             )
+
+            // Calling forceRefresh clears local step-up state (mirrors server clearing step_up_at).
+            client.forceRefresh()
+            assertFalse(client.hasActiveStepUp())
         } finally {
             client.close()
         }
     }
 
     @Test
-    fun deleteVaultStepUp403RefreshesAndRetriesOnceThenSurfaces() = runBlocking<Unit> {
-        var alwaysStepUp = false
+    fun stepUpInvalidPasswordDoesNotRefreshOrRevokeSession() = runBlocking<Unit> {
+        var revoked = false
         val fake = FakeApi { req ->
             when {
                 req.path.endsWith("/auth/login") -> Reply(200, loginBody())
                 req.path.endsWith("/auth/refresh") -> Reply(200, refreshBody())
-                req.method == HttpMethod.Delete && req.path.endsWith("/vaults/vlt_1") ->
-                    if (!alwaysStepUp && req.auth == "Bearer access2") {
-                        Reply(202, """{"status":"deleting"}""")
-                    } else {
-                        Reply(403, errorBody("step_up_required"))
-                    }
+                req.path.endsWith("/auth/step-up") -> Reply(401, errorBody("unauthorized"))
                 else -> Reply(404, errorBody("not_found"))
             }
         }
         val client = ApiClient("https://example.com", fake.httpClient())
+        client.onSessionRevoked = { revoked = true }
         try {
             client.login("a@example.com", "pw", "turnstile", "dev_1", "pc")
-            // Locally young token, server still demands step-up:
-            // authorize refreshes and retries exactly once.
-            client.deleteVault("vlt_1")
-            assertEquals(2, fake.count("/vaults/vlt_1"))
-            assertEquals(1, fake.count("/auth/refresh"))
-
-            // Refresh cannot help: step_up_required surfaces as-is for
-            // re-login guidance, with exactly one refresh+retry.
-            alwaysStepUp = true
-            val error = assertFailsWith<ApiException> { client.deleteVault("vlt_1") }
-            assertEquals(403, error.status)
-            assertEquals("step_up_required", error.code)
-            assertEquals(4, fake.count("/vaults/vlt_1"))
-            assertEquals(2, fake.count("/auth/refresh"))
+            val err = assertFailsWith<ApiException> { client.stepUp("wrong-pw") }
+            assertEquals(401, err.status)
+            assertEquals("invalid_password", err.code)
+            assertEquals(0, fake.count("/auth/refresh"))
+            assertEquals(1, fake.count("/auth/step-up"))
+            assertFalse(revoked)
+            assertEquals("access1", client.tokens.accessToken)
         } finally {
             client.close()
         }
     }
 
     @Test
-    fun deleteVaultUnknownAgePreRefreshFailureHandling() = runBlocking<Unit> {
-        // Restored session: token age unknown, so deleteVault refreshes
-        // first. A transient refresh failure is not terminal — the
-        // current token may still be inside the step-up window.
-        var refreshStatus = 500
+    fun stepUpRestoredSessionRefreshesUnknownAgeTokenFirstAndHandlesRevokedSession() = runBlocking<Unit> {
         val fake = FakeApi { req ->
             when {
-                req.path.endsWith("/auth/refresh") ->
-                    if (refreshStatus == 200) Reply(200, refreshBody())
-                    else Reply(refreshStatus, errorBody("internal_error"))
-                req.method == HttpMethod.Delete && req.path.endsWith("/vaults/vlt_1") ->
-                    Reply(202, """{"status":"deleting"}""")
+                req.path.endsWith("/auth/refresh") -> Reply(200, refreshBody())
+                req.path.endsWith("/auth/step-up") ->
+                    if (req.auth == "Bearer access2") {
+                        Reply(200, """{"access_token":"step_up_tok","access_expires_in":900,"step_up_expires_in":600}""")
+                    } else {
+                        Reply(401, errorBody("unauthorized"))
+                    }
                 else -> Reply(404, errorBody("not_found"))
             }
         }
@@ -701,21 +711,19 @@ class ApiClientHardeningTest {
             client.loadTokens(
                 StoredTokens("access1", "refresh1", "ses_1", origin = "https://example.com")
             )
-            client.deleteVault("vlt_1")
+            val resp = client.stepUp("pw")
+            assertEquals("step_up_tok", resp.accessToken)
             assertEquals(1, fake.count("/auth/refresh"))
-            assertEquals(1, fake.count("/vaults/vlt_1"))
+            assertEquals(1, fake.count("/auth/step-up"))
         } finally {
             client.close()
         }
 
-        // Terminal refresh failure (session revoked): surface it and do
-        // not attempt the DELETE with a dead session.
+        // Terminal refresh failure (session revoked) surfaces before calling /auth/step-up.
         val revokedFake = FakeApi { req ->
             when {
-                req.path.endsWith("/auth/refresh") ->
-                    Reply(401, errorBody("session_revoked"))
-                req.method == HttpMethod.Delete ->
-                    Reply(202, """{"status":"deleting"}""")
+                req.path.endsWith("/auth/refresh") -> Reply(401, errorBody("session_revoked"))
+                req.path.endsWith("/auth/step-up") -> Reply(200, """{"access_token":"step_up_tok"}""")
                 else -> Reply(404, errorBody("not_found"))
             }
         }
@@ -724,9 +732,9 @@ class ApiClientHardeningTest {
             revokedClient.loadTokens(
                 StoredTokens("access1", "refresh1", "ses_1", origin = "https://example.com")
             )
-            val error = assertFailsWith<ApiException> { revokedClient.deleteVault("vlt_1") }
+            val error = assertFailsWith<ApiException> { revokedClient.stepUp("pw") }
             assertEquals("session_revoked", error.code)
-            assertEquals(0, revokedFake.count("/vaults/vlt_1"))
+            assertEquals(0, revokedFake.count("/auth/step-up"))
         } finally {
             revokedClient.close()
         }
