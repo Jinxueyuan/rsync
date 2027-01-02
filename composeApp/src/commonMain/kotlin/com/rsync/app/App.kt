@@ -76,6 +76,8 @@ import com.rsync.app.ui.theme.AppTheme
 import com.rsync.app.ui.theme.LocalThemeMode
 import com.rsync.app.ui.theme.RsyncTheme
 import com.rsync.app.ui.theme.ThemeModeState
+import com.rsync.app.ui.theme.platformSupportsDynamicColor
+import com.rsync.app.ui.theme.rememberPlatformDynamicColor
 import com.rsync.app.ui.theme.rememberPlatformThemeMode
 import com.rsync.shared.app.AppPhase
 import com.rsync.shared.app.AppState
@@ -106,15 +108,22 @@ fun App(externalController: RsyncController? = null) {
     LaunchedEffect(controller) { controller.initialize() }
     val state by controller.state.collectAsState()
     val (themeMode, setThemeMode) = rememberPlatformThemeMode()
+    val (dynamicColor, setDynamicColor) = rememberPlatformDynamicColor()
 
-    RsyncTheme(themeMode = themeMode) {
+    RsyncTheme(themeMode = themeMode, dynamicColor = dynamicColor) {
         Surface(
             modifier = Modifier.fillMaxSize(),
             color = MaterialTheme.colorScheme.background
         ) {
             CompositionLocalProvider(
                 LocalLang provides state.language,
-                LocalThemeMode provides ThemeModeState(themeMode, setThemeMode)
+                LocalThemeMode provides ThemeModeState(
+                    mode = themeMode,
+                    onModeChange = setThemeMode,
+                    dynamicColor = dynamicColor,
+                    onDynamicColorChange = setDynamicColor,
+                    supportsDynamicColor = platformSupportsDynamicColor
+                )
             ) {
                 AnimatedContent(
                     targetState = state.phase,

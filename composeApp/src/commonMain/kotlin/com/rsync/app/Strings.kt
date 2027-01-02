@@ -292,6 +292,14 @@ object L10n {
         , "theme_system" to "跟随系统"
         , "theme_light" to "浅色"
         , "theme_dark" to "深色"
+        , "dynamic_color_title" to "跟随壁纸动态取色"
+        , "dynamic_color_note" to "开启后采用 Android Material You 壁纸配色；关闭则使用品牌青绿配色。"
+        , "files_search_hint" to "按路径搜索文件…"
+        , "filter_all" to "全部"
+        , "filter_synced" to "已同步"
+        , "filter_deleted" to "已删除"
+        , "no_matching_files" to "没有符合筛选条件的文件"
+        , "clear_search" to "清除搜索"
 
     )
 
@@ -576,10 +584,21 @@ object L10n {
         , "theme_system" to "System"
         , "theme_light" to "Light"
         , "theme_dark" to "Dark"
+        , "dynamic_color_title" to "Dynamic color (Material You)"
+        , "dynamic_color_note" to "Adapt colors to your Android wallpaper; turn off to use the brand teal palette."
+        , "files_search_hint" to "Search files by path…"
+        , "filter_all" to "All"
+        , "filter_synced" to "Synced"
+        , "filter_deleted" to "Deleted"
+        , "no_matching_files" to "No files match the current filter"
+        , "clear_search" to "Clear search"
 
     )
 
     private val all = mapOf("zh" to zh, "en" to en)
+
+    internal fun zhKeys(): Set<String> = zh.keys
+    internal fun enKeys(): Set<String> = en.keys
 
     fun hasKey(key: String): Boolean = zh.containsKey(key) || en.containsKey(key)
 

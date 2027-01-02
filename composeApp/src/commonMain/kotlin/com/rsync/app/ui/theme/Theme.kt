@@ -31,11 +31,14 @@ enum class ThemeMode {
 @Immutable
 data class ThemeModeState(
     val mode: ThemeMode,
-    val onModeChange: (ThemeMode) -> Unit
+    val onModeChange: (ThemeMode) -> Unit,
+    val dynamicColor: Boolean = true,
+    val onDynamicColorChange: (Boolean) -> Unit = {},
+    val supportsDynamicColor: Boolean = false
 )
 
 val LocalThemeMode = staticCompositionLocalOf {
-    ThemeModeState(ThemeMode.SYSTEM) {}
+    ThemeModeState(mode = ThemeMode.SYSTEM, onModeChange = {})
 }
 
 /**
@@ -239,6 +242,7 @@ fun RsyncTheme(
     dynamicColor: Boolean = true,
     content: @Composable () -> Unit
 ) {
+    ApplyPlatformSystemBars(darkTheme)
     val scheme = (if (dynamicColor) platformDynamicColorScheme(darkTheme) else null)
         ?: if (darkTheme) BrandDarkColorScheme else BrandLightColorScheme
     val colors = appColorsFrom(scheme, darkTheme)

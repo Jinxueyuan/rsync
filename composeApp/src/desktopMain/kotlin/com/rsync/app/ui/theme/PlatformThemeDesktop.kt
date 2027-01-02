@@ -11,6 +11,8 @@ import java.util.prefs.Preferences
 private const val THEME_PREFS_NODE = "com/rsync/app/ui"
 private const val THEME_MODE_KEY = "theme_mode"
 
+actual val platformSupportsDynamicColor: Boolean = false
+
 @Composable
 actual fun platformDynamicColorScheme(darkTheme: Boolean): ColorScheme? = null
 
@@ -29,4 +31,12 @@ actual fun rememberPlatformThemeMode(): Pair<ThemeMode, (ThemeMode) -> Unit> {
         mode = next
         runCatching { prefs?.put(THEME_MODE_KEY, next.name) }
     }
+}
+
+@Composable
+actual fun rememberPlatformDynamicColor(): Pair<Boolean, (Boolean) -> Unit> = false to {}
+
+@Composable
+actual fun ApplyPlatformSystemBars(darkTheme: Boolean) {
+    // Desktop windows manage their own title bar chrome.
 }

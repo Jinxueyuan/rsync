@@ -472,3 +472,23 @@ internal fun suggestedRestorePath(path: String): String {
     }
     return if (dir.isEmpty()) renamed else "$dir/$renamed"
 }
+
+/** Filter tabs for the active vault's file list. */
+internal enum class FileStatusFilter { ALL, SYNCED, DELETED }
+
+/** Filters [files] by status and case-insensitive path substring [query]. */
+internal fun filterSyncFiles(
+    files: List<SyncFileEntry>,
+    query: String,
+    filter: FileStatusFilter
+): List<SyncFileEntry> {
+    val needle = query.trim()
+    return files.filter { entry ->
+        val matchesStatus = when (filter) {
+            FileStatusFilter.ALL -> true
+            FileStatusFilter.SYNCED -> !entry.deleted
+            FileStatusFilter.DELETED -> entry.deleted
+        }
+        matchesStatus && (needle.isEmpty() || entry.path.contains(needle, ignoreCase = true))
+    }
+}

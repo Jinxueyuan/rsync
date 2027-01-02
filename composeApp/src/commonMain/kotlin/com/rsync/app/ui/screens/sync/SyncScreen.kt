@@ -22,13 +22,17 @@ import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -71,6 +75,11 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
     val activeId = state.activeVaultId ?: state.selectedVault?.id
     val vault = state.selectedVault
     val vaultFiles = remember(state.files, activeId) { state.files.filter { it.vaultId == activeId } }
+    var fileQuery by remember(activeId) { mutableStateOf("") }
+    var fileFilter by remember(activeId) { mutableStateOf(FileStatusFilter.ALL) }
+    val filteredFiles = remember(vaultFiles, fileQuery, fileFilter) {
+        filterSyncFiles(vaultFiles, fileQuery, fileFilter)
+    }
     var renameTarget by remember { mutableStateOf<TrashEntry?>(null) }
     var renameDraft by remember { mutableStateOf("") }
     var confirmEmptyTrash by remember { mutableStateOf(false) }
@@ -313,6 +322,46 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
                     }
                 }
             }
+            if (vaultFiles.isNotEmpty()) {
+                item(key = "files-filter") {
+                    Column(verticalArrangement = Arrangement.spacedBy(AppTheme.spacing.sm)) {
+                        AppTextField(
+                            value = fileQuery,
+                            onValueChange = { fileQuery = it },
+                            label = t("files_search_hint"),
+                            modifier = Modifier.fillMaxWidth(),
+                            leadingIcon = Icons.Rounded.Search,
+                            trailingIcon = if (fileQuery.isNotEmpty()) {
+                                {
+                                    IconButton(onClick = { fileQuery = "" }) {
+                                        Icon(
+                                            Icons.Rounded.Close,
+                                            contentDescription = t("clear_search"),
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            } else {
+                                null
+                            }
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.spacing.sm)) {
+                            val chips = listOf(
+                                FileStatusFilter.ALL to t("filter_all"),
+                                FileStatusFilter.SYNCED to t("filter_synced"),
+                                FileStatusFilter.DELETED to t("filter_deleted")
+                            )
+                            chips.forEach { (mode, label) ->
+                                FilterChip(
+                                    selected = fileFilter == mode,
+                                    onClick = { fileFilter = mode },
+                                    label = { Text(label, style = MaterialTheme.typography.labelMedium) }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
             if (vaultFiles.isEmpty()) {
                 item(key = "files-empty") {
                     EmptyStateView(
@@ -321,8 +370,16 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
                         message = t("empty_dir")
                     )
                 }
+            } else if (filteredFiles.isEmpty()) {
+                item(key = "files-filter-empty") {
+                    EmptyStateView(
+                        icon = Icons.Rounded.Search,
+                        title = t("no_matching_files"),
+                        message = fileQuery.ifBlank { t("empty_dir") }
+                    )
+                }
             } else {
-                items(vaultFiles, key = { it.fileId }) { entry ->
+                items(filteredFiles, key = { it.fileId }) { entry ->
                     FileRow(entry)
                 }
             }

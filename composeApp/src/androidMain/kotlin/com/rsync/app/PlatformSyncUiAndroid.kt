@@ -1,15 +1,14 @@
 package com.rsync.app
 
 import android.Manifest
-import android.content.Context
 import android.content.ClipData
 import android.content.ClipDescription
+import android.content.Context
 import android.content.Intent
-import android.os.PersistableBundle
-import androidx.compose.ui.platform.ClipEntry
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.PersistableBundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
@@ -17,11 +16,12 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
@@ -32,9 +32,12 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -44,15 +47,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.rsync.app.ui.components.AppCard
-import com.rsync.app.ui.theme.AppTheme
 import com.rsync.app.ui.components.SectionHeader
+import com.rsync.app.ui.theme.AppTheme
 import com.rsync.shared.app.AppState
 import com.rsync.shared.app.RsyncController
 
@@ -79,7 +83,7 @@ actual fun SafFolderPickerButton(enabled: Boolean, onPicked: (String) -> Unit) {
             Log.w("rsync", "SAF persistable permission failed: ${e.message}")
         }
     }
-    OutlinedButton(
+    FilledTonalButton(
         onClick = { launcher.launch(null) },
         enabled = enabled,
         shape = MaterialTheme.shapes.small,
@@ -136,11 +140,14 @@ actual fun AndroidBackgroundSyncSection(controller: RsyncController, state: AppS
         onDispose { activity?.lifecycle?.removeObserver(observer) }
     }
 
-    AppCard {
-        SectionHeader(title = t("bg_sync_title"))
-        Spacer(Modifier.height(AppTheme.spacing.md))
+    AppCard(contentPadding = PaddingValues(vertical = AppTheme.spacing.lg)) {
+        SectionHeader(
+            title = t("bg_sync_title"),
+            modifier = Modifier.padding(horizontal = AppTheme.spacing.lg)
+        )
+        Spacer(Modifier.height(AppTheme.spacing.sm))
 
-        SwitchRow(
+        SwitchListItem(
             title = t("bg_sync_enable"),
             note = t("bg_sync_enable_note"),
             checked = state.backgroundSyncEnabled,
@@ -156,7 +163,11 @@ actual fun AndroidBackgroundSyncSection(controller: RsyncController, state: AppS
                 }
             }
         )
-        SwitchRow(
+        HorizontalDivider(
+            modifier = Modifier.padding(horizontal = AppTheme.spacing.lg),
+            color = MaterialTheme.colorScheme.outlineVariant
+        )
+        SwitchListItem(
             title = t("bg_boot_start"),
             note = t("bg_boot_start_note"),
             checked = state.bootStartEnabled,
@@ -165,104 +176,119 @@ actual fun AndroidBackgroundSyncSection(controller: RsyncController, state: AppS
         )
 
         if (Build.VERSION.SDK_INT >= 33) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Icon(
-                    Icons.Rounded.Notifications,
-                    contentDescription = null,
-                    tint = AppTheme.colors.textDim,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(Modifier.width(AppTheme.spacing.sm))
-                Text(
-                    if (notificationsGranted) {
-                        t("bg_notification_granted")
-                    } else {
-                        t("bg_notification_permission")
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = AppTheme.colors.textDim,
-                    modifier = Modifier.weight(1f)
-                )
-                if (!notificationsGranted) {
-                    TextButton(
-                        onClick = {
-                            permissionLauncher.launch(
-                                Manifest.permission.POST_NOTIFICATIONS
+            HorizontalDivider(
+                modifier = Modifier.padding(horizontal = AppTheme.spacing.lg),
+                color = MaterialTheme.colorScheme.outlineVariant
+            )
+            ListItem(
+                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                leadingContent = {
+                    Icon(
+                        Icons.Rounded.Notifications,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                },
+                headlineContent = {
+                    Text(
+                        if (notificationsGranted) {
+                            t("bg_notification_granted")
+                        } else {
+                            t("bg_notification_permission")
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                },
+                trailingContent = if (!notificationsGranted) {
+                    {
+                        TextButton(
+                            onClick = {
+                                permissionLauncher.launch(
+                                    Manifest.permission.POST_NOTIFICATIONS
+                                )
+                            }
+                        ) {
+                            Text(
+                                t("bg_notification_request"),
+                                style = MaterialTheme.typography.labelMedium
                             )
                         }
-                    ) {
-                        Text(
-                            t("bg_notification_request"),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = AppTheme.colors.accent
-                        )
                     }
+                } else {
+                    null
                 }
-            }
+            )
         }
 
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Icon(
-                Icons.Rounded.BatterySaver,
-                contentDescription = null,
-                tint = AppTheme.colors.textDim,
-                modifier = Modifier.size(18.dp)
-            )
-            Spacer(Modifier.width(AppTheme.spacing.sm))
-            Column(Modifier.weight(1f)) {
+        HorizontalDivider(
+            modifier = Modifier.padding(horizontal = AppTheme.spacing.lg),
+            color = MaterialTheme.colorScheme.outlineVariant
+        )
+        ListItem(
+            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+            leadingContent = {
+                Icon(
+                    Icons.Rounded.BatterySaver,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+            },
+            headlineContent = {
                 Text(
                     t("bg_battery"),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = AppTheme.colors.textMain
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface
                 )
+            },
+            supportingContent = {
                 Text(
                     if (batteryExempt) t("bg_battery_ok") else t("bg_battery_note"),
                     style = MaterialTheme.typography.bodySmall,
-                    color = AppTheme.colors.textDim
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-            }
-            if (!batteryExempt) {
-                TextButton(
-                    onClick = {
-                        // Direct exemption request for this package;
-                        // some OEM builds refuse it, so fall back to the
-                        // battery-optimization settings list.
-                        val direct = Intent(
-                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                            Uri.parse("package:" + context.packageName)
-                        )
-                        try {
-                            context.startActivity(direct)
-                        } catch (_: Exception) {
-                            runCatching {
-                                context.startActivity(
-                                    Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                                )
+            },
+            trailingContent = if (!batteryExempt) {
+                {
+                    TextButton(
+                        onClick = {
+                            // Direct exemption request for this package;
+                            // some OEM builds refuse it, so fall back to the
+                            // battery-optimization settings list.
+                            val direct = Intent(
+                                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                Uri.parse("package:" + context.packageName)
+                            )
+                            try {
+                                context.startActivity(direct)
+                            } catch (_: Exception) {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                                    )
+                                }
                             }
                         }
+                    ) {
+                        Text(
+                            t("bg_battery_open"),
+                            style = MaterialTheme.typography.labelMedium
+                        )
                     }
-                ) {
-                    Text(
-                        t("bg_battery_open"),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = AppTheme.colors.accent
-                    )
                 }
+            } else {
+                null
             }
-        }
+        )
 
-        Spacer(Modifier.height(AppTheme.spacing.md))
+        Spacer(Modifier.height(AppTheme.spacing.sm))
         Row(
             horizontalArrangement = Arrangement.spacedBy(AppTheme.spacing.sm),
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier.fillMaxWidth().padding(horizontal = AppTheme.spacing.lg)
         ) {
-            OutlinedButton(
+            FilledTonalButton(
                 onClick = { controller.setSyncPaused(!state.syncPaused) },
                 enabled = state.syncPaused || state.openVaults.isNotEmpty(),
                 shape = MaterialTheme.shapes.small,
@@ -300,38 +326,44 @@ actual fun AndroidBackgroundSyncSection(controller: RsyncController, state: AppS
         Text(
             t("bg_sync_note"),
             style = MaterialTheme.typography.bodySmall,
-            color = AppTheme.colors.textDim
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = AppTheme.spacing.lg)
         )
     }
 }
 
 @Composable
-private fun SwitchRow(
+private fun SwitchListItem(
     title: String,
     note: String,
     checked: Boolean,
     enabled: Boolean,
     onCheckedChange: (Boolean) -> Unit
 ) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(Modifier.weight(1f)) {
+    ListItem(
+        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+        headlineContent = {
             Text(
                 title,
                 style = MaterialTheme.typography.titleSmall,
-                color = if (enabled) AppTheme.colors.textMain else AppTheme.colors.textDim
+                color = if (enabled) {
+                    MaterialTheme.colorScheme.onSurface
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                }
             )
+        },
+        supportingContent = {
             Text(
                 note,
                 style = MaterialTheme.typography.bodySmall,
-                color = AppTheme.colors.textDim
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+        },
+        trailingContent = {
+            Switch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
-    }
-    Spacer(Modifier.height(AppTheme.spacing.sm))
+    )
 }
 
 actual fun plainTextClipEntry(label: String, text: String, sensitive: Boolean): ClipEntry {

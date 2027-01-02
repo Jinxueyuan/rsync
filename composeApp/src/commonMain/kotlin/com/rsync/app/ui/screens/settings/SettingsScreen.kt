@@ -138,6 +138,31 @@ fun SettingsScreen(controller: RsyncController, state: AppState) {
                     }
                 }
             }
+            if (themeModeState.supportsDynamicColor) {
+                Spacer(Modifier.height(AppTheme.spacing.md))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                ListItem(
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    headlineContent = {
+                        Text(
+                            t("dynamic_color_title"),
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                    },
+                    supportingContent = {
+                        Text(
+                            t("dynamic_color_note"),
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    },
+                    trailingContent = {
+                        Switch(
+                            checked = themeModeState.dynamicColor,
+                            onCheckedChange = themeModeState.onDynamicColorChange
+                        )
+                    }
+                )
+            }
         }
 
         AppCard {
