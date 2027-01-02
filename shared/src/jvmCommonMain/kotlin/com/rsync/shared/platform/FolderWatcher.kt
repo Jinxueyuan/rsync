@@ -9,6 +9,7 @@ import java.nio.file.FileSystems
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardWatchEventKinds
+import java.nio.file.WatchEvent
 import java.nio.file.WatchKey
 import java.nio.file.WatchService
 import java.util.concurrent.CountDownLatch
@@ -117,8 +118,13 @@ class FolderWatcher(
     }
 
     private fun runLoop() {
+        var usingFileTree = false
         val service = try {
-            FileSystems.getDefault().newWatchService().also { registerRecursive(rootDir.toPath(), it) }
+            FileSystems.getDefault().newWatchService().also { svc ->
+                val rootPath = rootDir.toPath()
+                usingFileTree = tryRegisterFileTree(rootPath, svc)
+                if (!usingFileTree) registerRecursive(rootPath, svc)
+            }
         } catch (_: Throwable) {
             null
         }
@@ -149,14 +155,19 @@ class FolderWatcher(
                             val rel = event.context() as? Path ?: continue
                             val child = dir.resolve(rel).toFile()
                             if (Files.isSymbolicLink(child.toPath())) continue
+                            if (usingFileTree && hasSymlinkAncestor(child)) continue
                             if (child.isDirectory) {
                                 if (kind == StandardWatchEventKinds.ENTRY_CREATE) {
+                                    val relDir = normalizeRel(child) ?: continue
+                                    if (SyncPathFilter.isIgnoredRelativePath(relDir)) continue
                                     // Report the directory itself as a
                                     // prefix hint (rename detection),
                                     // before the files under it.
-                                    normalizeRel(child)?.let { addPending(it) }
+                                    addPending(relDir)
                                     try {
-                                        registerRecursive(child.toPath(), service)
+                                        if (!usingFileTree) {
+                                            registerRecursive(child.toPath(), service)
+                                        }
                                         // mkdir-then-write race: files may
                                         // already exist inside before the
                                         // watch was registered.
@@ -164,7 +175,9 @@ class FolderWatcher(
                                             stream.filter {
                                                 Files.isRegularFile(it) && !Files.isSymbolicLink(it)
                                             }.forEach { file ->
-                                                normalizeRel(file.toFile())?.let { addPending(it) }
+                                                if (!hasSymlinkAncestor(file.toFile())) {
+                                                    normalizeRel(file.toFile())?.let { addPending(it) }
+                                                }
                                             }
                                         }
                                     } catch (_: Throwable) {
@@ -221,6 +234,45 @@ class FolderWatcher(
             pending.add(path)
             lastEventAt = now
         }
+    }
+
+    /**
+     * On Windows, registers a single subtree watch on [rootPath] via
+     * `ExtendedWatchEventModifier.FILE_TREE` so subdirectories do not hold
+     * open OS handles that block renaming or moving folders in the vault.
+     * Loaded reflectively because `jvmCommonMain` also compiles against
+     * Android where `com.sun.nio.file` is absent.
+     */
+    private fun tryRegisterFileTree(rootPath: Path, service: WatchService): Boolean {
+        val os = System.getProperty("os.name").orEmpty()
+        if (!os.startsWith("Windows", ignoreCase = true)) return false
+        return try {
+            val cls = Class.forName("com.sun.nio.file.ExtendedWatchEventModifier")
+            val modifier = cls.getField("FILE_TREE").get(null) as? WatchEvent.Modifier
+                ?: return false
+            rootPath.register(
+                service,
+                arrayOf(
+                    StandardWatchEventKinds.ENTRY_CREATE,
+                    StandardWatchEventKinds.ENTRY_MODIFY,
+                    StandardWatchEventKinds.ENTRY_DELETE
+                ),
+                modifier
+            )
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun hasSymlinkAncestor(file: File): Boolean {
+        val rootPath = rootDir.toPath()
+        var current: Path? = file.toPath().parent
+        while (current != null && current != rootPath) {
+            if (Files.isSymbolicLink(current)) return true
+            current = current.parent
+        }
+        return false
     }
 
     private fun registerRecursive(dir: Path, service: WatchService) {

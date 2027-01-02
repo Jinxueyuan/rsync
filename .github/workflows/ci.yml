@@ -76,9 +76,9 @@ jobs:
       # Debug builds: unsigned, no ProGuard, no release signing secrets
       # involved. Portable = unzip and run rsync.exe; installer = MSI.
       # SmartScreen will warn because the binaries are unsigned.
-      - name: Build Windows portable distributable and MSI installer
+      - name: Run unit tests and build Windows portable distributable and MSI installer
         shell: pwsh
-        run: .\gradlew.bat :composeApp:createDistributable :composeApp:packageMsi --no-daemon
+        run: .\gradlew.bat :shared:desktopTest :composeApp:createDistributable :composeApp:packageMsi --no-daemon
 
       - name: Archive portable distributable and collect MSI
         shell: pwsh

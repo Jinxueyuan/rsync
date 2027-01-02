@@ -419,6 +419,9 @@ class SyncEngineP2Test {
 
     @Test
     fun caseVariantOfTrackedPathIsNotUploaded() = runFixture {
+        // Two sibling files differing only by case cannot coexist on
+        // case-insensitive filesystems (Windows NTFS, default macOS APFS).
+        org.junit.Assume.assumeTrue("Requires case-sensitive filesystem", isCaseSensitiveDir(root))
         seedState("file_foo", "Foo.txt", "upper".encodeToByteArray())
         File(root, "foo.txt").writeText("lower")
         engine.start()
@@ -428,6 +431,16 @@ class SyncEngineP2Test {
         )
         assertNull(db.syncDao().stateForPath(vaultId, "foo.txt"))
         assertEquals("upper", File(root, "Foo.txt").readText())
+    }
+
+    private fun isCaseSensitiveDir(dir: File): Boolean {
+        val probeLower = File(dir, ".case-probe-${System.nanoTime()}")
+        probeLower.writeText("1")
+        return try {
+            !File(dir, probeLower.name.uppercase()).exists()
+        } finally {
+            probeLower.delete()
+        }
     }
 
     @Test
