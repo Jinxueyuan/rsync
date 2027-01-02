@@ -1,10 +1,7 @@
 package com.rsync.app
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -16,8 +13,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.CloudSync
@@ -34,23 +29,18 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Switch
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -60,16 +50,11 @@ import com.rsync.app.ui.ConfirmDialog
 import com.rsync.app.ui.AppTheme
 import com.rsync.app.ui.EmptyStateView
 import com.rsync.app.ui.SectionHeader
-import com.rsync.app.ui.StatusChip
-import com.rsync.app.ui.Tone
 import com.rsync.app.ui.UsageMeter
-import com.rsync.app.ui.formatBytes
 import com.rsync.app.ui.monoStyle
-import com.rsync.app.ui.relativeTime
 import com.rsync.shared.app.AppState
 import com.rsync.shared.app.MainTab
 import com.rsync.shared.app.RsyncController
-import com.rsync.shared.app.SyncFileEntry
 import com.rsync.shared.app.TrashEntry
 import com.rsync.shared.platformName
 import kotlinx.coroutines.launch
@@ -473,401 +458,3 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
     }
 }
 
-/**
- * Android SAF folder binding for the active space: shows the bound
- * tree URI (or that none is bound), the picker, and unbind. Files are
- * kept on both sides when unbinding — only the bridge stops.
- */
-@Composable
-private fun SafFolderCard(
-    safUri: String?,
-    busy: Boolean,
-    onPicked: (String) -> Unit,
-    onClear: () -> Unit
-) {
-    AppCard {
-        SectionHeader(title = t("saf_folder_title"))
-        Spacer(Modifier.height(AppTheme.spacing.sm))
-        Text(
-            safUri ?: t("saf_folder_none"),
-            style = monoStyle(11.sp),
-            color = if (safUri != null) AppTheme.colors.textMain else AppTheme.colors.textDim,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis
-        )
-        Spacer(Modifier.height(AppTheme.spacing.xs))
-        Text(
-            t("saf_folder_note"),
-            style = MaterialTheme.typography.bodySmall,
-            color = AppTheme.colors.textDim
-        )
-        Spacer(Modifier.height(AppTheme.spacing.md))
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(AppTheme.spacing.sm),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            SafFolderPickerButton(enabled = !busy, onPicked = onPicked)
-            if (safUri != null) {
-                TextButton(onClick = onClear, enabled = !busy) {
-                    Text(
-                        t("saf_folder_clear"),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = AppTheme.colors.danger
-                    )
-                }
-            }
-        }
-    }
-}
-
-/**
- * One syncing space: name, on/off switch and a status strip along the bottom edge. Tapping the
- * card makes it the active space whose files and events are shown below.
- */
-@Composable
-private fun OpenVaultCard(
-    name: String,
-    statusRaw: String,
-    active: Boolean,
-    busy: Boolean,
-    paused: Boolean,
-    onToggle: (Boolean) -> Unit,
-    onSelect: () -> Unit
-) {
-    val colors = AppTheme.colors
-    val stopped = statusRaw == "stopped"
-    val tone = if (paused) Tone.Warn else statusTone(statusRaw)
-    val toneColor = when (tone) {
-        Tone.Accent, Tone.Success -> colors.accent
-        Tone.Warn -> colors.warn
-        Tone.Danger -> colors.danger
-        Tone.Info -> colors.info
-        Tone.Neutral -> colors.textDim
-    }
-    val toneContainer = when (tone) {
-        Tone.Accent, Tone.Success -> colors.accentSoft
-        Tone.Warn -> colors.warnSoft
-        Tone.Danger -> colors.dangerSoft
-        Tone.Info -> colors.infoSoft
-        Tone.Neutral -> colors.surfaceAlt
-    }
-    AppCard(
-        modifier = Modifier.fillMaxWidth()
-            .selectable(selected = active, enabled = !busy, role = Role.Tab) { onSelect() }
-            .semantics { this.selected = active },
-        contentPadding = PaddingValues(start = AppTheme.spacing.lg, end = AppTheme.spacing.md, top = AppTheme.spacing.md, bottom = AppTheme.spacing.md),
-        borderColor = if (active) colors.accent.copy(alpha = 0.55f) else colors.border,
-        footer = {
-            Column {
-                Box(Modifier.fillMaxWidth().height(2.dp).background(toneColor))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(toneContainer)
-                        .padding(horizontal = AppTheme.spacing.lg, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(Modifier.size(6.dp).clip(CircleShape).background(toneColor))
-                    Spacer(Modifier.width(AppTheme.spacing.xs))
-                    Text(
-                        if (paused) t("sync_paused") else statusLabel(statusRaw),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = toneColor,
-                        modifier = Modifier.weight(1f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    if (active) {
-                        Text(
-                            t("viewing"),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = toneColor,
-                            maxLines = 1
-                        )
-                    }
-                }
-            }
-        }
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                name,
-                style = MaterialTheme.typography.titleSmall,
-                color = colors.textMain,
-                modifier = Modifier.weight(1f),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Switch(
-                checked = !stopped,
-                onCheckedChange = onToggle,
-                enabled = !busy,
-                colors = SwitchDefaults.colors(
-                    checkedTrackColor = colors.accent,
-                    checkedThumbColor = colors.onAccent,
-                    uncheckedTrackColor = colors.surfaceAlt,
-                    uncheckedThumbColor = colors.textDim,
-                    uncheckedBorderColor = colors.borderStrong
-                )
-            )
-        }
-    }
-}
-
-/** Color tone for a raw engine status. */
-private fun statusTone(raw: String): Tone = when {
-    raw.isBlank() || raw == "stopped" -> Tone.Neutral
-    raw.contains("failed") || raw.startsWith("conflict") || raw.startsWith("delete_conflict") ||
-        raw.startsWith("scan_delete_aborted") || raw.startsWith("root_missing") ||
-        raw.startsWith("root_unreadable") -> Tone.Danger
-    raw == "preparing" || raw == "ws:connecting" -> Tone.Warn
-    else -> Tone.Accent
-}
-
-/**
- * Maps raw engine status strings (for example `ws:synced` or `uploaded:notes.txt`) to readable
- * labels, falling back to the raw value for anything unknown.
- */
-@Composable
-private fun statusLabel(raw: String): String {
-    if (raw.isBlank()) return t("sync_status_idle")
-    val head = raw.substringBefore(':')
-    val tail = raw.substringAfter(':', missingDelimiterValue = "")
-    return when (head) {
-        "stopped" -> t("sync_off")
-        "paused" -> t("sync_paused")
-        "sync_now" -> t("status_sync_now")
-        "preparing" -> t("status_preparing")
-        "ws" -> when (tail) {
-            "connecting" -> t("status_connecting")
-            "connected" -> t("status_connected")
-            "synced" -> t("status_synced")
-            else -> raw
-        }
-        "started" -> t("status_started")
-        "already_started" -> t("status_already_started")
-        "uploaded" -> t("status_uploaded", tail)
-        "downloaded" -> t("status_downloaded", tail)
-        "deleted" -> t("status_deleted", tail)
-        "renamed" -> t("status_renamed", tail)
-        "merged" -> t("status_merged", tail)
-        "conflict" -> t("status_conflict", tail)
-        "delete_conflict" -> t("status_delete_conflict", tail)
-        "scan_delete_aborted" -> t("status_scan_delete_aborted")
-        "root_missing" -> t("status_root_missing")
-        "root_unreadable" -> t("status_root_unreadable")
-        "saf_synced" -> t("status_saf_synced", tail)
-        "saf_conflict" -> t("status_saf_conflict", tail)
-        "saf_permission_lost" -> t("status_saf_permission_lost")
-        "saf_unavailable" -> t("status_saf_unavailable")
-        "saf_mass_delete_guard" -> t("status_saf_mass_delete_guard")
-        "quota_exceeded" -> t("status_quota_exceeded")
-        "rate_limited" -> t("status_rate_limited")
-        "upload_paused" -> t("status_upload_paused", tail)
-        "delete_paused" -> t("status_delete_paused", tail)
-        "full_resync_started" -> t("status_full_resync")
-        "session_revoked" -> t("status_session_revoked")
-        "vault_deleted" -> t("status_vault_deleted")
-        "symlink_skipped" -> t("status_symlink_skipped", tail)
-        "path_normalized" -> t("status_path_normalized", tail)
-        "change_skipped" -> t("status_change_skipped")
-        "missing_blobs_repair" -> t("status_missing_blobs_repair", tail)
-        "path_collision", "path_case_collision" -> t("status_path_collision", tail)
-        else -> when {
-            // Transport failures arrive as *_failed:<localized message>
-            // (older builds embedded raw Ktor text); never show either
-            // verbatim — map to a localized, actionable label.
-            raw.contains("网络连接超时") || raw.contains("Socket timeout") ||
-                raw.contains("network_timeout") ->
-                t("status_failed", t("status_network_timeout"))
-            raw.contains("网络连接失败") || raw.contains("network_error") ->
-                t("status_failed", t("status_network_error"))
-            head.endsWith("_failed") -> t("status_generic_failed")
-            else -> raw
-        }
-    }
-}
-
-/**
- * Localizes one realtime-event line (`[vault name] raw-event`) by the
- * UI language: the vault name is kept verbatim, the event type goes
- * through [statusLabel], and unknown events degrade to the raw line.
- */
-@Composable
-private fun eventLabel(raw: String): String {
-    if (!raw.startsWith("[")) return statusLabel(raw)
-    val close = raw.indexOf("] ")
-    if (close < 0) return raw
-    val vaultName = raw.substring(1, close)
-    val event = raw.substring(close + 2)
-    return "[$vaultName] " + statusLabel(event)
-}
-
-@Composable
-private fun FilesHeader(
-    vaultName: String,
-    files: List<SyncFileEntry>,
-    busy: Boolean,
-    onFullResync: () -> Unit
-) {
-    val counts = remember(files) { files.count { !it.deleted } to files.count { it.deleted } }
-    SectionHeader(
-        title = t("files_title"),
-        subtitle = "$vaultName · " + t("files_n", counts.first) + " · " + t("trash_n", counts.second),
-        action = {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(AppTheme.spacing.xs)
-            ) {
-                TextButton(
-                    onClick = onFullResync,
-                    enabled = !busy
-                ) {
-                    Icon(
-                        Icons.Rounded.Refresh,
-                        contentDescription = null,
-                        modifier = Modifier.size(15.dp),
-                        tint = AppTheme.colors.accent
-                    )
-                    Spacer(Modifier.width(AppTheme.spacing.xs))
-                    Text(
-                        t("full_resync"),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = AppTheme.colors.accent
-                    )
-                }
-                StatusChip(
-                    text = "${files.size}",
-                    tone = Tone.Neutral,
-                    leadingIcon = Icons.Rounded.Description
-                )
-            }
-        }
-    )
-}
-
-@Composable
-private fun FileRow(entry: SyncFileEntry) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = AppTheme.spacing.sm),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
-            modifier = Modifier
-                .size(32.dp)
-                .clip(MaterialTheme.shapes.small)
-                .background(AppTheme.colors.surfaceAlt),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                if (entry.deleted) Icons.Rounded.History else Icons.Rounded.Description,
-                contentDescription = null,
-                tint = if (entry.deleted) AppTheme.colors.textFaint else AppTheme.colors.textDim,
-                modifier = Modifier.size(16.dp)
-            )
-        }
-        Spacer(Modifier.width(AppTheme.spacing.md))
-        Column(Modifier.weight(1f)) {
-            Text(
-                entry.path,
-                style = MaterialTheme.typography.bodyMedium,
-                color = if (entry.deleted) AppTheme.colors.textDim else AppTheme.colors.textMain,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                "rev ${entry.revision} · ${formatBytes(entry.sizeBytes)}",
-                style = monoStyle(11.sp),
-                color = AppTheme.colors.textFaint,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-        Spacer(Modifier.width(AppTheme.spacing.sm))
-        StatusChip(
-            text = if (entry.deleted) t("deleted") else t("synced"),
-            tone = if (entry.deleted) Tone.Danger else Tone.Accent
-        )
-    }
-}
-
-/** One recycle-bin entry: decrypted path, deletion time/size, restore actions. */
-@Composable
-private fun TrashRow(
-    entry: TrashEntry,
-    busy: Boolean,
-    onRestore: () -> Unit,
-    onRenameRestore: () -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = AppTheme.spacing.sm),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
-            modifier = Modifier
-                .size(32.dp)
-                .clip(MaterialTheme.shapes.small)
-                .background(AppTheme.colors.surfaceAlt),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                Icons.Rounded.History,
-                contentDescription = null,
-                tint = AppTheme.colors.textFaint,
-                modifier = Modifier.size(16.dp)
-            )
-        }
-        Spacer(Modifier.width(AppTheme.spacing.md))
-        Column(Modifier.weight(1f)) {
-            Text(
-                entry.path ?: t("trash_path_undecryptable"),
-                style = MaterialTheme.typography.bodyMedium,
-                color = AppTheme.colors.textDim,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                t(
-                    "trash_deleted_at",
-                    relativeTime(entry.deletedAt),
-                    formatBytes(entry.ciphertextBytes)
-                ),
-                style = monoStyle(11.sp),
-                color = AppTheme.colors.textFaint,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-        Spacer(Modifier.width(AppTheme.spacing.sm))
-        TextButton(onClick = onRenameRestore, enabled = !busy) {
-            Text(t("trash_restore_rename"), style = MaterialTheme.typography.labelMedium)
-        }
-        OutlinedButton(
-            onClick = onRestore,
-            enabled = !busy,
-            shape = MaterialTheme.shapes.small,
-            modifier = Modifier.height(40.dp)
-        ) {
-            Icon(Icons.Rounded.Restore, contentDescription = null, modifier = Modifier.size(15.dp))
-            Spacer(Modifier.width(AppTheme.spacing.xs))
-            Text(t("trash_restore"), style = MaterialTheme.typography.labelMedium)
-        }
-    }
-}
-
-/** `dir/name.txt` -> `dir/name (restored).txt`, a rename-restore starting point. */
-private fun suggestedRestorePath(path: String): String {
-    val dir = path.substringBeforeLast('/', missingDelimiterValue = "")
-    val name = path.substringAfterLast('/')
-    val dot = name.lastIndexOf('.')
-    val renamed = if (dot > 0) {
-        name.substring(0, dot) + " (restored)" + name.substring(dot)
-    } else {
-        "$name (restored)"
-    }
-    return if (dir.isEmpty()) renamed else "$dir/$renamed"
-}

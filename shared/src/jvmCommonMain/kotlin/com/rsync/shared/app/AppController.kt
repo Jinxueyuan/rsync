@@ -19,17 +19,12 @@ import com.rsync.shared.platformName
 import com.rsync.shared.network.serverOriginOrNull
 import com.rsync.shared.network.validateServerBaseUrl
 import com.rsync.shared.protocol.PatchVaultRequest
-import com.rsync.shared.protocol.PurgeRequest
-import com.rsync.shared.protocol.PurgeResponse
-import com.rsync.shared.protocol.RestoreRequest
 import com.rsync.shared.protocol.SessionDto
 import com.rsync.shared.protocol.VaultDto
 import com.rsync.shared.protocol.newDeviceId
 import com.rsync.shared.platform.onBackgroundSyncSettingsChanged
 import com.rsync.shared.platform.refreshBackgroundSyncService
-import com.rsync.shared.sync.SafBridge
 import com.rsync.shared.sync.SyncEngine
-import com.rsync.shared.sync.createSafBridge
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -69,18 +64,10 @@ class RsyncAppController(
     private var db: SyncDatabase? = null
     // One engine per concurrently synced vault; keys are kept in memory for retry.
     private val engines = ConcurrentHashMap<String, SyncEngine>()
-    // Android SAF mirror bridge per vault with a bound SAF folder (the
-    // engine still syncs the private mirror; the bridge reconciles it
-    // with the user-picked SAF tree). Always empty on desktop.
-    private val bridges = ConcurrentHashMap<String, SafBridge>()
-    // Per-vault sync activity by source, mirrored into
-    // AppState.syncingVaultIds (the FGS notification's authoritative
-    // "syncing" signal). Engine counts arrive via callback, bridge
-    // state via a collected StateFlow; both identity-checked so a
-    // stopped predecessor cannot clear its successor's activity.
+    // Per-vault engine sync activity counts, combined with SAF bridge
+    // activity into AppState.syncingVaultIds (the FGS notification's
+    // authoritative "syncing" signal).
     private val engineActivityCounts = ConcurrentHashMap<String, Int>()
-    private val bridgeActivity = ConcurrentHashMap<String, Boolean>()
-    private val bridgeActivityJobs = ConcurrentHashMap<String, Job>()
     private val vaultKeys = ConcurrentHashMap<String, ByteArray>()
 
     private val closed = AtomicBoolean(false)
@@ -99,6 +86,26 @@ class RsyncAppController(
     // composition (phase transitions cancel rememberCoroutineScope) cannot abort
     // long-running work such as engine startup or token persistence.
     private val actionScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    private val safBridges = SafBridgeCoordinator(
+        secure = secure,
+        actionScope = actionScope,
+        update = ::update,
+        errorKey = { key, arg -> errorKey(key, arg) },
+        onActivityChanged = ::publishSyncingVaults,
+        log = ::log
+    )
+
+    private val trashManager = VaultTrashManager(
+        getApi = { api },
+        getState = { _state.value },
+        update = ::update,
+        withVaultPathKeys = { vaultId, block -> withVaultPathKeys(vaultId, block) },
+        pullEngineNow = { vaultId -> engines[vaultId]?.pullNow() },
+        syncBridgeNow = { vaultId -> safBridges.syncNow(vaultId) },
+        refreshVaults = { client -> refreshVaultsInternal(client) },
+        log = ::log
+    )
 
     // Token persistence is serialized on a dedicated single-thread dispatcher:
     // onTokensChanged fires from arbitrary engine/WS/HTTP threads and must
@@ -213,12 +220,12 @@ class RsyncAppController(
     // createSafBridge returns null and the hooks are no-ops, so every
     // call site below is platform-agnostic.
 
-    private fun safUriKey(vaultId: String): String = "vault_saf_uri_$vaultId"
+    private fun safUriKey(vaultId: String): String = safBridges.safUriKey(vaultId)
 
     /** Republishes the union of engine/bridge activity into state. */
     private fun publishSyncingVaults() {
         val syncing = engineActivityCounts.filterValues { it > 0 }.keys +
-            bridgeActivity.filterValues { it }.keys
+            safBridges.activeVaultIds()
         update { state ->
             if (state.syncingVaultIds == syncing) state
             else state.copy(syncingVaultIds = syncing)
@@ -229,27 +236,9 @@ class RsyncAppController(
         if (engineActivityCounts.remove(vaultId) != null) publishSyncingVaults()
     }
 
-    private fun clearBridgeActivity(vaultId: String) {
-        bridgeActivityJobs.remove(vaultId)?.cancel()
-        if (bridgeActivity.remove(vaultId) != null) publishSyncingVaults()
-    }
+    private fun stopBridge(vaultId: String) = safBridges.stopBridge(vaultId)
 
-    /** Stops and drops the SAF bridge of [vaultId], if any. Files stay put. */
-    private fun stopBridge(vaultId: String) {
-        bridges.remove(vaultId)?.let { runCatching { it.stop() } }
-        clearBridgeActivity(vaultId)
-    }
-
-    private fun stopAllBridges() {
-        bridges.values.forEach { runCatching { it.stop() } }
-        bridges.clear()
-        bridgeActivityJobs.values.forEach { it.cancel() }
-        bridgeActivityJobs.clear()
-        if (bridgeActivity.isNotEmpty()) {
-            bridgeActivity.clear()
-            publishSyncingVaults()
-        }
-    }
+    private fun stopAllBridges() = safBridges.stopAllBridges()
 
     /** Stops and drops the engine of [vaultId]; true if one was running. */
     private fun stopEngine(vaultId: String): Boolean {
@@ -306,48 +295,14 @@ class RsyncAppController(
         }
     }
 
-    /** SAF tree URIs persisted for [vaultIds], as the state map shape. */
-    private suspend fun loadSafFolders(vaultIds: Collection<String>): Map<String, String> {
-        val result = mutableMapOf<String, String>()
-        for (id in vaultIds) {
-            secure.get(safUriKey(id))?.takeIf { it.isNotBlank() }?.let { result[id] = it }
-        }
-        return result
-    }
+    private suspend fun loadSafFolders(vaultIds: Collection<String>): Map<String, String> =
+        safBridges.loadSafFolders(vaultIds)
 
     /** Private mirror root for [vaultId] (saved root or the default). */
     private suspend fun mirrorRootPath(vaultId: String): String {
         secure.get("vault_root_$vaultId")?.let { return it }
         val home = System.getProperty("user.home") ?: "."
         return File(home, "RsyncVaults/$vaultId").absolutePath
-    }
-
-    /**
-     * Forwards one SAF bridge event into state: always into the event
-     * stream (except the periodic `saf_synced` heartbeat, which would
-     * flood it), and `saf_*` problems additionally as a localized
-     * warning banner (`err_warn_saf_*`). Bridge detail after ':' (a
-     * path, a count) stays in the event line, never in the banner.
-     */
-    private fun onSafEvent(vault: VaultDto, event: String) {
-        val head = event.substringBefore(':')
-        val warningKey = when (head) {
-            "saf_permission_lost" -> "err_warn_saf_permission_lost"
-            "saf_unavailable" -> "err_warn_saf_unavailable"
-            "saf_mass_delete_guard" -> "err_warn_saf_mass_delete_guard"
-            "saf_conflict" -> "err_warn_saf_conflict"
-            "saf_synced" -> null
-            else -> if (head.startsWith("saf_")) "err_warn_saf" else null
-        }
-        if (warningKey == null && head == "saf_synced") return
-        val tagged = ("[" + vault.name + "] " + event)
-            .let { if (it.length > 240) it.take(237) + "..." else it }
-        update { s ->
-            s.copy(
-                events = (listOf(tagged) + s.events).take(50),
-                error = warningKey?.let { errorKey(it, vault.name) } ?: s.error
-            )
-        }
     }
 
     /**
@@ -1577,40 +1532,9 @@ class RsyncAppController(
             )
         }
         newEngine.start()
-        if (safUri != null) {
-            // Bridge after engine start: its first reconciliation pass
-            // writes the mirror, and the running engine's watcher/scan
-            // picks those writes up like any local edit. A bridge that
-            // cannot start must not fail the open — the mirror keeps
-            // syncing and the warning tells the user SAF is not live.
-            try {
-                val bridge = createSafBridge(vault.id, safUri, root) { event ->
-                    onSafEvent(vault, event)
-                }
-                if (bridge != null) {
-                    bridges[vault.id] = bridge
-                    bridgeActivityJobs[vault.id] = actionScope.launch {
-                        bridge.isSyncing.collect { syncing ->
-                            if (bridges[vault.id] === bridge) {
-                                bridgeActivity[vault.id] = syncing
-                                publishSyncingVaults()
-                            }
-                        }
-                    }
-                    bridge.start()
-                } else if (platformName() == "android") {
-                    // Null on Android = unparseable URI (desktop has no
-                    // SAF and returns null by design).
-                    update { it.copy(error = errorKey("err_warn_saf_unavailable", vault.name)) }
-                    log("SAF 目录不可用，镜像继续同步: ${vault.name}")
-                }
-            } catch (e: Exception) {
-                bridges.remove(vault.id)
-                clearBridgeActivity(vault.id)
-                update { it.copy(error = errorKey("err_warn_saf", vault.name)) }
-                log("SAF 桥启动失败，镜像继续同步: ${vault.name} ${e::class.simpleName}")
-            }
-        }
+        // Bridge after engine start: its first reconciliation pass writes
+        // the mirror, and the running engine's watcher/scan picks it up.
+        safBridges.startBridgeIfBound(vault, safUri, root)
         if (_state.value.syncPaused) {
             // A pause landed while this open was in flight (explicit
             // opens clear the pause first, so this is the race): honor
@@ -1773,68 +1697,8 @@ class RsyncAppController(
         update { it.copy(error = null) }
     }
 
-    /**
-     * `history/purge` is step-up gated: the access token must have been
-     * issued within the last 600 s, otherwise the server answers
-     * `403 step_up_required` before doing any work. Per protocol the
-     * client refreshes once and retries; the purge itself was not
-     * executed, so replaying it after refresh is safe. A second refusal
-     * (or a failed refresh) surfaces as [AppErrorException]
-     * `err_step_up_required` so the UI can guide an explicit retry
-     * instead of a generic auth failure.
-     */
-    private suspend fun purgeWithStepUpRetry(
-        client: ApiClient,
-        vaultId: String,
-        request: PurgeRequest
-    ): PurgeResponse {
-        try {
-            return client.purge(vaultId, request)
-        } catch (e: ApiException) {
-            if (e.code != "step_up_required") throw e
-        }
-        try {
-            client.forceRefresh()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            throw AppErrorException("err_step_up_required")
-        }
-        return try {
-            client.purge(vaultId, request)
-        } catch (e: ApiException) {
-            if (e.code == "step_up_required") {
-                throw AppErrorException("err_step_up_required")
-            }
-            throw e
-        }
-    }
-
     override suspend fun purgeHistory(vault: VaultDto, mode: String, days: Int?, keepCount: Int?, dryRun: Boolean) {
-        runBusy {
-            val client = api ?: throw AppErrorException("err_not_logged_in")
-            if (vault.id in _state.value.deletedVaultIds) {
-                throw AppErrorException("err_vault_deleted", vault.name)
-            }
-            val resp = try {
-                purgeWithStepUpRetry(
-                    client,
-                    vault.id,
-                    PurgeRequest(mode = mode, days = days, keepCount = keepCount, dryRun = dryRun)
-                )
-            } catch (e: ApiException) {
-                if (e.code == "step_up_required") {
-                    update { it.copy(stepUpRequired = true) }
-                }
-                throw e
-            }
-            update { it.copy(stepUpRequired = false) }
-            log(
-                if (dryRun) "预估清理 ${resp.deletedVersions} 个版本，可释放 ${resp.reclaimableBytes} 字节"
-                else "已安排清理 ${resp.deletedVersions} 个版本，预计释放 ${resp.reclaimableBytes} 字节"
-            )
-            if (!dryRun) refreshVaultsInternal(client)
-        }
+        runBusy { trashManager.purgeHistory(vault, mode, days, keepCount, dryRun) }
     }
 
     /**
@@ -1865,158 +1729,15 @@ class RsyncAppController(
     }
 
     override suspend fun loadTrash(vaultId: String, append: Boolean) {
-        runBusy {
-            val client = api ?: throw AppErrorException("err_not_logged_in")
-            val current = _state.value
-            val cursor = if (append && current.trashVaultId == vaultId) {
-                current.trashItems.lastOrNull()
-            } else {
-                null
-            }
-            val page = client.deleted(
-                vaultId = vaultId,
-                beforeDeletedAt = cursor?.deletedAt,
-                beforeFileId = cursor?.fileId,
-                limit = TRASH_PAGE_SIZE
-            )
-            val entries = withVaultPathKeys(vaultId) { pathKey, _ ->
-                page.items.map { item ->
-                    TrashEntry(
-                        fileId = item.fileId,
-                        // One undecryptable entry must not hide the rest
-                        // of the bin; the UI shows a placeholder and
-                        // rename-restore remains available.
-                        path = try {
-                            E2eeEngine.decryptPath(pathKey, vaultId, item.fileId, item.encryptedPath)
-                        } catch (_: Exception) {
-                            null
-                        },
-                        lastContentVersionId = item.lastContentVersionId,
-                        currentRevision = item.currentRevision,
-                        ciphertextBytes = item.ciphertextBytes,
-                        deletedAt = item.deletedAt
-                    )
-                }
-            }
-            update { state ->
-                val base = if (append && state.trashVaultId == vaultId) {
-                    state.trashItems
-                } else {
-                    emptyList()
-                }
-                // Dedupe by fileId: a restore/purge racing the page fetch
-                // (or a repeated append) must not show an entry twice.
-                val merged = (base + entries).distinctBy { it.fileId }
-                state.copy(
-                    trashVaultId = vaultId,
-                    trashItems = merged,
-                    trashHasMore = page.hasMore,
-                    trashConflictFileId = state.trashConflictFileId
-                        ?.takeIf { id -> merged.any { it.fileId == id } }
-                )
-            }
-        }
+        runBusy { trashManager.loadTrash(vaultId, append) }
     }
 
     override suspend fun restoreTrashItem(vaultId: String, fileId: String, newPath: String?) {
-        runBusy {
-            val client = api ?: throw AppErrorException("err_not_logged_in")
-            val entry = _state.value.trashItems.firstOrNull {
-                it.fileId == fileId && _state.value.trashVaultId == vaultId
-            } ?: throw AppErrorException("err_trash_item_gone")
-            val renameTo = newPath?.trim()?.takeIf { it.isNotEmpty() && it != entry.path }
-            // Override path/hash must be provided as a pair (protocol
-            // 5.3); both are derived locally under the vault key.
-            val override = renameTo?.let { target ->
-                try {
-                    withVaultPathKeys(vaultId) { pathKey, pathMacKey ->
-                        val normalized = E2eeEngine.normalizePath(target)
-                        E2eeEngine.encryptPath(pathKey, vaultId, fileId, normalized) to
-                            E2eeEngine.pathHash(pathMacKey, normalized)
-                    }
-                } catch (e: CryptoException) {
-                    throw AppErrorException("err_restore_path_invalid")
-                }
-            }
-            try {
-                client.restore(
-                    vaultId,
-                    fileId,
-                    RestoreRequest(
-                        targetVersionId = entry.lastContentVersionId,
-                        expectedRevision = entry.currentRevision,
-                        overrideEncryptedPath = override?.first,
-                        overridePathHash = override?.second,
-                        deviceId = _state.value.deviceId
-                    )
-                )
-            } catch (e: ApiException) {
-                if (e.code == "path_conflict") {
-                    // An active file occupies the target path: flag the
-                    // entry so the UI opens rename-restore for it.
-                    update { it.copy(trashConflictFileId = fileId) }
-                    throw AppErrorException("err_restore_path_conflict")
-                }
-                throw e
-            }
-            update { state ->
-                state.copy(
-                    trashItems = state.trashItems.filterNot { it.fileId == fileId },
-                    trashConflictFileId = state.trashConflictFileId
-                        ?.takeIf { it != fileId }
-                )
-            }
-            log("已从回收站恢复: ${renameTo ?: entry.path ?: fileId}")
-            // The server broadcasts cursor_advanced excluding the
-            // originating device, so our own restore never triggers a
-            // WS pull; without pulling explicitly here the file would
-            // only reappear at the periodic fallback (up to 5 minutes
-            // while WS is healthy). Pull now, then kick the SAF bridge
-            // so the restored file is exported to the user's folder
-            // immediately instead of at its next periodic round.
-            engines[vaultId]?.pullNow()
-            bridges[vaultId]?.syncNow()
-            refreshVaultsInternal(client)
-        }
+        runBusy { trashManager.restoreTrashItem(vaultId, fileId, newPath) }
     }
 
     override suspend fun emptyTrash(vaultId: String) {
-        runBusy {
-            val client = api ?: throw AppErrorException("err_not_logged_in")
-            val resp = try {
-                purgeWithStepUpRetry(
-                    client,
-                    vaultId,
-                    PurgeRequest(mode = "deleted_only", dryRun = false)
-                )
-            } catch (e: AppErrorException) {
-                if (e.key == "err_step_up_required") {
-                    // Keep an explicit retry entry in the UI; the bin was
-                    // not emptied.
-                    update { it.copy(trashStepUpRetryVaultId = vaultId) }
-                }
-                throw e
-            }
-            update { state ->
-                state.copy(
-                    trashItems = if (state.trashVaultId == vaultId) {
-                        emptyList()
-                    } else {
-                        state.trashItems
-                    },
-                    trashHasMore = if (state.trashVaultId == vaultId) {
-                        false
-                    } else {
-                        state.trashHasMore
-                    },
-                    trashConflictFileId = null,
-                    trashStepUpRetryVaultId = state.trashStepUpRetryVaultId
-                        ?.takeIf { it != vaultId }
-                )
-            }
-            log("已清空回收站，安排清理 ${resp.deletedVersions} 个版本，预计释放 ${resp.reclaimableBytes} 字节")
-            refreshVaultsInternal(client)
-        }
+        runBusy { trashManager.emptyTrash(vaultId) }
     }
 
     override suspend fun updatePolicy(vault: VaultDto, retentionDays: Int, maxVersions: Int) {
@@ -2383,7 +2104,7 @@ class RsyncAppController(
                 update { s ->
                     s.copy(skippedChangesByVault = s.skippedChangesByVault - vaultId)
                 }
-                bridges[vaultId]?.syncNow()
+                safBridges.syncNow(vaultId)
                 db?.let { scheduleFileListRefresh(vaultId, it) }
                 api?.let { refreshVaultsInternal(it) }
                 log("已完成全量快照校准")
@@ -2399,7 +2120,7 @@ class RsyncAppController(
             return
         }
         engines.values.forEach { runCatching { it.syncNow() } }
-        bridges.values.forEach { runCatching { it.syncNow() } }
+        safBridges.syncAllNow()
         if (engines.isEmpty() && _state.value.backgroundSyncEnabled) {
             // Service "sync now" with nothing open yet (e.g. the boot
             // ensure failed offline): open unlocked spaces first.
@@ -2578,7 +2299,6 @@ class RsyncAppController(
 
     private companion object {
         const val FILE_REFRESH_COALESCE_MS = 200L
-        const val TRASH_PAGE_SIZE = 50
         const val SILENT_REFRESH_DEBOUNCE_MS = 5_000L
         const val ENSURE_INIT_WAIT_MS = 30_000
     }
