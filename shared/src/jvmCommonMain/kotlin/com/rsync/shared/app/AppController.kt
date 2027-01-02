@@ -113,6 +113,51 @@ class RsyncAppController(
         update = ::update
     )
 
+    private val authSessions = AuthSessionCoordinator(
+        secure = secure,
+        getApi = { api },
+        getState = { _state.value },
+        update = ::update,
+        ensureClient = ::ensureClient,
+        resolveSubmitTurnstileToken = ::resolveSubmitTurnstileToken,
+        invalidateServerConfigAfterAuthFailure = ::invalidateServerConfigAfterAuthFailure,
+        flushTokenPersistence = ::flushTokenPersistence,
+        accountScopeFor = ::accountScopeFor,
+        clearAccountKeysIfChanged = { previousScope, newScope ->
+            if (previousScope != null && previousScope != newScope) {
+                clearStoredVaultKeys(previousScope, loadUnlockedVaultIds(previousScope))
+            }
+        },
+        onSessionEstablished = { uid, scope ->
+            userId = uid
+            accountScope = scope
+            sessionRevokedHandling.set(false)
+        },
+        refreshVaults = ::refreshVaultsInternal,
+        refreshBackgroundServiceIfEnabled = ::refreshBackgroundServiceIfEnabled,
+        log = ::log,
+        silentRefreshDebounceMs = SILENT_REFRESH_DEBOUNCE_MS
+    )
+
+    private val vaultKeyOps = VaultKeyOperationsCoordinator(
+        getApi = { api },
+        getState = { _state.value },
+        update = ::update,
+        keyEnvelopeService = ::keyEnvelopeService,
+        getInMemoryVaultKey = { vaultId -> vaultKeys[vaultId] },
+        storeVaultKey = ::storeVaultKey,
+        loadVaultKey = ::loadVaultKey,
+        noteVaultKeyInfo = ::noteVaultKeyInfo,
+        clearPauseForExplicitOpen = ::clearPauseForExplicitOpen,
+        openVaultInternal = { vault, key, navigateToSync ->
+            openVaultInternal(vault, key, navigateToSync = navigateToSync)
+        },
+        isVaultEngineRunning = { vaultId -> engines.containsKey(vaultId) },
+        refreshVaults = ::refreshVaultsInternal,
+        errorKey = ::errorKey,
+        log = ::log
+    )
+
     // Token persistence is serialized on a dedicated single-thread dispatcher:
     // onTokensChanged fires from arbitrary engine/WS/HTTP threads and must
     // neither block them (runBlocking) nor let a later clear be overtaken by
@@ -202,8 +247,6 @@ class RsyncAppController(
     // Silent (tab-switch) refresh debounce timestamps.
     @Volatile
     private var lastVaultRefreshAtMs = 0L
-    @Volatile
-    private var lastSessionsRefreshAtMs = 0L
 
     /** Atomic CAS update; safe from engine/WS threads racing the UI. */
     private fun update(block: (AppState) -> AppState) {
@@ -834,148 +877,19 @@ class RsyncAppController(
     }
 
     override suspend fun login(email: String, password: String, turnstileToken: String, deviceName: String) {
-        runBusy {
-            val token = resolveSubmitTurnstileToken(turnstileToken)
-            // Remember whose stored keys are on disk before switching, so a
-            // different account signing in cannot inherit them.
-            val previousScope = accountScopeFor(
-                secure.get("email") ?: "",
-                secure.get("token_origin")?.let { serverOriginOrNull(it) } ?: ""
-            )
-            val client = ensureClient()
-            val resp = try {
-                client.login(
-                    email = email.trim(),
-                    password = password,
-                    turnstileToken = token,
-                    deviceId = _state.value.deviceId,
-                    deviceName = deviceName.ifBlank { "rsync " + platformName() }
-                )
-            } catch (e: ApiException) {
-                invalidateServerConfigAfterAuthFailure()
-                throw e
-            }
-            // Token writes are queued asynchronously; land them before the
-            // (possibly new) server address/email so a crash cannot pair
-            // new tokens with the old origin binding.
-            flushTokenPersistence()
-            secure.put("base_url", client.baseUrl)
-            secure.put("email", resp.user.email)
-            secure.put("user_id", resp.user.id)
-            userId = resp.user.id
-            val newScope = accountScopeFor(resp.user.email, client.origin)
-            if (previousScope != null && previousScope != newScope) {
-                clearStoredVaultKeys(previousScope, loadUnlockedVaultIds(previousScope))
-            }
-            accountScope = newScope
-            sessionRevokedHandling.set(false)
-            update {
-                it.copy(
-                    email = resp.user.email, userId = resp.user.id, offline = false,
-                    authNotice = null, deletedVaultIds = emptySet(),
-                    stepUpRequired = false, quotaExceeded = false
-                )
-            }
-            refreshVaultsInternal(client)
-            update { it.copy(phase = AppPhase.VAULTS, selectedTab = MainTab.SPACES, offline = false) }
-            // A fresh session un-stops the background service that
-            // lock/logout/initialize mirrored as paused.
-            refreshBackgroundServiceIfEnabled()
-        }
+        runBusy { authSessions.login(email, password, turnstileToken, deviceName) }
     }
 
     override suspend fun register(email: String, password: String, turnstileToken: String, deviceName: String) {
-        runBusy {
-            val token = resolveSubmitTurnstileToken(turnstileToken)
-            // Remember whose stored keys are on disk before switching, so a
-            // different account signing in cannot inherit them.
-            val previousScope = accountScopeFor(
-                secure.get("email") ?: "",
-                secure.get("token_origin")?.let { serverOriginOrNull(it) } ?: ""
-            )
-            val client = ensureClient()
-            val outcome = try {
-                client.register(
-                    email = email.trim(),
-                    password = password,
-                    turnstileToken = token,
-                    deviceId = _state.value.deviceId,
-                    deviceName = deviceName.ifBlank { "rsync " + platformName() }
-                )
-            } catch (e: ApiException) {
-                invalidateServerConfigAfterAuthFailure()
-                throw e
-            }
-            if (outcome is RegisterOutcome.VerificationRequired) {
-                // Account created, no session until the email link is
-                // clicked. Remember address+email for the sign-in that
-                // follows verification; store no tokens/user id.
-                secure.put("base_url", client.baseUrl)
-                secure.put("email", email.trim())
-                update {
-                    it.copy(
-                        phase = AppPhase.AUTH,
-                        email = email.trim(),
-                        emailVerificationEnabled = true,
-                        authNotice = "auth_verification_required",
-                        offline = false
-                    )
-                }
-                return@runBusy
-            }
-            val resp = (outcome as RegisterOutcome.Authenticated).auth
-            // Token writes are queued asynchronously; land them before the
-            // (possibly new) server address/email so a crash cannot pair
-            // new tokens with the old origin binding.
-            flushTokenPersistence()
-            secure.put("base_url", client.baseUrl)
-            secure.put("email", resp.user.email)
-            secure.put("user_id", resp.user.id)
-            userId = resp.user.id
-            val newScope = accountScopeFor(resp.user.email, client.origin)
-            if (previousScope != null && previousScope != newScope) {
-                clearStoredVaultKeys(previousScope, loadUnlockedVaultIds(previousScope))
-            }
-            accountScope = newScope
-            sessionRevokedHandling.set(false)
-            update {
-                it.copy(
-                    email = resp.user.email, userId = resp.user.id, offline = false,
-                    authNotice = null, deletedVaultIds = emptySet(),
-                    stepUpRequired = false, quotaExceeded = false
-                )
-            }
-            refreshVaultsInternal(client)
-            update { it.copy(phase = AppPhase.VAULTS, selectedTab = MainTab.SPACES, offline = false) }
-            // A fresh session un-stops the background service that
-            // lock/logout/initialize mirrored as paused.
-            refreshBackgroundServiceIfEnabled()
-        }
+        runBusy { authSessions.register(email, password, turnstileToken, deviceName) }
     }
 
     override suspend fun resendVerificationEmail(email: String) {
-        runBusy {
-            val trimmed = email.trim()
-            if (trimmed.isEmpty()) throw AppErrorException("err_email_required")
-            // Same client/address handling as login: a changed server
-            // address clears the old server's tokens before any request.
-            val client = ensureClient()
-            client.resendVerificationEmail(trimmed)
-            // The endpoint always answers generic success; the notice is
-            // worded conditionally and must not imply the account exists.
-            update { it.copy(authNotice = "auth_resend_sent", offline = false) }
-        }
+        runBusy { authSessions.resendVerificationEmail(email) }
     }
 
     override suspend fun forgotPassword(email: String, turnstileToken: String) {
-        runBusy {
-            val trimmed = email.trim()
-            if (trimmed.isEmpty()) throw AppErrorException("err_email_required")
-            val token = resolveSubmitTurnstileToken(turnstileToken)
-            val client = ensureClient()
-            client.forgotPassword(trimmed, token)
-            update { it.copy(authNotice = "auth_forgot_sent", offline = false) }
-        }
+        runBusy { authSessions.forgotPassword(email, turnstileToken) }
     }
 
     override suspend fun refreshVaults(silent: Boolean) {
@@ -1016,71 +930,16 @@ class RsyncAppController(
 
     override suspend fun createVault(name: String, passphrase: String): CreatedVaultInfo? {
         var result: CreatedVaultInfo? = null
-        runBusy {
-            if (passphrase.length < 8) throw AppErrorException("err_passphrase_too_short")
-            val client = api ?: throw AppErrorException("err_not_logged_in")
-            val created = keyEnvelopeService(client).createVault(
-                name.trim().ifEmpty { "我的 Vault" }, passphrase
-            )
-            try {
-                storeVaultKey(created.vault.id, created.vaultKey)
-            } finally {
-                created.vaultKey.fill(0)
-            }
-            noteVaultKeyInfo(created.vault.id, created.keyVersion, created.recoveryEnrolled)
-            update {
-                it.copy(
-                    pendingRecoveryKey = PendingRecoveryKey(
-                        vaultId = created.vault.id,
-                        displayKey = created.recoveryKeyDisplay,
-                        enrolled = created.recoveryEnrolled,
-                        keyVersion = created.keyVersion,
-                        warningKey = created.warningKey
-                    ),
-                    // Degradation (recovery not enrolled / still v1) must be
-                    // visible even before the UI renders the key dialog.
-                    error = created.warningKey?.let { w -> errorKey(w) } ?: it.error
-                )
-            }
-            refreshVaultsInternal(client)
-            log("已创建 Vault: ${created.vault.name} (key_version=${created.keyVersion})")
-            result = CreatedVaultInfo(
-                vault = created.vault,
-                recoveryKeyDisplay = created.recoveryKeyDisplay,
-                recoveryEnrolled = created.recoveryEnrolled,
-                keyVersion = created.keyVersion,
-                warningKey = created.warningKey
-            )
-        }
+        runBusy { result = vaultKeyOps.createVault(name, passphrase) }
         return result
     }
 
     override fun acknowledgeRecoveryKey(vaultId: String) {
-        update {
-            if (it.pendingRecoveryKey?.vaultId == vaultId) {
-                it.copy(pendingRecoveryKey = null)
-            } else {
-                it
-            }
-        }
+        vaultKeyOps.acknowledgeRecoveryKey(vaultId)
     }
 
     override suspend fun unlockAndOpen(vault: VaultDto, passphrase: String) {
-        runBusy {
-            clearPauseForExplicitOpen()
-            val client = api ?: throw AppErrorException("err_not_logged_in")
-            // Unlocks and, for v1 / carried-over wraps, best-effort rotates
-            // to a fresh AAD-bound envelope; upgrade failure is a warning,
-            // never a blocked unlock.
-            val outcome = keyEnvelopeService(client).unlockAndUpgrade(vault.id, passphrase)
-            storeVaultKey(vault.id, outcome.vaultKey)
-            noteVaultKeyInfo(vault.id, outcome.keyVersion, outcome.hasRecoveryEnvelope)
-            openVaultInternal(vault, outcome.vaultKey)
-            outcome.upgradeWarningKey?.let { warning ->
-                update { it.copy(error = errorKey(warning)) }
-                log("密钥信封升级未完成，下次解锁重试: ${vault.name}")
-            }
-        }
+        runBusy { vaultKeyOps.unlockAndOpen(vault, passphrase) }
     }
 
     override suspend fun recoverWithRecoveryKey(
@@ -1088,42 +947,11 @@ class RsyncAppController(
         recoveryKey: String,
         newPassphrase: String
     ) {
-        runBusy {
-            if (newPassphrase.length < 8) throw AppErrorException("err_passphrase_too_short")
-            val client = api ?: throw AppErrorException("err_not_logged_in")
-            val recovered = keyEnvelopeService(client)
-                .recoverWithRecoveryKey(vaultId, recoveryKey, newPassphrase)
-            try {
-                storeVaultKey(vaultId, recovered.vaultKey)
-            } finally {
-                recovered.vaultKey.fill(0)
-            }
-            noteVaultKeyInfo(vaultId, recovered.keyVersion, hasRecovery = true)
-            refreshVaultsInternal(client)
-            log("已用恢复密钥重置主口令: $vaultId")
-        }
+        runBusy { vaultKeyOps.recoverWithRecoveryKey(vaultId, recoveryKey, newPassphrase) }
     }
 
     override suspend fun enrollRecoveryKey(vaultId: String, passphrase: String?) {
-        runBusy {
-            val client = api ?: throw AppErrorException("err_not_logged_in")
-            val key = vaultKeys[vaultId] ?: loadVaultKey(vaultId)
-                ?: throw AppErrorException("err_need_passphrase")
-            val enrolled = keyEnvelopeService(client)
-                .enrollRecoveryKey(vaultId, key, passphrase)
-            noteVaultKeyInfo(vaultId, enrolled.keyVersion, hasRecovery = true)
-            update {
-                it.copy(
-                    pendingRecoveryKey = PendingRecoveryKey(
-                        vaultId = vaultId,
-                        displayKey = enrolled.recoveryKeyDisplay,
-                        enrolled = true,
-                        keyVersion = enrolled.keyVersion
-                    )
-                )
-            }
-            log("已登记恢复密钥: $vaultId")
-        }
+        runBusy { vaultKeyOps.enrollRecoveryKey(vaultId, passphrase) }
     }
 
     override suspend fun changePassphrase(
@@ -1133,29 +961,12 @@ class RsyncAppController(
         recoveryKey: String?
     ) {
         runBusy {
-            if (newPassphrase.length < 8) throw AppErrorException("err_passphrase_too_short")
-            val client = api ?: throw AppErrorException("err_not_logged_in")
-            val rawRecovery = recoveryKey?.takeIf { it.isNotBlank() }
-                ?.let { RecoveryKey.decode(it) }
-            try {
-                val outcome = keyEnvelopeService(client).changePassphrase(
-                    vaultId, oldPassphrase, newPassphrase, rawRecovery
-                )
-                noteVaultKeyInfo(vaultId, outcome.keyVersion, outcome.hasRecoveryEnvelope)
-            } finally {
-                rawRecovery?.fill(0)
-            }
-            log("已修改主口令: $vaultId")
+            vaultKeyOps.changePassphrase(vaultId, oldPassphrase, newPassphrase, recoveryKey)
         }
     }
 
     override suspend fun openWithStoredKey(vault: VaultDto) {
-        runBusy {
-            clearPauseForExplicitOpen()
-            val key = loadVaultKey(vault.id) ?: throw AppErrorException("err_need_passphrase")
-            E2eeEngine.ensureInitialized()
-            openVaultInternal(vault, key)
-        }
+        runBusy { vaultKeyOps.openWithStoredKey(vault) }
     }
 
     private suspend fun storeVaultKey(vaultId: String, key: ByteArray) {
@@ -1546,15 +1357,7 @@ class RsyncAppController(
     }
 
     override suspend fun updatePolicy(vault: VaultDto, retentionDays: Int, maxVersions: Int) {
-        runBusy {
-            val client = api ?: throw AppErrorException("err_not_logged_in")
-            client.patchVault(
-                vault.id,
-                PatchVaultRequest(retentionDays = retentionDays, maxVersions = maxVersions)
-            )
-            refreshVaultsInternal(client)
-            log("已更新保留策略 ${vault.name}: ${retentionDays}天 / ${maxVersions}版本")
-        }
+        runBusy { vaultKeyOps.updatePolicy(vault, retentionDays, maxVersions) }
     }
 
     override suspend fun deleteVault(vault: VaultDto) {
@@ -1628,22 +1431,12 @@ class RsyncAppController(
     }
 
     override suspend fun loadSessions(silent: Boolean) {
-        if (silent && System.currentTimeMillis() - lastSessionsRefreshAtMs < SILENT_REFRESH_DEBOUNCE_MS) return
-        runBusy(silent = silent) {
-            val client = api ?: throw AppErrorException("err_not_logged_in")
-            val sessions = client.listSessions()
-            lastSessionsRefreshAtMs = System.currentTimeMillis()
-            update { it.copy(sessions = sessions) }
-        }
+        if (authSessions.shouldSkipSilentSessionsRefresh(silent)) return
+        runBusy(silent = silent) { authSessions.loadSessions() }
     }
 
     override suspend fun revokeSession(sessionId: String) {
-        runBusy {
-            val client = api ?: throw AppErrorException("err_not_logged_in")
-            client.revokeSession(sessionId)
-            update { it.copy(sessions = it.sessions.filterNot { s -> s.id == sessionId }) }
-            log("已吊销设备会话 $sessionId")
-        }
+        runBusy { authSessions.revokeSession(sessionId) }
     }
 
     override suspend fun retryVault(vaultId: String) {
@@ -1802,20 +1595,7 @@ class RsyncAppController(
             update { it.copy(error = errorKey("err_name_empty")) }
             return
         }
-        runBusy {
-            val client = api ?: throw AppErrorException("err_not_logged_in")
-            client.patchVault(vault.id, PatchVaultRequest(name = name))
-            refreshVaultsInternal(client)
-            log("已重命名空间: " + vault.name + " -> " + name)
-            // Restart the engine so events and the open list use the new name.
-            if (engines.containsKey(vault.id)) {
-                val key = vaultKeys[vault.id] ?: loadVaultKey(vault.id)
-                    ?: throw AppErrorException("err_need_passphrase")
-                val updated = _state.value.vaults.firstOrNull { it.id == vault.id }
-                    ?: throw AppErrorException("err_vault_not_found")
-                openVaultInternal(updated, key, navigateToSync = false)
-            }
-        }
+        runBusy { vaultKeyOps.renameVault(vault, name) }
     }
 
     override suspend fun setSafFolder(vaultId: String, treeUri: String?) {
