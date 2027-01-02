@@ -345,3 +345,95 @@ internal fun SyncEventsHeader(
         }
     )
 }
+
+/** Search bar, sort selector, and live count for the active vault's recycle bin. */
+@Composable
+internal fun SyncTrashFilterBar(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    sortOrder: TrashSortOrder,
+    onSortOrderChange: (TrashSortOrder) -> Unit,
+    filteredCount: Int,
+    totalCount: Int
+) {
+    var sortMenuExpanded by remember { mutableStateOf(false) }
+    Column(verticalArrangement = Arrangement.spacedBy(AppTheme.spacing.sm)) {
+        AppTextField(
+            value = query,
+            onValueChange = onQueryChange,
+            label = t("trash_search_hint"),
+            modifier = Modifier.fillMaxWidth(),
+            leadingIcon = Icons.Rounded.Search,
+            trailingIcon = if (query.isNotEmpty()) {
+                {
+                    IconButton(onClick = { onQueryChange("") }) {
+                        Icon(
+                            Icons.Rounded.Close,
+                            contentDescription = t("clear_search"),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            } else {
+                null
+            }
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box {
+                val sortOptions = listOf(
+                    TrashSortOrder.DELETED_DESC to t("trash_sort_deleted_desc"),
+                    TrashSortOrder.NAME_ASC to t("sort_name_asc"),
+                    TrashSortOrder.SIZE_DESC to t("sort_size_desc")
+                )
+                val currentSortLabel = sortOptions.first { it.first == sortOrder }.second
+                AssistChip(
+                    onClick = { sortMenuExpanded = true },
+                    label = { Text(currentSortLabel, style = MaterialTheme.typography.labelMedium) },
+                    leadingIcon = {
+                        Icon(
+                            Icons.Rounded.SwapVert,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                )
+                DropdownMenu(
+                    expanded = sortMenuExpanded,
+                    onDismissRequest = { sortMenuExpanded = false }
+                ) {
+                    sortOptions.forEach { (order, label) ->
+                        DropdownMenuItem(
+                            text = { Text(label) },
+                            trailingIcon = if (sortOrder == order) {
+                                {
+                                    Icon(
+                                        Icons.Rounded.Check,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            onClick = {
+                                onSortOrderChange(order)
+                                sortMenuExpanded = false
+                            }
+                        )
+                    }
+                }
+            }
+            if (query.isNotBlank()) {
+                Text(
+                    t("trash_showing_count", filteredCount, totalCount),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}

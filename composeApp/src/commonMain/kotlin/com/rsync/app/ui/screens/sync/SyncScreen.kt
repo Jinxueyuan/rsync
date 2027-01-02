@@ -34,6 +34,7 @@ import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.rsync.app.LocalShowSnackbar
 import com.rsync.app.plainTextClipEntry
 import com.rsync.app.t
 import com.rsync.app.ui.components.AppCard
@@ -60,6 +61,12 @@ import kotlinx.coroutines.launch
 fun SyncScreen(controller: RsyncController, state: AppState) {
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboard.current
+    val showSnackbar = LocalShowSnackbar.current
+    val syncTriggeredText = t("snackbar_sync_triggered")
+    val syncPausedText = t("snackbar_sync_paused")
+    val syncResumedText = t("snackbar_sync_resumed")
+    val logsCopiedText = t("snackbar_logs_copied")
+    val restoreStartedText = t("snackbar_trash_restore_started")
     val activeId = state.activeVaultId ?: state.selectedVault?.id
     val vault = state.selectedVault
     val vaultFiles = remember(state.files, activeId) { state.files.filter { it.vaultId == activeId } }
@@ -76,6 +83,11 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
     }
     val filteredFiles = remember(vaultFiles, fileQuery, fileFilter, fileSort) {
         filterAndSortSyncFiles(vaultFiles, fileQuery, fileFilter, fileSort)
+    }
+    var trashQuery by remember(activeId) { mutableStateOf("") }
+    var trashSort by remember(activeId) { mutableStateOf(TrashSortOrder.DELETED_DESC) }
+    val filteredTrash = remember(state.trashItems, trashQuery, trashSort) {
+        filterAndSortTrashEntries(state.trashItems, trashQuery, trashSort)
     }
     var renameTarget by remember { mutableStateOf<TrashEntry?>(null) }
     var renameDraft by remember { mutableStateOf("") }
@@ -198,8 +210,15 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
             item(key = "sync-actions") {
                 SyncQuickActionsBar(
                     syncPaused = state.syncPaused,
-                    onTogglePause = { controller.setSyncPaused(!state.syncPaused) },
-                    onSyncNow = { controller.syncNow() }
+                    onTogglePause = {
+                        val nextPaused = !state.syncPaused
+                        controller.setSyncPaused(nextPaused)
+                        showSnackbar(if (nextPaused) syncPausedText else syncResumedText)
+                    },
+                    onSyncNow = {
+                        controller.syncNow()
+                        showSnackbar(syncTriggeredText)
+                    }
                 )
             }
         }
@@ -322,6 +341,18 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
                     }
                 }
             }
+            if (state.trashVaultId == vault.id && state.trashItems.size > 1) {
+                item(key = "trash-filter") {
+                    SyncTrashFilterBar(
+                        query = trashQuery,
+                        onQueryChange = { trashQuery = it },
+                        sortOrder = trashSort,
+                        onSortOrderChange = { trashSort = it },
+                        filteredCount = filteredTrash.size,
+                        totalCount = state.trashItems.size
+                    )
+                }
+            }
             if (state.trashVaultId == vault.id && state.trashItems.isEmpty()) {
                 item(key = "trash-empty") {
                     EmptyStateView(
@@ -330,12 +361,23 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
                         message = t("trash_empty_desc")
                     )
                 }
+            } else if (state.trashVaultId == vault.id && filteredTrash.isEmpty()) {
+                item(key = "trash-filter-empty") {
+                    EmptyStateView(
+                        icon = Icons.Rounded.Search,
+                        title = t("no_matching_trash"),
+                        message = trashQuery.ifBlank { t("trash_empty_desc") },
+                        actionLabel = t("reset_filter"),
+                        onAction = { trashQuery = "" }
+                    )
+                }
             } else if (state.trashVaultId == vault.id) {
-                items(state.trashItems, key = { "trash-" + it.fileId }) { entry ->
+                items(filteredTrash, key = { "trash-" + it.fileId }) { entry ->
                     TrashRow(
                         entry = entry,
                         busy = state.busy,
                         onRestore = {
+                            showSnackbar(restoreStartedText)
                             scope.launch { controller.restoreTrashItem(vault.id, entry.fileId) }
                         },
                         onRenameRestore = {
@@ -372,6 +414,7 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
                                 )
                             )
                             copiedLogs = true
+                            showSnackbar(logsCopiedText)
                         }
                     }
                 )

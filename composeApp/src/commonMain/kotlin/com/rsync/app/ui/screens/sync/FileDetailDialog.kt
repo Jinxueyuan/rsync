@@ -37,6 +37,7 @@ import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.rsync.app.LocalShowSnackbar
 import com.rsync.app.plainTextClipEntry
 import com.rsync.app.t
 import com.rsync.app.ui.components.StatusChip
@@ -57,6 +58,8 @@ internal fun FileDetailDialog(
 ) {
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboard.current
+    val showSnackbar = LocalShowSnackbar.current
+    val copiedText = t("copied")
     var copiedPath by remember(entry.fileId) { mutableStateOf(false) }
     var copiedId by remember(entry.fileId) { mutableStateOf(false) }
 
@@ -160,6 +163,7 @@ internal fun FileDetailDialog(
                                         plainTextClipEntry("file_id", entry.fileId)
                                     )
                                     copiedId = true
+                                    showSnackbar(copiedText)
                                 }
                             },
                             modifier = Modifier.size(32.dp)
@@ -184,6 +188,7 @@ internal fun FileDetailDialog(
                             plainTextClipEntry("file_path", entry.path)
                         )
                         copiedPath = true
+                        showSnackbar(copiedText)
                     }
                 },
                 shape = MaterialTheme.shapes.small

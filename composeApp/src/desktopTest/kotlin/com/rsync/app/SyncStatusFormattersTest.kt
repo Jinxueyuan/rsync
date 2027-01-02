@@ -1,11 +1,18 @@
 package com.rsync.app
 
+import androidx.compose.ui.input.key.Key
 import com.rsync.app.ui.components.formatRelativeTime
+import com.rsync.app.ui.screens.sync.TrashSortOrder
+import com.rsync.app.ui.screens.sync.filterAndSortTrashEntries
 import com.rsync.app.ui.screens.sync.formatEventLabel
 import com.rsync.app.ui.screens.sync.formatStatusLabel
 import com.rsync.app.ui.screens.sync.suggestedRestorePath
+import com.rsync.shared.app.MainTab
+import com.rsync.shared.app.TrashEntry
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class SyncStatusFormattersTest {
 
@@ -73,5 +80,53 @@ class SyncStatusFormattersTest {
         assertEquals("report (restored).pdf", suggestedRestorePath("report.pdf"))
         assertEquals("dir/sub/.env (restored)", suggestedRestorePath("dir/sub/.env"))
         assertEquals("dir/noext (restored)", suggestedRestorePath("dir/noext"))
+    }
+
+    @Test
+    fun filterAndSortTrashEntriesCoversOrdersNullPathAndQuery() {
+        val items = listOf(
+            TrashEntry("f1", "docs/Zebra.txt", "v1", 2, 100L, 1000L),
+            TrashEntry("f2", "docs/alpha.txt", "v2", 1, 300L, 3000L),
+            TrashEntry("f3", null, "v3", 1, 300L, 2000L)
+        )
+        assertEquals(listOf("f2", "f3", "f1"), filterAndSortTrashEntries(items, "", TrashSortOrder.DELETED_DESC).map { it.fileId })
+        assertEquals(listOf("f2", "f1", "f3"), filterAndSortTrashEntries(items, "", TrashSortOrder.NAME_ASC).map { it.fileId })
+        // Equal size (300 vs 300): "docs/alpha.txt" sorts before fallback fileId "f3"
+        assertEquals(listOf("f2", "f3", "f1"), filterAndSortTrashEntries(items, "", TrashSortOrder.SIZE_DESC).map { it.fileId })
+        // Null path entries are excluded when a non-blank search query is active
+        assertEquals(listOf("f1"), filterAndSortTrashEntries(items, "  zebra ", TrashSortOrder.DELETED_DESC).map { it.fileId })
+        assertTrue(filterAndSortTrashEntries(items, "missing", TrashSortOrder.DELETED_DESC).isEmpty())
+    }
+
+    @Test
+    fun resolveKeyboardShortcutMapsExpectedModifiersAndIgnoresPlainKeys() {
+        assertEquals(
+            KeyboardShortcutAction.SelectTab(MainTab.SYNC),
+            resolveKeyboardShortcut(Key.One, ctrlOrMeta = true, shift = false, alt = false)
+        )
+        assertEquals(
+            KeyboardShortcutAction.SelectTab(MainTab.SPACES),
+            resolveKeyboardShortcut(Key.Two, ctrlOrMeta = true, shift = false, alt = false)
+        )
+        assertEquals(
+            KeyboardShortcutAction.SelectTab(MainTab.DEVICES),
+            resolveKeyboardShortcut(Key.Three, ctrlOrMeta = true, shift = false, alt = false)
+        )
+        assertEquals(
+            KeyboardShortcutAction.SelectTab(MainTab.SETTINGS),
+            resolveKeyboardShortcut(Key.Four, ctrlOrMeta = true, shift = false, alt = false)
+        )
+        assertEquals(
+            KeyboardShortcutAction.SyncNow,
+            resolveKeyboardShortcut(Key.R, ctrlOrMeta = true, shift = false, alt = false)
+        )
+        assertEquals(
+            KeyboardShortcutAction.TogglePause,
+            resolveKeyboardShortcut(Key.P, ctrlOrMeta = true, shift = true, alt = false)
+        )
+        // Plain keys, Alt combos, or unmapped shift combos must not fire
+        assertNull(resolveKeyboardShortcut(Key.One, ctrlOrMeta = false, shift = false, alt = false))
+        assertNull(resolveKeyboardShortcut(Key.R, ctrlOrMeta = true, shift = false, alt = true))
+        assertNull(resolveKeyboardShortcut(Key.P, ctrlOrMeta = true, shift = false, alt = false))
     }
 }

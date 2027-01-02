@@ -322,6 +322,16 @@ object L10n {
         , "spaces_sort_used_desc" to "按已用空间"
         , "spaces_sort_files_desc" to "按文件数"
         , "no_matching_spaces" to "没有符合筛选条件的空间"
+        , "trash_search_hint" to "按路径搜索回收站…"
+        , "trash_sort_deleted_desc" to "按删除时间"
+        , "trash_showing_count" to "显示 {0} / {1} 个已删文件"
+        , "no_matching_trash" to "回收站中没有符合筛选条件的文件"
+        , "snackbar_sync_triggered" to "已触发立即同步"
+        , "snackbar_sync_paused" to "已暂停同步"
+        , "snackbar_sync_resumed" to "已恢复同步"
+        , "snackbar_logs_copied" to "已复制实时事件日志"
+        , "snackbar_trash_restore_started" to "正在恢复文件…"
+        , "shortcuts_hint" to "快捷键：Ctrl+1~4 切换页面 · Ctrl+R 立即同步"
 
     )
 
@@ -636,6 +646,16 @@ object L10n {
         , "spaces_sort_used_desc" to "Most storage used"
         , "spaces_sort_files_desc" to "Most files"
         , "no_matching_spaces" to "No spaces match the current filter"
+        , "trash_search_hint" to "Search trash by path…"
+        , "trash_sort_deleted_desc" to "Recently deleted"
+        , "trash_showing_count" to "Showing {0} of {1} deleted files"
+        , "no_matching_trash" to "No deleted files match the current filter"
+        , "snackbar_sync_triggered" to "Sync triggered"
+        , "snackbar_sync_paused" to "Sync paused"
+        , "snackbar_sync_resumed" to "Sync resumed"
+        , "snackbar_logs_copied" to "Realtime logs copied"
+        , "snackbar_trash_restore_started" to "Restoring file…"
+        , "shortcuts_hint" to "Shortcuts: Ctrl+1–4 switch tabs · Ctrl+R sync now"
 
     )
 

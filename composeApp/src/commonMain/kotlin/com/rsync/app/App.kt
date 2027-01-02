@@ -59,9 +59,18 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.rsync.app.ui.components.BrandMark
@@ -86,6 +95,9 @@ import com.rsync.shared.app.RsyncController
 import com.rsync.shared.app.createAppController
 import com.rsync.shared.platformName
 import kotlinx.coroutines.launch
+
+/** Triggers a short Material 3 Snackbar message from any screen inside [MainShell]. */
+val LocalShowSnackbar = staticCompositionLocalOf<(String) -> Unit> { {} }
 
 private data class NavItem(val tab: MainTab, val label: String, val icon: ImageVector)
 
@@ -178,9 +190,24 @@ private fun MainShell(controller: RsyncController, state: AppState) {
         NavItem(MainTab.SETTINGS, t("nav_settings"), Icons.Rounded.Settings)
     )
     val activeLabel = items.firstOrNull { it.tab == tab }?.label ?: "rsync"
+    val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     val errorText = localizedError(state.error)
     val dismissLabel = t("dismiss")
+    val syncTriggeredText = t("snackbar_sync_triggered")
+    val syncPausedText = t("snackbar_sync_paused")
+    val syncResumedText = t("snackbar_sync_resumed")
+    val showSnackbar: (String) -> Unit = remember(snackbarHostState, scope) {
+        { msg ->
+            scope.launch {
+                snackbarHostState.currentSnackbarData?.dismiss()
+                snackbarHostState.showSnackbar(
+                    message = msg,
+                    duration = SnackbarDuration.Short
+                )
+            }
+        }
+    }
 
     LaunchedEffect(errorText) {
         if (errorText != null) {
@@ -192,7 +219,47 @@ private fun MainShell(controller: RsyncController, state: AppState) {
         }
     }
 
-    BoxWithConstraints(Modifier.fillMaxSize()) {
+    CompositionLocalProvider(LocalShowSnackbar provides showSnackbar) {
+    BoxWithConstraints(
+        Modifier
+            .fillMaxSize()
+            .onPreviewKeyEvent { event ->
+                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when (
+                    val action = resolveKeyboardShortcut(
+                        key = event.key,
+                        ctrlOrMeta = event.isCtrlPressed || event.isMetaPressed,
+                        shift = event.isShiftPressed,
+                        alt = event.isAltPressed
+                    )
+                ) {
+                    is KeyboardShortcutAction.SelectTab -> {
+                        controller.selectTab(action.tab)
+                        true
+                    }
+                    KeyboardShortcutAction.SyncNow -> {
+                        if (state.openVaults.isNotEmpty() && !state.syncPaused) {
+                            controller.syncNow()
+                            showSnackbar(syncTriggeredText)
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    KeyboardShortcutAction.TogglePause -> {
+                        if (state.openVaults.isNotEmpty() || state.syncPaused) {
+                            val nextPaused = !state.syncPaused
+                            controller.setSyncPaused(nextPaused)
+                            showSnackbar(if (nextPaused) syncPausedText else syncResumedText)
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    null -> false
+                }
+            }
+    ) {
         val widthSize = when {
             maxWidth >= 840.dp -> WindowWidthSize.EXPANDED
             maxWidth >= 600.dp -> WindowWidthSize.MEDIUM
@@ -268,7 +335,6 @@ private fun MainShell(controller: RsyncController, state: AppState) {
                         .padding(horizontal = contentPadding, vertical = AppTheme.spacing.md)
                 ) {
                     if (state.offline) {
-                        val scope = rememberCoroutineScope()
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(bottom = AppTheme.spacing.md),
                             verticalAlignment = Alignment.CenterVertically
@@ -369,6 +435,7 @@ private fun MainShell(controller: RsyncController, state: AppState) {
             }
         }
     }
+    }
 }
 
 @Composable
@@ -428,6 +495,15 @@ private fun ExpandedDrawerContent(
             )
         }
         Spacer(Modifier.weight(1f))
+        if (platformName() != "android") {
+            Text(
+                t("shortcuts_hint"),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = AppTheme.spacing.lg)
+            )
+            Spacer(Modifier.height(AppTheme.spacing.xs))
+        }
         Text(
             t("settings_version"),
             style = MaterialTheme.typography.labelSmall,

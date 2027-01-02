@@ -531,3 +531,32 @@ internal fun filterAndSortSyncFiles(
     filter: FileStatusFilter,
     sortOrder: FileSortOrder
 ): List<SyncFileEntry> = sortSyncFiles(filterSyncFiles(files, query, filter), sortOrder)
+
+/** Sort orders for the active vault's recycle bin. */
+internal enum class TrashSortOrder { DELETED_DESC, NAME_ASC, SIZE_DESC }
+
+/** Filters [entries] by case-insensitive path substring and sorts according to [sortOrder]. */
+internal fun filterAndSortTrashEntries(
+    entries: List<TrashEntry>,
+    query: String,
+    sortOrder: TrashSortOrder
+): List<TrashEntry> {
+    val needle = query.trim()
+    val filtered = if (needle.isEmpty()) {
+        entries
+    } else {
+        entries.filter { entry ->
+            entry.path?.contains(needle, ignoreCase = true) == true
+        }
+    }
+    val keyOf: (TrashEntry) -> String = { (it.path ?: it.fileId).lowercase() }
+    return when (sortOrder) {
+        TrashSortOrder.DELETED_DESC -> filtered.sortedWith(
+            compareByDescending<TrashEntry> { it.deletedAt }.thenBy(keyOf)
+        )
+        TrashSortOrder.NAME_ASC -> filtered.sortedBy(keyOf)
+        TrashSortOrder.SIZE_DESC -> filtered.sortedWith(
+            compareByDescending<TrashEntry> { it.ciphertextBytes }.thenBy(keyOf)
+        )
+    }
+}
