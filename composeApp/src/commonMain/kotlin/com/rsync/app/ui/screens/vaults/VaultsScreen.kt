@@ -1,5 +1,6 @@
-package com.rsync.app
+package com.rsync.app.ui.screens.vaults
 
+import com.rsync.app.t
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -44,13 +45,13 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.rsync.app.ui.AppCard
-import com.rsync.app.ui.AppTextField
-import com.rsync.app.ui.AppTheme
-import com.rsync.app.ui.EmptyStateView
-import com.rsync.app.ui.SectionHeader
-import com.rsync.app.ui.UsageMeter
-import com.rsync.app.ui.monoStyle
+import com.rsync.app.ui.components.AppCard
+import com.rsync.app.ui.components.AppTextField
+import com.rsync.app.ui.theme.AppTheme
+import com.rsync.app.ui.components.EmptyStateView
+import com.rsync.app.ui.components.SectionHeader
+import com.rsync.app.ui.components.UsageMeter
+import com.rsync.app.ui.components.monoStyle
 import com.rsync.shared.app.AppState
 import com.rsync.shared.app.RsyncController
 import com.rsync.shared.crypto.PassphrasePolicy

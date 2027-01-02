@@ -1,17 +1,15 @@
 package com.rsync.app
 
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -25,23 +23,34 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.NavigationDrawerItem
+import androidx.compose.material3.NavigationDrawerItemDefaults
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.PermanentDrawerSheet
+import androidx.compose.material3.PermanentNavigationDrawer
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -52,20 +61,19 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.rsync.app.ui.AppTheme
-import com.rsync.app.ui.BrandMark
-import com.rsync.app.ui.ErrorBanner
-import com.rsync.app.ui.LoadingScreen
-import com.rsync.app.ui.RsyncTheme
-import com.rsync.app.ui.hoverBackground
+import com.rsync.app.ui.components.BrandMark
+import com.rsync.app.ui.components.ErrorBanner
+import com.rsync.app.ui.components.LoadingScreen
+import com.rsync.app.ui.screens.auth.AuthScreen
+import com.rsync.app.ui.screens.sessions.SessionsScreen
+import com.rsync.app.ui.screens.settings.SettingsScreen
+import com.rsync.app.ui.screens.sync.SyncScreen
+import com.rsync.app.ui.screens.vaults.VaultsScreen
+import com.rsync.app.ui.theme.AppTheme
+import com.rsync.app.ui.theme.RsyncTheme
 import com.rsync.shared.app.AppPhase
 import com.rsync.shared.app.AppState
 import com.rsync.shared.app.MainTab
@@ -76,19 +84,17 @@ import kotlinx.coroutines.launch
 
 private data class NavItem(val tab: MainTab, val label: String, val icon: ImageVector)
 
+/** Material 3 width breakpoints: Compact < 600dp, Medium 600..839dp, Expanded >= 840dp. */
+private enum class WindowWidthSize { COMPACT, MEDIUM, EXPANDED }
+
 @Composable
 fun App(externalController: RsyncController? = null) {
     val controller = externalController ?: remember { createAppController() }
     // Desktop: composition disposal is window close, so tear the
-    // controller down fully (engines, bridges, scopes, api, db);
-    // close() is idempotent, so the window-close path may also call it.
+    // controller down fully (engines, bridges, scopes, api, db).
     // Android: the controller is a process singleton shared with the
     // background-sync foreground service — Activity recreation must NOT
-    // close it or background sync would die with the UI. Process death
-    // is its teardown; the next composition reuses it and initialize()
-    // is idempotent. No lifecycle-runtime-compose dependency is
-    // available, so collectAsState (not collectAsStateWithLifecycle)
-    // is used.
+    // close it or background sync would die with the UI.
     DisposableEffect(controller) {
         onDispose {
             if (platformName() != "android") controller.close()
@@ -99,10 +105,8 @@ fun App(externalController: RsyncController? = null) {
 
     RsyncTheme {
         Surface(
-            modifier = Modifier
-                .fillMaxSize()
-                .windowInsetsPadding(WindowInsets.safeDrawing),
-            color = AppTheme.colors.background
+            modifier = Modifier.fillMaxSize(),
+            color = MaterialTheme.colorScheme.background
         ) {
             CompositionLocalProvider(LocalLang provides state.language) {
                 AnimatedContent(
@@ -116,9 +120,18 @@ fun App(externalController: RsyncController? = null) {
                     when (phase) {
                         AppPhase.LOADING -> LoadingScreen(
                             message = t("initializing"),
-                            modifier = Modifier.fillMaxSize().padding(AppTheme.spacing.xl)
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .windowInsetsPadding(WindowInsets.safeDrawing)
+                                .padding(AppTheme.spacing.xl)
                         )
-                        AppPhase.AUTH -> AuthScreen(controller, state)
+                        AppPhase.AUTH -> Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .windowInsetsPadding(WindowInsets.safeDrawing)
+                        ) {
+                            AuthScreen(controller, state)
+                        }
                         AppPhase.VAULTS, AppPhase.SYNC -> MainShell(controller, state)
                     }
                 }
@@ -127,13 +140,15 @@ fun App(externalController: RsyncController? = null) {
     }
 }
 
-/** Navigation shell: left rail on desktop, bottom bar on Android. */
+/**
+ * Adaptive Material 3 navigation shell:
+ * - Compact (< 600dp): Scaffold + TopAppBar + bottom NavigationBar
+ * - Medium (600..839dp): NavigationRail + Scaffold
+ * - Expanded (>= 840dp): PermanentNavigationDrawer + Scaffold
+ */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MainShell(controller: RsyncController, state: AppState) {
-    val isDesktop = platformName() != "android"
-    // Navigation's single source of truth is the controller state; the UI
-    // never keeps its own tab copy, so phase changes / failed actions
-    // cannot desync what is shown from what the controller selected.
     val tab = state.selectedTab
     // Android back: return to Spaces from any other tab; on Spaces the
     // handler is disabled and the system default (exit) applies.
@@ -146,195 +161,262 @@ private fun MainShell(controller: RsyncController, state: AppState) {
         NavItem(MainTab.DEVICES, t("nav_devices"), Icons.Rounded.Devices),
         NavItem(MainTab.SETTINGS, t("nav_settings"), Icons.Rounded.Settings)
     )
+    val activeLabel = items.firstOrNull { it.tab == tab }?.label ?: "rsync"
+    val snackbarHostState = remember { SnackbarHostState() }
+    val errorText = localizedError(state.error)
+    val dismissLabel = t("dismiss")
 
-    val content: @Composable (Modifier) -> Unit = { modifier ->
-        Box(modifier) {
-            Column(Modifier.fillMaxSize()) {
-                if (state.offline) {
-                    val scope = rememberCoroutineScope()
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(bottom = AppTheme.spacing.md),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            t("offline_banner"),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = AppTheme.colors.warn,
-                            modifier = Modifier.weight(1f)
-                        )
-                        TextButton(onClick = { scope.launch { controller.initialize() } }) {
-                            Text(t("retry"), color = AppTheme.colors.accent)
-                        }
-                    }
-                }
-                ErrorBanner(
-                    message = localizedError(state.error),
-                    onDismiss = { controller.clearError() },
-                    dismissLabel = t("dismiss"),
-                    modifier = Modifier.padding(bottom = AppTheme.spacing.md)
-                )
-                AnimatedContent(
-                    targetState = tab,
-                    transitionSpec = {
-                        val direction = if (targetState > initialState) 1 else -1
-                        (slideInHorizontally(tween(AppTheme.motion.normal)) { width -> direction * width / 14 } +
-                            fadeIn(tween(AppTheme.motion.normal))) togetherWith
-                            (slideOutHorizontally(tween(AppTheme.motion.fast)) { width -> -direction * width / 14 } +
-                                fadeOut(tween(AppTheme.motion.fast)))
-                    },
-                    label = "tab"
-                ) { current ->
-                    when (current) {
-                        MainTab.SYNC -> SyncScreen(controller, state)
-                        MainTab.SPACES -> VaultsScreen(controller, state)
-                        MainTab.DEVICES -> SessionsScreen(controller, state)
-                        MainTab.SETTINGS -> SettingsScreen(controller, state)
-                    }
-                }
-            }
-            if (state.busy) {
-                LinearProgressIndicator(
-                    modifier = Modifier.fillMaxWidth().height(2.dp).align(Alignment.TopCenter),
-                    color = AppTheme.colors.accent,
-                    trackColor = AppTheme.colors.surfaceSunken
-                )
-            }
+    LaunchedEffect(errorText) {
+        if (errorText != null) {
+            snackbarHostState.showSnackbar(
+                message = errorText,
+                actionLabel = dismissLabel,
+                duration = SnackbarDuration.Short
+            )
         }
     }
 
-    if (isDesktop) {
-        Row(Modifier.fillMaxSize()) {
-            DesktopRail(
-                items = items,
-                selected = tab,
-                onSelect = { controller.selectTab(it) },
-                email = state.email,
-                modifier = Modifier.width(232.dp).fillMaxHeight()
-            )
-            Box(Modifier.width(1.dp).fillMaxHeight().background(AppTheme.colors.border))
-            content(Modifier.weight(1f).fillMaxHeight().padding(AppTheme.spacing.xl))
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val widthSize = when {
+            maxWidth >= 840.dp -> WindowWidthSize.EXPANDED
+            maxWidth >= 600.dp -> WindowWidthSize.MEDIUM
+            else -> WindowWidthSize.COMPACT
         }
-    } else {
-        Column(Modifier.fillMaxSize()) {
-            content(Modifier.weight(1f).fillMaxWidth().padding(AppTheme.spacing.lg))
-            Box(Modifier.fillMaxWidth().height(1.dp).background(AppTheme.colors.border))
-            NavigationBar(
-                containerColor = AppTheme.colors.surface,
-                tonalElevation = 0.dp
-            ) {
-                items.forEach { item ->
-                    NavigationBarItem(
-                        selected = tab == item.tab,
-                        onClick = { controller.selectTab(item.tab) },
-                        icon = { Icon(item.icon, contentDescription = item.label, modifier = Modifier.size(22.dp)) },
-                        label = { Text(item.label, style = MaterialTheme.typography.labelSmall) },
-                        colors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = AppTheme.colors.accent,
-                            selectedTextColor = AppTheme.colors.accent,
-                            indicatorColor = AppTheme.colors.accentSoft,
-                            unselectedIconColor = AppTheme.colors.textDim,
-                            unselectedTextColor = AppTheme.colors.textDim
+        val contentPadding = if (widthSize == WindowWidthSize.COMPACT) {
+            AppTheme.spacing.lg
+        } else {
+            AppTheme.spacing.xl
+        }
+
+        val shellScaffold: @Composable (Boolean) -> Unit = { showBottomBar ->
+            Scaffold(
+                containerColor = MaterialTheme.colorScheme.background,
+                snackbarHost = { SnackbarHost(snackbarHostState) },
+                topBar = {
+                    Column {
+                        TopAppBar(
+                            title = {
+                                Text(
+                                    activeLabel,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            colors = TopAppBarDefaults.topAppBarColors(
+                                containerColor = MaterialTheme.colorScheme.surface,
+                                titleContentColor = MaterialTheme.colorScheme.onSurface
+                            )
                         )
-                    )
+                        if (state.busy) {
+                            LinearProgressIndicator(
+                                modifier = Modifier.fillMaxWidth().height(2.dp)
+                            )
+                        } else {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        }
+                    }
+                },
+                bottomBar = {
+                    if (showBottomBar) {
+                        Column {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            NavigationBar(
+                                containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                                tonalElevation = 0.dp
+                            ) {
+                                items.forEach { item ->
+                                    NavigationBarItem(
+                                        selected = tab == item.tab,
+                                        onClick = { controller.selectTab(item.tab) },
+                                        icon = {
+                                            Icon(
+                                                item.icon,
+                                                contentDescription = item.label,
+                                                modifier = Modifier.size(22.dp)
+                                            )
+                                        },
+                                        label = {
+                                            Text(item.label, style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
+            ) { innerPadding ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                        .padding(horizontal = contentPadding, vertical = AppTheme.spacing.md)
+                ) {
+                    if (state.offline) {
+                        val scope = rememberCoroutineScope()
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(bottom = AppTheme.spacing.md),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                t("offline_banner"),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = AppTheme.colors.warn,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = { scope.launch { controller.initialize() } }) {
+                                Text(t("retry"))
+                            }
+                        }
+                    }
+                    ErrorBanner(
+                        message = errorText,
+                        onDismiss = { controller.clearError() },
+                        dismissLabel = dismissLabel,
+                        modifier = Modifier.padding(bottom = AppTheme.spacing.md)
+                    )
+                    AnimatedContent(
+                        targetState = tab,
+                        transitionSpec = {
+                            val direction = if (targetState > initialState) 1 else -1
+                            (slideInHorizontally(tween(AppTheme.motion.normal)) { width -> direction * width / 14 } +
+                                fadeIn(tween(AppTheme.motion.normal))) togetherWith
+                                (slideOutHorizontally(tween(AppTheme.motion.fast)) { width -> -direction * width / 14 } +
+                                    fadeOut(tween(AppTheme.motion.fast)))
+                        },
+                        label = "tab"
+                    ) { current ->
+                        when (current) {
+                            MainTab.SYNC -> SyncScreen(controller, state)
+                            MainTab.SPACES -> VaultsScreen(controller, state)
+                            MainTab.DEVICES -> SessionsScreen(controller, state)
+                            MainTab.SETTINGS -> SettingsScreen(controller, state)
+                        }
+                    }
+                }
+            }
+        }
+
+        when (widthSize) {
+            WindowWidthSize.EXPANDED -> {
+                PermanentNavigationDrawer(
+                    drawerContent = {
+                        PermanentDrawerSheet(
+                            modifier = Modifier.width(248.dp),
+                            drawerContainerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                        ) {
+                            ExpandedDrawerContent(
+                                items = items,
+                                selected = tab,
+                                onSelect = { controller.selectTab(it) },
+                                email = state.email
+                            )
+                        }
+                    }
+                ) {
+                    shellScaffold(false)
+                }
+            }
+            WindowWidthSize.MEDIUM -> {
+                Row(Modifier.fillMaxSize()) {
+                    NavigationRail(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                        header = {
+                            BrandMark(size = 36.dp, iconSize = 20.dp)
+                        }
+                    ) {
+                        Spacer(Modifier.height(AppTheme.spacing.sm))
+                        items.forEach { item ->
+                            NavigationRailItem(
+                                selected = tab == item.tab,
+                                onClick = { controller.selectTab(item.tab) },
+                                icon = {
+                                    Icon(
+                                        item.icon,
+                                        contentDescription = item.label,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                },
+                                label = {
+                                    Text(item.label, style = MaterialTheme.typography.labelSmall)
+                                }
+                            )
+                        }
+                    }
+                    VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Box(Modifier.weight(1f).fillMaxHeight()) {
+                        shellScaffold(false)
+                    }
+                }
+            }
+            WindowWidthSize.COMPACT -> {
+                shellScaffold(true)
             }
         }
     }
 }
 
 @Composable
-private fun DesktopRail(
+private fun ExpandedDrawerContent(
     items: List<NavItem>,
     selected: MainTab,
     onSelect: (MainTab) -> Unit,
-    email: String,
-    modifier: Modifier = Modifier
+    email: String
 ) {
     Column(
-        modifier = modifier
-            .background(AppTheme.colors.surface)
-            .padding(AppTheme.spacing.lg),
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(vertical = AppTheme.spacing.lg),
         verticalArrangement = Arrangement.spacedBy(AppTheme.spacing.xs)
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            modifier = Modifier.padding(horizontal = AppTheme.spacing.lg),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             BrandMark(size = 36.dp, iconSize = 20.dp)
             Spacer(Modifier.width(AppTheme.spacing.md))
             Column {
-                Text("rsync", style = MaterialTheme.typography.titleMedium, color = AppTheme.colors.textMain)
+                Text(
+                    "rsync",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
                 Text(
                     email,
                     style = MaterialTheme.typography.labelSmall,
-                    color = AppTheme.colors.textDim,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
         }
-        Spacer(Modifier.height(AppTheme.spacing.lg))
-        Column(Modifier.selectableGroup()) {
-            items.forEach { item ->
-                RailItem(
-                    item = item,
-                    selected = selected == item.tab,
-                    onClick = { onSelect(item.tab) }
-                )
-            }
+        Spacer(Modifier.height(AppTheme.spacing.md))
+        items.forEach { item ->
+            NavigationDrawerItem(
+                selected = selected == item.tab,
+                onClick = { onSelect(item.tab) },
+                icon = {
+                    Icon(
+                        item.icon,
+                        contentDescription = item.label,
+                        modifier = Modifier.size(20.dp)
+                    )
+                },
+                label = {
+                    Text(
+                        item.label,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
+            )
         }
         Spacer(Modifier.weight(1f))
         Text(
             t("settings_version"),
             style = MaterialTheme.typography.labelSmall,
-            color = AppTheme.colors.textFaint
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = AppTheme.spacing.lg)
         )
-    }
-}
-
-@Composable
-private fun RailItem(item: NavItem, selected: Boolean, onClick: () -> Unit) {
-    val shape = MaterialTheme.shapes.small
-    val background by animateColorAsState(
-        targetValue = if (selected) AppTheme.colors.accentSoft else Color.Transparent,
-        animationSpec = tween(AppTheme.motion.normal),
-        label = "railBackground"
-    )
-    val contentColor by animateColorAsState(
-        targetValue = if (selected) AppTheme.colors.accent else AppTheme.colors.textDim,
-        animationSpec = tween(AppTheme.motion.normal),
-        label = "railContent"
-    )
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(44.dp)
-            .clip(shape)
-            .hoverBackground(shape)
-            .background(background, shape)
-            .selectable(selected = selected, role = Role.Tab, onClick = onClick)
-            .semantics { this.selected = selected }
-            .padding(horizontal = AppTheme.spacing.md),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Icon(
-            item.icon,
-            contentDescription = item.label,
-            tint = contentColor,
-            modifier = Modifier.size(20.dp)
-        )
-        Spacer(Modifier.width(AppTheme.spacing.md))
-        Text(
-            item.label,
-            style = MaterialTheme.typography.labelLarge,
-            color = if (selected) AppTheme.colors.accent else AppTheme.colors.textMain,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-        Spacer(Modifier.weight(1f))
-        AnimatedVisibility(
-            visible = selected,
-            enter = fadeIn(tween(AppTheme.motion.fast)),
-            exit = fadeOut(tween(AppTheme.motion.fast))
-        ) {
-            Box(Modifier.size(6.dp).clip(CircleShape).background(AppTheme.colors.accent))
-        }
     }
 }

@@ -1,4 +1,4 @@
-package com.rsync.app.ui
+package com.rsync.app.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -37,9 +38,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -53,50 +59,60 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.rsync.app.ui.theme.AppTheme
 
 /** Semantic tone shared by chips, banners and status dots. */
 enum class Tone { Accent, Success, Warn, Danger, Info, Neutral }
 
 @Composable
 private fun Tone.content(): Color = when (this) {
-    Tone.Accent, Tone.Success -> AppTheme.colors.accent
+    Tone.Accent -> MaterialTheme.colorScheme.onPrimaryContainer
+    Tone.Success -> AppTheme.colors.success
     Tone.Warn -> AppTheme.colors.warn
-    Tone.Danger -> AppTheme.colors.danger
-    Tone.Info -> AppTheme.colors.info
-    Tone.Neutral -> AppTheme.colors.textDim
+    Tone.Danger -> MaterialTheme.colorScheme.onErrorContainer
+    Tone.Info -> MaterialTheme.colorScheme.onTertiaryContainer
+    Tone.Neutral -> MaterialTheme.colorScheme.onSurfaceVariant
 }
 
 @Composable
 private fun Tone.container(): Color = when (this) {
-    Tone.Accent, Tone.Success -> AppTheme.colors.accentSoft
+    Tone.Accent -> MaterialTheme.colorScheme.primaryContainer
+    Tone.Success -> AppTheme.colors.successSoft
     Tone.Warn -> AppTheme.colors.warnSoft
-    Tone.Danger -> AppTheme.colors.dangerSoft
-    Tone.Info -> AppTheme.colors.infoSoft
-    Tone.Neutral -> AppTheme.colors.surfaceAlt
+    Tone.Danger -> MaterialTheme.colorScheme.errorContainer
+    Tone.Info -> MaterialTheme.colorScheme.tertiaryContainer
+    Tone.Neutral -> MaterialTheme.colorScheme.surfaceContainerHigh
 }
 
 /**
- * Tonal card with a hairline border instead of a drop shadow, keeping light and dark readable.
+ * Material 3 OutlinedCard backed by `surfaceContainerLow` and `outlineVariant`.
  */
 @Composable
 fun AppCard(
     modifier: Modifier = Modifier,
-    contentPadding: androidx.compose.foundation.layout.PaddingValues = androidx.compose.foundation.layout.PaddingValues(AppTheme.spacing.lg),
-    borderColor: Color = AppTheme.colors.border,
-    containerColor: Color = AppTheme.colors.surface,
+    contentPadding: PaddingValues = PaddingValues(AppTheme.spacing.lg),
+    borderColor: Color = MaterialTheme.colorScheme.outlineVariant,
+    containerColor: Color = MaterialTheme.colorScheme.surfaceContainerLow,
     footer: (@Composable () -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit
 ) {
-    Surface(
+    OutlinedCard(
         modifier = modifier,
         shape = MaterialTheme.shapes.medium,
-        color = containerColor,
+        colors = CardDefaults.outlinedCardColors(
+            containerColor = containerColor,
+            contentColor = MaterialTheme.colorScheme.onSurface
+        ),
         border = BorderStroke(1.dp, borderColor)
     ) {
         Column {
@@ -122,7 +138,7 @@ fun SectionHeader(
             Text(
                 title,
                 style = MaterialTheme.typography.titleMedium,
-                color = AppTheme.colors.textMain,
+                color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -130,7 +146,7 @@ fun SectionHeader(
                 Text(
                     subtitle,
                     style = MaterialTheme.typography.bodySmall,
-                    color = AppTheme.colors.textDim,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -143,7 +159,7 @@ fun SectionHeader(
     }
 }
 
-/** Small pill used for statuses and counts. */
+/** Material 3 tonal status chip (8dp small shape). */
 @Composable
 fun StatusChip(
     text: String,
@@ -152,24 +168,28 @@ fun StatusChip(
     leadingIcon: ImageVector? = null
 ) {
     val fg = tone.content()
-    Row(
-        modifier = modifier
-            .clip(CircleShape)
-            .background(tone.container())
-            .padding(horizontal = AppTheme.spacing.sm, vertical = 3.dp),
-        verticalAlignment = Alignment.CenterVertically
+    Surface(
+        modifier = modifier,
+        shape = MaterialTheme.shapes.small,
+        color = tone.container(),
+        contentColor = fg
     ) {
-        if (leadingIcon != null) {
-            Icon(leadingIcon, contentDescription = null, tint = fg, modifier = Modifier.size(13.dp))
-            Spacer(Modifier.width(AppTheme.spacing.xs))
+        Row(
+            modifier = Modifier.padding(horizontal = AppTheme.spacing.sm, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (leadingIcon != null) {
+                Icon(leadingIcon, contentDescription = null, tint = fg, modifier = Modifier.size(14.dp))
+                Spacer(Modifier.width(AppTheme.spacing.xs))
+            }
+            Text(
+                text,
+                style = MaterialTheme.typography.labelSmall,
+                color = fg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
-        Text(
-            text,
-            style = MaterialTheme.typography.labelSmall,
-            color = fg,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
     }
 }
 
@@ -188,35 +208,40 @@ fun EmptyStateView(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(AppTheme.spacing.sm)
     ) {
-        Box(
-            modifier = Modifier
-                .size(52.dp)
-                .clip(CircleShape)
-                .background(AppTheme.colors.surfaceAlt),
-            contentAlignment = Alignment.Center
+        Surface(
+            modifier = Modifier.size(56.dp),
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh
         ) {
-            Icon(icon, contentDescription = null, tint = AppTheme.colors.textDim, modifier = Modifier.size(24.dp))
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    icon,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(26.dp)
+                )
+            }
         }
         Text(
             title,
             style = MaterialTheme.typography.titleSmall,
-            color = AppTheme.colors.textMain
+            color = MaterialTheme.colorScheme.onSurface
         )
         Text(
             message,
             style = MaterialTheme.typography.bodySmall,
-            color = AppTheme.colors.textDim,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = AppTheme.spacing.lg),
             maxLines = 3,
             overflow = TextOverflow.Ellipsis
         )
         if (actionLabel != null && onAction != null) {
-            TextButton(onClick = onAction) { Text(actionLabel, color = AppTheme.colors.accent) }
+            TextButton(onClick = onAction) { Text(actionLabel) }
         }
     }
 }
 
-/** Themed text field with an optional leading icon and consistent shape. */
+/** Material 3 OutlinedTextField with consistent shape and M3 color roles. */
 @Composable
 fun AppTextField(
     value: String,
@@ -231,6 +256,7 @@ fun AppTextField(
     keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
     keyboardActions: KeyboardActions = KeyboardActions.Default
 ) {
+    val scheme = MaterialTheme.colorScheme
     OutlinedTextField(
         value = value,
         onValueChange = onValueChange,
@@ -246,17 +272,17 @@ fun AppTextField(
         shape = MaterialTheme.shapes.small,
         textStyle = MaterialTheme.typography.bodyMedium,
         colors = OutlinedTextFieldDefaults.colors(
-            focusedBorderColor = AppTheme.colors.accent,
-            unfocusedBorderColor = AppTheme.colors.borderStrong,
-            disabledBorderColor = AppTheme.colors.border,
+            focusedBorderColor = scheme.primary,
+            unfocusedBorderColor = scheme.outline,
+            disabledBorderColor = scheme.outlineVariant,
             focusedContainerColor = Color.Transparent,
-            unfocusedContainerColor = AppTheme.colors.surfaceSunken,
-            disabledContainerColor = AppTheme.colors.surfaceSunken,
-            focusedLabelColor = AppTheme.colors.accent,
-            unfocusedLabelColor = AppTheme.colors.textDim,
-            cursorColor = AppTheme.colors.accent,
-            focusedTextColor = AppTheme.colors.textMain,
-            unfocusedTextColor = AppTheme.colors.textMain
+            unfocusedContainerColor = scheme.surfaceContainerLowest,
+            disabledContainerColor = scheme.surfaceContainerLowest,
+            focusedLabelColor = scheme.primary,
+            unfocusedLabelColor = scheme.onSurfaceVariant,
+            cursorColor = scheme.primary,
+            focusedTextColor = scheme.onSurface,
+            unfocusedTextColor = scheme.onSurface
         )
     )
 }
@@ -275,6 +301,7 @@ fun UsageMeter(
     labels: Triple<String, String, String>,
     modifier: Modifier = Modifier
 ) {
+    val scheme = MaterialTheme.colorScheme
     val colors = AppTheme.colors
     val quota = quotaBytes.coerceAtLeast(1L).toFloat()
     val usedFraction = (usedBytes.toFloat() / quota).coerceIn(0f, 1f)
@@ -284,9 +311,9 @@ fun UsageMeter(
         label = "usedFraction"
     )
     val tone = when {
-        usedFraction >= 0.95f -> colors.danger
+        usedFraction >= 0.95f -> scheme.error
         usedFraction >= 0.80f -> colors.warn
-        else -> colors.accent
+        else -> scheme.primary
     }
     val currentFraction by animateFloatAsState(
         targetValue = (currentBytes.toFloat() / quota).coerceIn(0f, 1f),
@@ -315,7 +342,7 @@ fun UsageMeter(
             Text(
                 "${formatBytes(usedBytes)} / ${formatBytes(quotaBytes)}",
                 style = MaterialTheme.typography.bodySmall,
-                color = colors.textDim
+                color = scheme.onSurfaceVariant
             )
         }
         Spacer(Modifier.height(AppTheme.spacing.md))
@@ -324,8 +351,8 @@ fun UsageMeter(
                 .fillMaxWidth()
                 .height(10.dp)
                 .clip(CircleShape)
-                .background(colors.surfaceSunken)
-                .border(1.dp, colors.border, CircleShape)
+                .background(scheme.surfaceContainerHighest)
+                .border(1.dp, scheme.outlineVariant, CircleShape)
         ) {
             Box(
                 modifier = Modifier
@@ -335,10 +362,10 @@ fun UsageMeter(
             ) {
                 Row(Modifier.fillMaxWidth()) {
                     if (currentFraction > 0f) {
-                        Box(Modifier.weight(currentFraction).height(10.dp).background(colors.accent))
+                        Box(Modifier.weight(currentFraction).height(10.dp).background(scheme.primary))
                     }
                     if (historyFraction > 0f) {
-                        Box(Modifier.weight(historyFraction).height(10.dp).background(colors.info))
+                        Box(Modifier.weight(historyFraction).height(10.dp).background(scheme.tertiary))
                     }
                     if (reclaimFraction > 0f) {
                         Box(Modifier.weight(reclaimFraction).height(10.dp).background(colors.warn))
@@ -348,8 +375,8 @@ fun UsageMeter(
         }
         Spacer(Modifier.height(AppTheme.spacing.sm))
         Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.spacing.lg)) {
-            LegendDot(colors.accent, "${labels.first} ${formatBytes(currentBytes)}")
-            LegendDot(colors.info, "${labels.second} ${formatBytes(historyBytes)}")
+            LegendDot(scheme.primary, "${labels.first} ${formatBytes(currentBytes)}")
+            LegendDot(scheme.tertiary, "${labels.second} ${formatBytes(historyBytes)}")
             LegendDot(colors.warn, "${labels.third} ${formatBytes(reclaimingBytes)}")
         }
     }
@@ -360,11 +387,16 @@ private fun LegendDot(color: Color, text: String) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(8.dp).clip(CircleShape).background(color))
         Spacer(Modifier.width(AppTheme.spacing.xs))
-        Text(text, style = MaterialTheme.typography.labelSmall, color = AppTheme.colors.textDim, maxLines = 1)
+        Text(
+            text,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1
+        )
     }
 }
 
-/** Error banner that animates in and out instead of popping. */
+/** Material 3 error banner card using errorContainer / onErrorContainer roles. */
 @Composable
 fun ErrorBanner(
     message: String?,
@@ -372,37 +404,45 @@ fun ErrorBanner(
     dismissLabel: String,
     modifier: Modifier = Modifier
 ) {
+    val scheme = MaterialTheme.colorScheme
     AnimatedVisibility(
         visible = message != null,
         enter = fadeIn(tween(AppTheme.motion.fast)) + expandVertically(tween(AppTheme.motion.normal)),
         exit = fadeOut(tween(AppTheme.motion.fast)) + shrinkVertically(tween(AppTheme.motion.normal))
     ) {
-        Row(
-            modifier = modifier
-                .fillMaxWidth()
-                .clip(MaterialTheme.shapes.small)
-                .background(AppTheme.colors.dangerSoft)
-                .border(1.dp, AppTheme.colors.danger.copy(alpha = 0.35f), MaterialTheme.shapes.small)
-                .padding(horizontal = AppTheme.spacing.md, vertical = AppTheme.spacing.sm),
-            verticalAlignment = Alignment.CenterVertically
+        Card(
+            modifier = modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.medium,
+            colors = CardDefaults.cardColors(
+                containerColor = scheme.errorContainer,
+                contentColor = scheme.onErrorContainer
+            ),
+            border = BorderStroke(1.dp, scheme.error.copy(alpha = 0.35f))
         ) {
-            Icon(
-                Icons.Rounded.ErrorOutline,
-                contentDescription = null,
-                tint = AppTheme.colors.danger,
-                modifier = Modifier.size(18.dp)
-            )
-            Spacer(Modifier.width(AppTheme.spacing.sm))
-            Text(
-                message.orEmpty(),
-                style = MaterialTheme.typography.bodySmall,
-                color = AppTheme.colors.danger,
-                modifier = Modifier.weight(1f),
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis
-            )
-            TextButton(onClick = onDismiss) {
-                Text(dismissLabel, style = MaterialTheme.typography.labelMedium, color = AppTheme.colors.danger)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = AppTheme.spacing.md, vertical = AppTheme.spacing.sm),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.Rounded.ErrorOutline,
+                    contentDescription = null,
+                    tint = scheme.error,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(AppTheme.spacing.sm))
+                Text(
+                    message.orEmpty(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onErrorContainer,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis
+                )
+                TextButton(onClick = onDismiss) {
+                    Text(dismissLabel, style = MaterialTheme.typography.labelMedium, color = scheme.error)
+                }
             }
         }
     }
@@ -412,7 +452,7 @@ fun ErrorBanner(
 @Composable
 fun SkeletonBlock(
     modifier: Modifier = Modifier,
-    shape: androidx.compose.ui.graphics.Shape = RoundedCornerShape(8.dp)
+    shape: Shape = RoundedCornerShape(8.dp)
 ) {
     val transition = rememberInfiniteTransition(label = "shimmer")
     val progress by transition.animateFloat(
@@ -424,8 +464,8 @@ fun SkeletonBlock(
         ),
         label = "shimmerProgress"
     )
-    val base = AppTheme.colors.surfaceAlt
-    val highlight = AppTheme.colors.surfaceSunken
+    val base = MaterialTheme.colorScheme.surfaceContainerHigh
+    val highlight = MaterialTheme.colorScheme.surfaceContainerHighest
     Box(
         modifier = modifier
             .clip(shape)
@@ -448,11 +488,14 @@ fun LoadingScreen(message: String, modifier: Modifier = Modifier) {
         verticalArrangement = Arrangement.spacedBy(AppTheme.spacing.lg)
     ) {
         CircularProgressIndicator(
-            color = AppTheme.colors.accent,
             strokeWidth = 3.dp,
             modifier = Modifier.size(34.dp)
         )
-        Text(message, style = MaterialTheme.typography.bodyMedium, color = AppTheme.colors.textDim)
+        Text(
+            message,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
         Column(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(AppTheme.spacing.md)
@@ -468,12 +511,15 @@ fun LoadingScreen(message: String, modifier: Modifier = Modifier) {
  * Tints the background while hovered on desktop; a no-op on touch platforms.
  */
 @Composable
-fun Modifier.hoverBackground(shape: androidx.compose.ui.graphics.Shape): Modifier {
+fun Modifier.hoverBackground(shape: Shape): Modifier {
     val interactionSource = remember { MutableInteractionSource() }
     val hovered by interactionSource.collectIsHoveredAsState()
     return this
         .hoverable(interactionSource)
-        .background(if (hovered) AppTheme.colors.surfaceAlt else Color.Transparent, shape)
+        .background(
+            if (hovered) MaterialTheme.colorScheme.surfaceContainerHigh else Color.Transparent,
+            shape
+        )
 }
 
 /** Human readable byte size. */
@@ -491,15 +537,15 @@ fun formatBytes(bytes: Long): String {
 
 /** Monospace text style for identifiers, paths and keys. */
 @Composable
-fun monoStyle(size: androidx.compose.ui.unit.TextUnit = 12.sp) = MaterialTheme.typography.bodySmall.copy(
-    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+fun monoStyle(size: TextUnit = 12.sp) = MaterialTheme.typography.bodySmall.copy(
+    fontFamily = FontFamily.Monospace,
     fontSize = size,
     fontWeight = FontWeight.Normal
 )
 
 /**
- * Guarded confirmation for destructive actions. The confirm action is tinted with the danger
- * token so it reads differently from the dismiss action.
+ * Material 3 confirmation dialog for destructive actions with an error-toned
+ * primary button and a neutral text dismiss button.
  */
 @Composable
 fun ConfirmDialog(
@@ -510,45 +556,53 @@ fun ConfirmDialog(
     onConfirm: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val scheme = MaterialTheme.colorScheme
     AlertDialog(
         onDismissRequest = onDismiss,
-        shape = MaterialTheme.shapes.large,
-        containerColor = AppTheme.colors.surface,
-        titleContentColor = AppTheme.colors.textMain,
-        textContentColor = AppTheme.colors.textDim,
-        title = { Text(title, style = MaterialTheme.typography.titleMedium) },
+        shape = MaterialTheme.shapes.extraLarge,
+        containerColor = scheme.surfaceContainerHigh,
+        titleContentColor = scheme.onSurface,
+        textContentColor = scheme.onSurfaceVariant,
+        title = { Text(title, style = MaterialTheme.typography.headlineSmall) },
         text = { Text(message, style = MaterialTheme.typography.bodyMedium) },
         confirmButton = {
-            TextButton(onClick = onConfirm) {
-                Text(confirmLabel, color = AppTheme.colors.danger, style = MaterialTheme.typography.labelLarge)
+            Button(
+                onClick = onConfirm,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = scheme.error,
+                    contentColor = scheme.onError
+                )
+            ) {
+                Text(confirmLabel, style = MaterialTheme.typography.labelLarge)
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text(dismissLabel, color = AppTheme.colors.textDim, style = MaterialTheme.typography.labelLarge)
+                Text(dismissLabel, style = MaterialTheme.typography.labelLarge)
             }
         }
     )
 }
 
-/** Brand mark: accent tile with a sync glyph, used on the auth screen and the desktop rail. */
+/** Brand mark: primary tile with a sync glyph, used on the auth screen and navigation drawer. */
 @Composable
-fun BrandMark(size: androidx.compose.ui.unit.Dp = 44.dp, iconSize: androidx.compose.ui.unit.Dp = 24.dp) {
+fun BrandMark(size: Dp = 44.dp, iconSize: Dp = 24.dp) {
+    val scheme = MaterialTheme.colorScheme
     Box(
         modifier = Modifier
             .size(size)
             .clip(RoundedCornerShape(size / 3))
             .background(
                 Brush.linearGradient(
-                    listOf(AppTheme.colors.accent, AppTheme.colors.accent.copy(alpha = 0.72f))
+                    listOf(scheme.primary, scheme.primary.copy(alpha = 0.78f))
                 )
             ),
         contentAlignment = Alignment.Center
     ) {
-            Icon(
-                Icons.Rounded.CloudSync,
-                contentDescription = null,
-            tint = AppTheme.colors.onAccent,
+        Icon(
+            Icons.Rounded.CloudSync,
+            contentDescription = null,
+            tint = scheme.onPrimary,
             modifier = Modifier.size(iconSize)
         )
     }
@@ -569,4 +623,3 @@ fun relativeTime(epochMillis: Long?): String {
         else -> com.rsync.app.t("time_days_ago", days)
     }
 }
-

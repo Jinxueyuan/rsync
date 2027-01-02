@@ -50,9 +50,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import com.rsync.app.ui.AppCard
-import com.rsync.app.ui.AppTheme
-import com.rsync.app.ui.SectionHeader
+import com.rsync.app.ui.components.AppCard
+import com.rsync.app.ui.theme.AppTheme
+import com.rsync.app.ui.components.SectionHeader
 import com.rsync.shared.app.AppState
 import com.rsync.shared.app.RsyncController
 

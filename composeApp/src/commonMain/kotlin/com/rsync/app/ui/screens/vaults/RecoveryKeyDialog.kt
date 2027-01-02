@@ -1,5 +1,7 @@
-package com.rsync.app
+package com.rsync.app.ui.screens.vaults
 
+import com.rsync.app.t
+import com.rsync.app.plainTextClipEntry
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -18,8 +20,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.unit.sp
-import com.rsync.app.ui.AppTheme
-import com.rsync.app.ui.monoStyle
+import com.rsync.app.ui.theme.AppTheme
+import com.rsync.app.ui.components.monoStyle
 import com.rsync.shared.app.PendingRecoveryKey
 import kotlinx.coroutines.launch
 

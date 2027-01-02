@@ -1,5 +1,9 @@
-package com.rsync.app
+package com.rsync.app.ui.screens.auth
 
+import com.rsync.app.t
+import com.rsync.app.localizedError
+import com.rsync.app.TurnstileWidget
+import com.rsync.app.turnstileWidgetSupported
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -59,11 +63,11 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
-import com.rsync.app.ui.AppCard
-import com.rsync.app.ui.AppTheme
-import com.rsync.app.ui.AppTextField
-import com.rsync.app.ui.BrandMark
-import com.rsync.app.ui.ErrorBanner
+import com.rsync.app.ui.components.AppCard
+import com.rsync.app.ui.theme.AppTheme
+import com.rsync.app.ui.components.AppTextField
+import com.rsync.app.ui.components.BrandMark
+import com.rsync.app.ui.components.ErrorBanner
 import com.rsync.shared.app.AppState
 import com.rsync.shared.app.ServerConfigStatus
 import com.rsync.shared.app.RsyncController

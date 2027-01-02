@@ -1,5 +1,7 @@
-package com.rsync.app
+package com.rsync.app.ui.screens.sync
 
+import com.rsync.app.t
+import com.rsync.app.SafFolderPickerButton
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -38,14 +40,14 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.rsync.app.ui.AppCard
-import com.rsync.app.ui.AppTheme
-import com.rsync.app.ui.SectionHeader
-import com.rsync.app.ui.StatusChip
-import com.rsync.app.ui.Tone
-import com.rsync.app.ui.formatBytes
-import com.rsync.app.ui.monoStyle
-import com.rsync.app.ui.relativeTime
+import com.rsync.app.ui.components.AppCard
+import com.rsync.app.ui.theme.AppTheme
+import com.rsync.app.ui.components.SectionHeader
+import com.rsync.app.ui.components.StatusChip
+import com.rsync.app.ui.components.Tone
+import com.rsync.app.ui.components.formatBytes
+import com.rsync.app.ui.components.monoStyle
+import com.rsync.app.ui.components.relativeTime
 import com.rsync.shared.app.SyncFileEntry
 import com.rsync.shared.app.TrashEntry
 
