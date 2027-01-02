@@ -1,5 +1,7 @@
 package com.rsync.app.ui.screens.sync
 
+import com.rsync.app.L10n
+import com.rsync.app.LocalLang
 import com.rsync.app.t
 import com.rsync.app.SafFolderPickerButton
 import androidx.compose.foundation.background
@@ -216,83 +218,86 @@ internal fun statusTone(raw: String): Tone = when {
 }
 
 /**
- * Maps raw engine status strings (for example `ws:synced` or `uploaded:notes.txt`) to readable
- * labels, falling back to the raw value for anything unknown.
+ * Pure mapper from raw engine status strings (for example `ws:synced` or `uploaded:notes.txt`)
+ * to localized labels, falling back to the raw value for anything unknown.
  */
-@Composable
-internal fun statusLabel(raw: String): String {
-    if (raw.isBlank()) return t("sync_status_idle")
+internal fun formatStatusLabel(raw: String, lang: String): String {
+    if (raw.isBlank()) return L10n.tr(lang, "sync_status_idle")
     val head = raw.substringBefore(':')
     val tail = raw.substringAfter(':', missingDelimiterValue = "")
     return when (head) {
-        "stopped" -> t("sync_off")
-        "paused" -> t("sync_paused")
-        "sync_now" -> t("status_sync_now")
-        "preparing" -> t("status_preparing")
+        "stopped" -> L10n.tr(lang, "sync_off")
+        "paused" -> L10n.tr(lang, "sync_paused")
+        "sync_now" -> L10n.tr(lang, "status_sync_now")
+        "preparing" -> L10n.tr(lang, "status_preparing")
         "ws" -> when (tail) {
-            "connecting" -> t("status_connecting")
-            "connected" -> t("status_connected")
-            "synced" -> t("status_synced")
+            "connecting" -> L10n.tr(lang, "status_connecting")
+            "connected" -> L10n.tr(lang, "status_connected")
+            "synced" -> L10n.tr(lang, "status_synced")
             else -> raw
         }
-        "started" -> t("status_started")
-        "already_started" -> t("status_already_started")
-        "uploaded" -> t("status_uploaded", tail)
-        "downloaded" -> t("status_downloaded", tail)
-        "deleted" -> t("status_deleted", tail)
-        "renamed" -> t("status_renamed", tail)
-        "merged" -> t("status_merged", tail)
-        "conflict" -> t("status_conflict", tail)
-        "delete_conflict" -> t("status_delete_conflict", tail)
-        "scan_delete_aborted" -> t("status_scan_delete_aborted")
-        "root_missing" -> t("status_root_missing")
-        "root_unreadable" -> t("status_root_unreadable")
-        "saf_synced" -> t("status_saf_synced", tail)
-        "saf_conflict" -> t("status_saf_conflict", tail)
-        "saf_permission_lost" -> t("status_saf_permission_lost")
-        "saf_unavailable" -> t("status_saf_unavailable")
-        "saf_mass_delete_guard" -> t("status_saf_mass_delete_guard")
-        "quota_exceeded" -> t("status_quota_exceeded")
-        "rate_limited" -> t("status_rate_limited")
-        "upload_paused" -> t("status_upload_paused", tail)
-        "delete_paused" -> t("status_delete_paused", tail)
-        "full_resync_started" -> t("status_full_resync")
-        "session_revoked" -> t("status_session_revoked")
-        "vault_deleted" -> t("status_vault_deleted")
-        "symlink_skipped" -> t("status_symlink_skipped", tail)
-        "path_normalized" -> t("status_path_normalized", tail)
-        "change_skipped" -> t("status_change_skipped")
-        "missing_blobs_repair" -> t("status_missing_blobs_repair", tail)
-        "path_collision", "path_case_collision" -> t("status_path_collision", tail)
+        "started" -> L10n.tr(lang, "status_started")
+        "already_started" -> L10n.tr(lang, "status_already_started")
+        "uploaded" -> L10n.tr(lang, "status_uploaded", tail)
+        "downloaded" -> L10n.tr(lang, "status_downloaded", tail)
+        "deleted" -> L10n.tr(lang, "status_deleted", tail)
+        "renamed" -> L10n.tr(lang, "status_renamed", tail)
+        "merged" -> L10n.tr(lang, "status_merged", tail)
+        "conflict" -> L10n.tr(lang, "status_conflict", tail)
+        "delete_conflict" -> L10n.tr(lang, "status_delete_conflict", tail)
+        "scan_delete_aborted" -> L10n.tr(lang, "status_scan_delete_aborted")
+        "root_missing" -> L10n.tr(lang, "status_root_missing")
+        "root_unreadable" -> L10n.tr(lang, "status_root_unreadable")
+        "saf_synced" -> L10n.tr(lang, "status_saf_synced", tail)
+        "saf_conflict" -> L10n.tr(lang, "status_saf_conflict", tail)
+        "saf_permission_lost" -> L10n.tr(lang, "status_saf_permission_lost")
+        "saf_unavailable" -> L10n.tr(lang, "status_saf_unavailable")
+        "saf_mass_delete_guard" -> L10n.tr(lang, "status_saf_mass_delete_guard")
+        "quota_exceeded" -> L10n.tr(lang, "status_quota_exceeded")
+        "rate_limited" -> L10n.tr(lang, "status_rate_limited")
+        "upload_paused" -> L10n.tr(lang, "status_upload_paused", tail)
+        "delete_paused" -> L10n.tr(lang, "status_delete_paused", tail)
+        "full_resync_started" -> L10n.tr(lang, "status_full_resync")
+        "session_revoked" -> L10n.tr(lang, "status_session_revoked")
+        "vault_deleted" -> L10n.tr(lang, "status_vault_deleted")
+        "symlink_skipped" -> L10n.tr(lang, "status_symlink_skipped", tail)
+        "path_normalized" -> L10n.tr(lang, "status_path_normalized", tail)
+        "change_skipped" -> L10n.tr(lang, "status_change_skipped")
+        "missing_blobs_repair" -> L10n.tr(lang, "status_missing_blobs_repair", tail)
+        "path_collision", "path_case_collision" -> L10n.tr(lang, "status_path_collision", tail)
         else -> when {
             // Transport failures arrive as *_failed:<localized message>
             // (older builds embedded raw Ktor text); never show either
             // verbatim — map to a localized, actionable label.
             raw.contains("网络连接超时") || raw.contains("Socket timeout") ||
                 raw.contains("network_timeout") ->
-                t("status_failed", t("status_network_timeout"))
+                L10n.tr(lang, "status_failed", L10n.tr(lang, "status_network_timeout"))
             raw.contains("网络连接失败") || raw.contains("network_error") ->
-                t("status_failed", t("status_network_error"))
-            head.endsWith("_failed") -> t("status_generic_failed")
+                L10n.tr(lang, "status_failed", L10n.tr(lang, "status_network_error"))
+            head.endsWith("_failed") -> L10n.tr(lang, "status_generic_failed")
             else -> raw
         }
     }
 }
 
-/**
- * Localizes one realtime-event line (`[vault name] raw-event`) by the
- * UI language: the vault name is kept verbatim, the event type goes
- * through [statusLabel], and unknown events degrade to the raw line.
- */
 @Composable
-internal fun eventLabel(raw: String): String {
-    if (!raw.startsWith("[")) return statusLabel(raw)
+internal fun statusLabel(raw: String): String = formatStatusLabel(raw, LocalLang.current)
+
+/**
+ * Pure localizer for one realtime-event line (`[vault name] raw-event`): keeps the vault name
+ * verbatim, routes the event through [formatStatusLabel], and degrades unknown lines safely.
+ */
+internal fun formatEventLabel(raw: String, lang: String): String {
+    if (!raw.startsWith("[")) return formatStatusLabel(raw, lang)
     val close = raw.indexOf("] ")
     if (close < 0) return raw
     val vaultName = raw.substring(1, close)
     val event = raw.substring(close + 2)
-    return "[$vaultName] " + statusLabel(event)
+    return "[$vaultName] " + formatStatusLabel(event, lang)
 }
+
+@Composable
+internal fun eventLabel(raw: String): String = formatEventLabel(raw, LocalLang.current)
 
 @Composable
 internal fun FilesHeader(

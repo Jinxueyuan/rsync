@@ -1,49 +1,23 @@
 package com.rsync.app.ui.screens.sync
 
-import com.rsync.app.plainTextClipEntry
-import com.rsync.app.t
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.CloudSync
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.History
-import androidx.compose.material.icons.rounded.Pause
-import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.SwapVert
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ElevatedCard
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -55,14 +29,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.rsync.app.plainTextClipEntry
+import com.rsync.app.t
 import com.rsync.app.ui.components.AppCard
-import com.rsync.app.ui.components.AppTextField
 import com.rsync.app.ui.components.ConfirmDialog
 import com.rsync.app.ui.components.EmptyStateView
 import com.rsync.app.ui.components.SectionHeader
@@ -80,7 +54,7 @@ import kotlinx.coroutines.launch
 
 /**
  * Realtime sync view: quota meter, open spaces with on/off switches, and the active vault's file
- * list and live event stream, as sections of one lazy list.
+ * list, recycle bin, and live event stream as sections of one lazy list.
  */
 @Composable
 fun SyncScreen(controller: RsyncController, state: AppState) {
@@ -92,7 +66,6 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
     var fileQuery by remember(activeId) { mutableStateOf("") }
     var fileFilter by remember(activeId) { mutableStateOf(FileStatusFilter.ALL) }
     var fileSort by remember(activeId) { mutableStateOf(FileSortOrder.NAME_ASC) }
-    var sortMenuExpanded by remember { mutableStateOf(false) }
     var selectedFile by remember(activeId) { mutableStateOf<SyncFileEntry?>(null) }
     var copiedLogs by remember { mutableStateOf(false) }
     LaunchedEffect(copiedLogs) {
@@ -104,10 +77,10 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
     val filteredFiles = remember(vaultFiles, fileQuery, fileFilter, fileSort) {
         filterAndSortSyncFiles(vaultFiles, fileQuery, fileFilter, fileSort)
     }
-    val isFilterActive = fileQuery.isNotBlank() || fileFilter != FileStatusFilter.ALL
     var renameTarget by remember { mutableStateOf<TrashEntry?>(null) }
     var renameDraft by remember { mutableStateOf("") }
     var confirmEmptyTrash by remember { mutableStateOf(false) }
+
     // Load the active vault's recycle bin once per vault; refresh /
     // load-more are explicit actions below.
     LaunchedEffect(activeId, state.trashVaultId) {
@@ -139,42 +112,21 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
         )
     }
     renameTarget?.let { target ->
-        AlertDialog(
-            onDismissRequest = { renameTarget = null },
-            title = { Text(t("trash_restore_rename")) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(AppTheme.spacing.md)) {
-                    Text(
-                        t("trash_restore_rename_note"),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    AppTextField(
-                        value = renameDraft,
-                        onValueChange = { renameDraft = it },
-                        label = t("trash_new_path"),
-                        modifier = Modifier.fillMaxWidth()
-                    )
+        TrashRenameRestoreDialog(
+            draft = renameDraft,
+            onDraftChange = { renameDraft = it },
+            busy = state.busy,
+            onConfirm = {
+                val vaultId = activeId
+                val draft = renameDraft
+                renameTarget = null
+                if (vaultId != null) {
+                    scope.launch {
+                        controller.restoreTrashItem(vaultId, target.fileId, draft)
+                    }
                 }
             },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        val vaultId = activeId
-                        val draft = renameDraft
-                        renameTarget = null
-                        if (vaultId != null) {
-                            scope.launch {
-                                controller.restoreTrashItem(vaultId, target.fileId, draft)
-                            }
-                        }
-                    },
-                    enabled = !state.busy && renameDraft.isNotBlank()
-                ) { Text(t("trash_restore")) }
-            },
-            dismissButton = {
-                TextButton(onClick = { renameTarget = null }) { Text(t("cancel")) }
-            }
+            onDismiss = { renameTarget = null }
         )
     }
     if (confirmEmptyTrash && vault != null) {
@@ -244,45 +196,11 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
 
         if (state.openVaults.isNotEmpty() || state.syncPaused) {
             item(key = "sync-actions") {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(AppTheme.spacing.sm),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    FilledTonalButton(
-                        onClick = { controller.setSyncPaused(!state.syncPaused) },
-                        shape = MaterialTheme.shapes.small,
-                        modifier = Modifier.weight(1f).height(44.dp)
-                    ) {
-                        Icon(
-                            if (state.syncPaused) {
-                                Icons.Rounded.PlayArrow
-                            } else {
-                                Icons.Rounded.Pause
-                            },
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(Modifier.width(AppTheme.spacing.xs))
-                        Text(
-                            if (state.syncPaused) t("sync_resume") else t("sync_pause"),
-                            style = MaterialTheme.typography.labelMedium
-                        )
-                    }
-                    Button(
-                        onClick = { controller.syncNow() },
-                        enabled = !state.syncPaused,
-                        shape = MaterialTheme.shapes.small,
-                        modifier = Modifier.weight(1f).height(44.dp)
-                    ) {
-                        Icon(
-                            Icons.Rounded.Refresh,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(Modifier.width(AppTheme.spacing.xs))
-                        Text(t("sync_now"), style = MaterialTheme.typography.labelMedium)
-                    }
-                }
+                SyncQuickActionsBar(
+                    syncPaused = state.syncPaused,
+                    onTogglePause = { controller.setSyncPaused(!state.syncPaused) },
+                    onSyncNow = { controller.syncNow() }
+                )
             }
         }
 
@@ -329,126 +247,27 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
             val skippedCount = state.skippedChangesByVault[vault.id] ?: 0
             if (skippedCount > 0) {
                 item(key = "skipped-changes-banner") {
-                    AppCard {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(AppTheme.spacing.sm)
-                        ) {
-                            Text(
-                                t("skipped_changes_banner", skippedCount),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = AppTheme.colors.warn,
-                                modifier = Modifier.weight(1f)
-                            )
-                            TextButton(
-                                onClick = {
-                                    scope.launch { controller.forceFullResync(vault.id) }
-                                },
-                                enabled = !state.busy && !state.syncPaused
-                            ) {
-                                Text(t("full_resync"), style = MaterialTheme.typography.labelMedium)
-                            }
+                    SkippedChangesBanner(
+                        skippedCount = skippedCount,
+                        enabled = !state.busy && !state.syncPaused,
+                        onFullResync = {
+                            scope.launch { controller.forceFullResync(vault.id) }
                         }
-                    }
+                    )
                 }
             }
             if (vaultFiles.isNotEmpty()) {
                 item(key = "files-filter") {
-                    Column(verticalArrangement = Arrangement.spacedBy(AppTheme.spacing.sm)) {
-                        AppTextField(
-                            value = fileQuery,
-                            onValueChange = { fileQuery = it },
-                            label = t("files_search_hint"),
-                            modifier = Modifier.fillMaxWidth(),
-                            leadingIcon = Icons.Rounded.Search,
-                            trailingIcon = if (fileQuery.isNotEmpty()) {
-                                {
-                                    IconButton(onClick = { fileQuery = "" }) {
-                                        Icon(
-                                            Icons.Rounded.Close,
-                                            contentDescription = t("clear_search"),
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                }
-                            } else {
-                                null
-                            }
-                        )
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(AppTheme.spacing.sm),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            val chips = listOf(
-                                FileStatusFilter.ALL to t("filter_all"),
-                                FileStatusFilter.SYNCED to t("filter_synced"),
-                                FileStatusFilter.DELETED to t("filter_deleted")
-                            )
-                            chips.forEach { (mode, label) ->
-                                FilterChip(
-                                    selected = fileFilter == mode,
-                                    onClick = { fileFilter = mode },
-                                    label = { Text(label, style = MaterialTheme.typography.labelMedium) }
-                                )
-                            }
-                            Box {
-                                val sortOptions = listOf(
-                                    FileSortOrder.NAME_ASC to t("sort_name_asc"),
-                                    FileSortOrder.UPDATED_DESC to t("sort_updated_desc"),
-                                    FileSortOrder.SIZE_DESC to t("sort_size_desc"),
-                                    FileSortOrder.REVISION_DESC to t("sort_revision_desc")
-                                )
-                                val currentSortLabel = sortOptions.first { it.first == fileSort }.second
-                                AssistChip(
-                                    onClick = { sortMenuExpanded = true },
-                                    label = { Text(currentSortLabel, style = MaterialTheme.typography.labelMedium) },
-                                    leadingIcon = {
-                                        Icon(
-                                            Icons.Rounded.SwapVert,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    }
-                                )
-                                DropdownMenu(
-                                    expanded = sortMenuExpanded,
-                                    onDismissRequest = { sortMenuExpanded = false }
-                                ) {
-                                    sortOptions.forEach { (order, label) ->
-                                        DropdownMenuItem(
-                                            text = { Text(label) },
-                                            trailingIcon = if (fileSort == order) {
-                                                {
-                                                    Icon(
-                                                        Icons.Rounded.Check,
-                                                        contentDescription = null,
-                                                        modifier = Modifier.size(16.dp)
-                                                    )
-                                                }
-                                            } else {
-                                                null
-                                            },
-                                            onClick = {
-                                                fileSort = order
-                                                sortMenuExpanded = false
-                                            }
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        if (isFilterActive) {
-                            Text(
-                                t("files_showing_count", filteredFiles.size, vaultFiles.size),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
+                    SyncFilesFilterBar(
+                        query = fileQuery,
+                        onQueryChange = { fileQuery = it },
+                        filter = fileFilter,
+                        onFilterChange = { fileFilter = it },
+                        sortOrder = fileSort,
+                        onSortOrderChange = { fileSort = it },
+                        filteredCount = filteredFiles.size,
+                        totalCount = vaultFiles.size
+                    )
                 }
             }
             if (vaultFiles.isEmpty()) {
@@ -478,44 +297,12 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
                 }
             }
             item(key = "trash-header") {
-                SectionHeader(
-                    title = t("trash_title"),
-                    subtitle = t(
-                        "trash_n",
-                        if (state.trashVaultId == vault.id) state.trashItems.size else 0
-                    ),
-                    action = {
-                        Row {
-                            TextButton(
-                                onClick = { scope.launch { controller.loadTrash(vault.id) } },
-                                enabled = !state.busy
-                            ) {
-                                Icon(
-                                    Icons.Rounded.Refresh,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                                Spacer(Modifier.width(AppTheme.spacing.xs))
-                                Text(t("trash_refresh"), style = MaterialTheme.typography.labelMedium)
-                            }
-                            TextButton(
-                                onClick = { confirmEmptyTrash = true },
-                                enabled = !state.busy && state.trashVaultId == vault.id &&
-                                    state.trashItems.isNotEmpty(),
-                                colors = ButtonDefaults.textButtonColors(
-                                    contentColor = MaterialTheme.colorScheme.error
-                                )
-                            ) {
-                                Icon(
-                                    Icons.Rounded.DeleteSweep,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                                Spacer(Modifier.width(AppTheme.spacing.xs))
-                                Text(t("purge_deleted_only"), style = MaterialTheme.typography.labelMedium)
-                            }
-                        }
-                    }
+                SyncTrashHeader(
+                    trashCount = if (state.trashVaultId == vault.id) state.trashItems.size else 0,
+                    busy = state.busy,
+                    canEmpty = state.trashVaultId == vault.id && state.trashItems.isNotEmpty(),
+                    onRefresh = { scope.launch { controller.loadTrash(vault.id) } },
+                    onRequestEmpty = { confirmEmptyTrash = true }
                 )
             }
             if (state.trashStepUpRetryVaultId == vault.id) {
@@ -573,37 +360,19 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
                 }
             }
             item(key = "events-header") {
-                SectionHeader(
-                    title = t("events_title"),
-                    action = if (state.events.isNotEmpty()) {
-                        {
-                            TextButton(
-                                onClick = {
-                                    scope.launch {
-                                        clipboard.setClipEntry(
-                                            plainTextClipEntry(
-                                                "sync_events",
-                                                state.events.take(40).joinToString("\n")
-                                            )
-                                        )
-                                        copiedLogs = true
-                                    }
-                                }
-                            ) {
-                                Icon(
-                                    if (copiedLogs) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(15.dp)
+                SyncEventsHeader(
+                    hasEvents = state.events.isNotEmpty(),
+                    copiedLogs = copiedLogs,
+                    onCopyLogs = {
+                        scope.launch {
+                            clipboard.setClipEntry(
+                                plainTextClipEntry(
+                                    "sync_events",
+                                    state.events.take(40).joinToString("\n")
                                 )
-                                Spacer(Modifier.width(AppTheme.spacing.xs))
-                                Text(
-                                    if (copiedLogs) t("copied") else t("copy_logs"),
-                                    style = MaterialTheme.typography.labelMedium
-                                )
-                            }
+                            )
+                            copiedLogs = true
                         }
-                    } else {
-                        null
                     }
                 )
             }
