@@ -165,6 +165,7 @@ object E2eeEngine {
         }
     }
 
+    @OptIn(ExperimentalUnsignedTypes::class)
     fun randomBytes(size: Int): ByteArray {
         requireInitialized()
         return LibsodiumRandom.buf(size).toByteArray()
@@ -654,9 +655,12 @@ object E2eeEngine {
         }
     }
 
+    private val metaEncodeJson = Json { encodeDefaults = true }
+    private val metaDecodeJson = Json { ignoreUnknownKeys = true }
+
     fun encryptMeta(pathKey: ByteArray, vaultId: String, fileId: String, meta: EncryptedMetaPlain): String {
         val nonce = randomBytes(NONCE_BYTES)
-        val plaintext = Json { encodeDefaults = true }.encodeToString(EncryptedMetaPlain.serializer(), meta).encodeToByteArray()
+        val plaintext = metaEncodeJson.encodeToString(EncryptedMetaPlain.serializer(), meta).encodeToByteArray()
         val ciphertext = xchachaEncrypt(plaintext, metaAad(vaultId, fileId), nonce, pathKey)
         val encoded = Base64Url.encode(wireEnvelope(nonce, ciphertext))
         // Server hard limit (protocol section 1.4). The sync engine
@@ -680,7 +684,7 @@ object E2eeEngine {
         val (nonce, ciphertext) = parseWireEnvelope(decodeEnvelopeField(encryptedMeta, "encrypted_meta"))
         val plain = xchachaDecrypt(ciphertext, metaAad(vaultId, fileId), nonce, pathKey)
         try {
-            return Json { ignoreUnknownKeys = true }
+            return metaDecodeJson
                 .decodeFromString(EncryptedMetaPlain.serializer(), plain.decodeToString())
         } finally {
             plain.fill(0)

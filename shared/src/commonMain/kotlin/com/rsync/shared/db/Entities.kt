@@ -21,11 +21,13 @@ data class ChunkRef(
     val plainHash: String
 )
 
-fun encodeChunks(chunks: List<ChunkRef>): String = Json.encodeToString(chunks)
+private val CHUNKS_JSON = Json { ignoreUnknownKeys = true }
+
+fun encodeChunks(chunks: List<ChunkRef>): String = CHUNKS_JSON.encodeToString(chunks)
 
 fun decodeChunks(text: String): List<ChunkRef> =
     try {
-        Json { ignoreUnknownKeys = true }.decodeFromString<List<ChunkRef>>(text)
+        CHUNKS_JSON.decodeFromString<List<ChunkRef>>(text)
     } catch (_: Exception) {
         emptyList()
     }
@@ -67,7 +69,7 @@ data class VaultCursor(
 )
 
 /**
- * Projection of [LocalSyncState] without the (up to 2 MiB) encrypted base
+ * Projection of [LocalSyncState] without the (up to 1 MiB) encrypted base
  * snapshot blob and chunk list. Listing/counting paths must use this
  * instead of loading every row's blob into memory.
  */
