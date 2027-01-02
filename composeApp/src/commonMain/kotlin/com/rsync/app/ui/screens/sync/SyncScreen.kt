@@ -1,7 +1,10 @@
 package com.rsync.app.ui.screens.sync
 
+import com.rsync.app.plainTextClipEntry
 import com.rsync.app.t
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -14,9 +17,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.CloudSync
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.History
@@ -25,10 +31,14 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -47,6 +57,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -61,8 +72,10 @@ import com.rsync.app.ui.theme.AppTheme
 import com.rsync.shared.app.AppState
 import com.rsync.shared.app.MainTab
 import com.rsync.shared.app.RsyncController
+import com.rsync.shared.app.SyncFileEntry
 import com.rsync.shared.app.TrashEntry
 import com.rsync.shared.platformName
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -72,14 +85,26 @@ import kotlinx.coroutines.launch
 @Composable
 fun SyncScreen(controller: RsyncController, state: AppState) {
     val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboard.current
     val activeId = state.activeVaultId ?: state.selectedVault?.id
     val vault = state.selectedVault
     val vaultFiles = remember(state.files, activeId) { state.files.filter { it.vaultId == activeId } }
     var fileQuery by remember(activeId) { mutableStateOf("") }
     var fileFilter by remember(activeId) { mutableStateOf(FileStatusFilter.ALL) }
-    val filteredFiles = remember(vaultFiles, fileQuery, fileFilter) {
-        filterSyncFiles(vaultFiles, fileQuery, fileFilter)
+    var fileSort by remember(activeId) { mutableStateOf(FileSortOrder.NAME_ASC) }
+    var sortMenuExpanded by remember { mutableStateOf(false) }
+    var selectedFile by remember(activeId) { mutableStateOf<SyncFileEntry?>(null) }
+    var copiedLogs by remember { mutableStateOf(false) }
+    LaunchedEffect(copiedLogs) {
+        if (copiedLogs) {
+            delay(1800L)
+            copiedLogs = false
+        }
     }
+    val filteredFiles = remember(vaultFiles, fileQuery, fileFilter, fileSort) {
+        filterAndSortSyncFiles(vaultFiles, fileQuery, fileFilter, fileSort)
+    }
+    val isFilterActive = fileQuery.isNotBlank() || fileFilter != FileStatusFilter.ALL
     var renameTarget by remember { mutableStateOf<TrashEntry?>(null) }
     var renameDraft by remember { mutableStateOf("") }
     var confirmEmptyTrash by remember { mutableStateOf(false) }
@@ -107,6 +132,12 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
         )
     }
 
+    selectedFile?.let { entry ->
+        FileDetailDialog(
+            entry = entry,
+            onDismiss = { selectedFile = null }
+        )
+    }
     renameTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { renameTarget = null },
@@ -345,7 +376,13 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
                                 null
                             }
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.spacing.sm)) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(AppTheme.spacing.sm),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             val chips = listOf(
                                 FileStatusFilter.ALL to t("filter_all"),
                                 FileStatusFilter.SYNCED to t("filter_synced"),
@@ -358,6 +395,58 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
                                     label = { Text(label, style = MaterialTheme.typography.labelMedium) }
                                 )
                             }
+                            Box {
+                                val sortOptions = listOf(
+                                    FileSortOrder.NAME_ASC to t("sort_name_asc"),
+                                    FileSortOrder.UPDATED_DESC to t("sort_updated_desc"),
+                                    FileSortOrder.SIZE_DESC to t("sort_size_desc"),
+                                    FileSortOrder.REVISION_DESC to t("sort_revision_desc")
+                                )
+                                val currentSortLabel = sortOptions.first { it.first == fileSort }.second
+                                AssistChip(
+                                    onClick = { sortMenuExpanded = true },
+                                    label = { Text(currentSortLabel, style = MaterialTheme.typography.labelMedium) },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Rounded.SwapVert,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                )
+                                DropdownMenu(
+                                    expanded = sortMenuExpanded,
+                                    onDismissRequest = { sortMenuExpanded = false }
+                                ) {
+                                    sortOptions.forEach { (order, label) ->
+                                        DropdownMenuItem(
+                                            text = { Text(label) },
+                                            trailingIcon = if (fileSort == order) {
+                                                {
+                                                    Icon(
+                                                        Icons.Rounded.Check,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                }
+                                            } else {
+                                                null
+                                            },
+                                            onClick = {
+                                                fileSort = order
+                                                sortMenuExpanded = false
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (isFilterActive) {
+                            Text(
+                                t("files_showing_count", filteredFiles.size, vaultFiles.size),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
                 }
@@ -375,12 +464,17 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
                     EmptyStateView(
                         icon = Icons.Rounded.Search,
                         title = t("no_matching_files"),
-                        message = fileQuery.ifBlank { t("empty_dir") }
+                        message = fileQuery.ifBlank { t("empty_dir") },
+                        actionLabel = t("reset_filter"),
+                        onAction = {
+                            fileQuery = ""
+                            fileFilter = FileStatusFilter.ALL
+                        }
                     )
                 }
             } else {
                 items(filteredFiles, key = { it.fileId }) { entry ->
-                    FileRow(entry)
+                    FileRow(entry = entry, onClick = { selectedFile = entry })
                 }
             }
             item(key = "trash-header") {
@@ -479,7 +573,39 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
                 }
             }
             item(key = "events-header") {
-                SectionHeader(title = t("events_title"))
+                SectionHeader(
+                    title = t("events_title"),
+                    action = if (state.events.isNotEmpty()) {
+                        {
+                            TextButton(
+                                onClick = {
+                                    scope.launch {
+                                        clipboard.setClipEntry(
+                                            plainTextClipEntry(
+                                                "sync_events",
+                                                state.events.take(40).joinToString("\n")
+                                            )
+                                        )
+                                        copiedLogs = true
+                                    }
+                                }
+                            ) {
+                                Icon(
+                                    if (copiedLogs) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(Modifier.width(AppTheme.spacing.xs))
+                                Text(
+                                    if (copiedLogs) t("copied") else t("copy_logs"),
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
+                        }
+                    } else {
+                        null
+                    }
+                )
             }
             if (state.events.isEmpty()) {
                 item(key = "events-empty") {

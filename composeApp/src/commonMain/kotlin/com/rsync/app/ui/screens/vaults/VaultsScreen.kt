@@ -1,7 +1,9 @@
 package com.rsync.app.ui.screens.vaults
 
 import com.rsync.app.t
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -15,18 +17,28 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.Workspaces
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -64,6 +76,14 @@ fun VaultsScreen(controller: RsyncController, state: AppState) {
     var newName by remember { mutableStateOf("") }
     var newPassphrase by remember { mutableStateOf("") }
     var passphrases by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var spaceQuery by remember { mutableStateOf("") }
+    var spaceFilter by remember { mutableStateOf(VaultStatusFilter.ALL) }
+    var spaceSort by remember { mutableStateOf(VaultSortOrder.NAME_ASC) }
+    var sortMenuExpanded by remember { mutableStateOf(false) }
+    val openVaultIds = remember(state.openVaults) { state.openVaults.map { it.id }.toSet() }
+    val filteredVaults = remember(state.vaults, openVaultIds, spaceQuery, spaceFilter, spaceSort) {
+        filterAndSortVaults(state.vaults, openVaultIds, spaceQuery, spaceFilter, spaceSort)
+    }
     val usage = remember(state.vaults) {
         Triple(
             state.vaults.sumOf { it.currentBytes },
@@ -237,6 +257,96 @@ fun VaultsScreen(controller: RsyncController, state: AppState) {
                 }
             )
         }
+        if (state.vaults.size > 1) {
+            item(key = "spaces-filter") {
+                Column(verticalArrangement = Arrangement.spacedBy(AppTheme.spacing.sm)) {
+                    AppTextField(
+                        value = spaceQuery,
+                        onValueChange = { spaceQuery = it },
+                        label = t("spaces_search_hint"),
+                        modifier = Modifier.fillMaxWidth(),
+                        leadingIcon = Icons.Rounded.Search,
+                        trailingIcon = if (spaceQuery.isNotEmpty()) {
+                            {
+                                IconButton(onClick = { spaceQuery = "" }) {
+                                    Icon(
+                                        Icons.Rounded.Close,
+                                        contentDescription = t("clear_search"),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        } else {
+                            null
+                        }
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(AppTheme.spacing.sm),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val chips = listOf(
+                            VaultStatusFilter.ALL to t("filter_all"),
+                            VaultStatusFilter.OPEN to t("spaces_filter_open"),
+                            VaultStatusFilter.CLOSED to t("spaces_filter_closed")
+                        )
+                        chips.forEach { (mode, label) ->
+                            FilterChip(
+                                selected = spaceFilter == mode,
+                                onClick = { spaceFilter = mode },
+                                label = { Text(label, style = MaterialTheme.typography.labelMedium) }
+                            )
+                        }
+                        Box {
+                            val sortOptions = listOf(
+                                VaultSortOrder.NAME_ASC to t("sort_name_asc"),
+                                VaultSortOrder.USED_DESC to t("spaces_sort_used_desc"),
+                                VaultSortOrder.FILES_DESC to t("spaces_sort_files_desc")
+                            )
+                            val currentSortLabel = sortOptions.first { it.first == spaceSort }.second
+                            AssistChip(
+                                onClick = { sortMenuExpanded = true },
+                                label = { Text(currentSortLabel, style = MaterialTheme.typography.labelMedium) },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Rounded.SwapVert,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            )
+                            DropdownMenu(
+                                expanded = sortMenuExpanded,
+                                onDismissRequest = { sortMenuExpanded = false }
+                            ) {
+                                sortOptions.forEach { (order, label) ->
+                                    DropdownMenuItem(
+                                        text = { Text(label) },
+                                        trailingIcon = if (spaceSort == order) {
+                                            {
+                                                Icon(
+                                                    Icons.Rounded.Check,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        } else {
+                                            null
+                                        },
+                                        onClick = {
+                                            spaceSort = order
+                                            sortMenuExpanded = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if (state.vaults.isEmpty()) {
             item(key = "spaces-empty") {
                 AppCard {
@@ -247,9 +357,24 @@ fun VaultsScreen(controller: RsyncController, state: AppState) {
                     )
                 }
             }
+        } else if (filteredVaults.isEmpty()) {
+            item(key = "spaces-filter-empty") {
+                AppCard {
+                    EmptyStateView(
+                        icon = Icons.Rounded.Search,
+                        title = t("no_matching_spaces"),
+                        message = spaceQuery.ifBlank { t("no_spaces") },
+                        actionLabel = t("reset_filter"),
+                        onAction = {
+                            spaceQuery = ""
+                            spaceFilter = VaultStatusFilter.ALL
+                        }
+                    )
+                }
+            }
         }
 
-        items(state.vaults, key = { it.id }) { vault ->
+        items(filteredVaults, key = { it.id }) { vault ->
             VaultCard(
                 vault = vault,
                 state = state,

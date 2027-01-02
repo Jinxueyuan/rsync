@@ -3,6 +3,7 @@ package com.rsync.app.ui.screens.sync
 import com.rsync.app.t
 import com.rsync.app.SafFolderPickerButton
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -332,9 +333,13 @@ internal fun FilesHeader(
 }
 
 @Composable
-internal fun FileRow(entry: SyncFileEntry) {
+internal fun FileRow(
+    entry: SyncFileEntry,
+    onClick: (() -> Unit)? = null
+) {
     Column {
         ListItem(
+            modifier = if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier,
             colors = ListItemDefaults.colors(containerColor = Color.Transparent),
             leadingContent = {
                 Surface(
@@ -366,8 +371,9 @@ internal fun FileRow(entry: SyncFileEntry) {
                 )
             },
             supportingContent = {
+                val updatedLabel = entry.updatedAt.takeIf { it > 0L }?.let { " · ${relativeTime(it)}" }.orEmpty()
                 Text(
-                    "rev ${entry.revision} · ${formatBytes(entry.sizeBytes)}",
+                    "rev ${entry.revision} · ${formatBytes(entry.sizeBytes)}$updatedLabel",
                     style = monoStyle(11.sp),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -492,3 +498,31 @@ internal fun filterSyncFiles(
         matchesStatus && (needle.isEmpty() || entry.path.contains(needle, ignoreCase = true))
     }
 }
+
+/** Sort orders for the active vault's file list. */
+internal enum class FileSortOrder { NAME_ASC, UPDATED_DESC, SIZE_DESC, REVISION_DESC }
+
+/** Sorts [files] according to [sortOrder], breaking ties by case-insensitive path. */
+internal fun sortSyncFiles(
+    files: List<SyncFileEntry>,
+    sortOrder: FileSortOrder
+): List<SyncFileEntry> = when (sortOrder) {
+    FileSortOrder.NAME_ASC -> files.sortedBy { it.path.lowercase() }
+    FileSortOrder.UPDATED_DESC -> files.sortedWith(
+        compareByDescending<SyncFileEntry> { it.updatedAt }.thenBy { it.path.lowercase() }
+    )
+    FileSortOrder.SIZE_DESC -> files.sortedWith(
+        compareByDescending<SyncFileEntry> { it.sizeBytes }.thenBy { it.path.lowercase() }
+    )
+    FileSortOrder.REVISION_DESC -> files.sortedWith(
+        compareByDescending<SyncFileEntry> { it.revision }.thenBy { it.path.lowercase() }
+    )
+}
+
+/** Filters and sorts [files] by status, path query, and [sortOrder]. */
+internal fun filterAndSortSyncFiles(
+    files: List<SyncFileEntry>,
+    query: String,
+    filter: FileStatusFilter,
+    sortOrder: FileSortOrder
+): List<SyncFileEntry> = sortSyncFiles(filterSyncFiles(files, query, filter), sortOrder)
