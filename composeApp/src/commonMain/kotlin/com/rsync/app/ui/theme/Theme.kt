@@ -20,6 +20,24 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
+/** User-selectable appearance mode. */
+enum class ThemeMode {
+    SYSTEM,
+    LIGHT,
+    DARK
+}
+
+/** CompositionLocal payload exposing the active [ThemeMode] and its setter. */
+@Immutable
+data class ThemeModeState(
+    val mode: ThemeMode,
+    val onModeChange: (ThemeMode) -> Unit
+)
+
+val LocalThemeMode = staticCompositionLocalOf {
+    ThemeModeState(ThemeMode.SYSTEM) {}
+}
+
 /**
  * Semantic color facade backed by the active Material 3 [ColorScheme] plus
  * status tones (warn / info / success) that Material 3 does not define as
@@ -212,7 +230,12 @@ val LocalAppColors = staticCompositionLocalOf {
  */
 @Composable
 fun RsyncTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    themeMode: ThemeMode = ThemeMode.SYSTEM,
+    darkTheme: Boolean = when (themeMode) {
+        ThemeMode.SYSTEM -> isSystemInDarkTheme()
+        ThemeMode.LIGHT -> false
+        ThemeMode.DARK -> true
+    },
     dynamicColor: Boolean = true,
     content: @Composable () -> Unit
 ) {

@@ -21,19 +21,23 @@ import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Restore
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Button
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -41,13 +45,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rsync.app.ui.components.AppCard
-import com.rsync.app.ui.theme.AppTheme
 import com.rsync.app.ui.components.SectionHeader
 import com.rsync.app.ui.components.StatusChip
 import com.rsync.app.ui.components.Tone
 import com.rsync.app.ui.components.formatBytes
 import com.rsync.app.ui.components.monoStyle
 import com.rsync.app.ui.components.relativeTime
+import com.rsync.app.ui.theme.AppTheme
 import com.rsync.shared.app.SyncFileEntry
 import com.rsync.shared.app.TrashEntry
 
@@ -69,7 +73,11 @@ internal fun SafFolderCard(
         Text(
             safUri ?: t("saf_folder_none"),
             style = monoStyle(11.sp),
-            color = if (safUri != null) AppTheme.colors.textMain else AppTheme.colors.textDim,
+            color = if (safUri != null) {
+                MaterialTheme.colorScheme.onSurface
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
             maxLines = 2,
             overflow = TextOverflow.Ellipsis
         )
@@ -77,7 +85,7 @@ internal fun SafFolderCard(
         Text(
             t("saf_folder_note"),
             style = MaterialTheme.typography.bodySmall,
-            color = AppTheme.colors.textDim
+            color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Spacer(Modifier.height(AppTheme.spacing.md))
         Row(
@@ -86,12 +94,14 @@ internal fun SafFolderCard(
         ) {
             SafFolderPickerButton(enabled = !busy, onPicked = onPicked)
             if (safUri != null) {
-                TextButton(onClick = onClear, enabled = !busy) {
-                    Text(
-                        t("saf_folder_clear"),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = AppTheme.colors.danger
+                TextButton(
+                    onClick = onClear,
+                    enabled = !busy,
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error
                     )
+                ) {
+                    Text(t("saf_folder_clear"), style = MaterialTheme.typography.labelMedium)
                 }
             }
         }
@@ -116,25 +126,34 @@ internal fun OpenVaultCard(
     val stopped = statusRaw == "stopped"
     val tone = if (paused) Tone.Warn else statusTone(statusRaw)
     val toneColor = when (tone) {
-        Tone.Accent, Tone.Success -> colors.accent
+        Tone.Accent, Tone.Success -> MaterialTheme.colorScheme.primary
         Tone.Warn -> colors.warn
-        Tone.Danger -> colors.danger
-        Tone.Info -> colors.info
-        Tone.Neutral -> colors.textDim
+        Tone.Danger -> MaterialTheme.colorScheme.error
+        Tone.Info -> MaterialTheme.colorScheme.tertiary
+        Tone.Neutral -> MaterialTheme.colorScheme.onSurfaceVariant
     }
     val toneContainer = when (tone) {
-        Tone.Accent, Tone.Success -> colors.accentSoft
+        Tone.Accent, Tone.Success -> MaterialTheme.colorScheme.primaryContainer
         Tone.Warn -> colors.warnSoft
-        Tone.Danger -> colors.dangerSoft
-        Tone.Info -> colors.infoSoft
-        Tone.Neutral -> colors.surfaceAlt
+        Tone.Danger -> MaterialTheme.colorScheme.errorContainer
+        Tone.Info -> MaterialTheme.colorScheme.tertiaryContainer
+        Tone.Neutral -> MaterialTheme.colorScheme.surfaceContainerHigh
     }
     AppCard(
         modifier = Modifier.fillMaxWidth()
             .selectable(selected = active, enabled = !busy, role = Role.Tab) { onSelect() }
             .semantics { this.selected = active },
-        contentPadding = PaddingValues(start = AppTheme.spacing.lg, end = AppTheme.spacing.md, top = AppTheme.spacing.md, bottom = AppTheme.spacing.md),
-        borderColor = if (active) colors.accent.copy(alpha = 0.55f) else colors.border,
+        contentPadding = PaddingValues(
+            start = AppTheme.spacing.lg,
+            end = AppTheme.spacing.md,
+            top = AppTheme.spacing.md,
+            bottom = AppTheme.spacing.md
+        ),
+        borderColor = if (active) {
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+        } else {
+            MaterialTheme.colorScheme.outlineVariant
+        },
         footer = {
             Column {
                 Box(Modifier.fillMaxWidth().height(2.dp).background(toneColor))
@@ -171,7 +190,7 @@ internal fun OpenVaultCard(
             Text(
                 name,
                 style = MaterialTheme.typography.titleSmall,
-                color = colors.textMain,
+                color = MaterialTheme.colorScheme.onSurface,
                 modifier = Modifier.weight(1f),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -179,14 +198,7 @@ internal fun OpenVaultCard(
             Switch(
                 checked = !stopped,
                 onCheckedChange = onToggle,
-                enabled = !busy,
-                colors = SwitchDefaults.colors(
-                    checkedTrackColor = colors.accent,
-                    checkedThumbColor = colors.onAccent,
-                    uncheckedTrackColor = colors.surfaceAlt,
-                    uncheckedThumbColor = colors.textDim,
-                    uncheckedBorderColor = colors.borderStrong
-                )
+                enabled = !busy
             )
         }
     }
@@ -304,15 +316,10 @@ internal fun FilesHeader(
                     Icon(
                         Icons.Rounded.Refresh,
                         contentDescription = null,
-                        modifier = Modifier.size(15.dp),
-                        tint = AppTheme.colors.accent
+                        modifier = Modifier.size(15.dp)
                     )
                     Spacer(Modifier.width(AppTheme.spacing.xs))
-                    Text(
-                        t("full_resync"),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = AppTheme.colors.accent
-                    )
+                    Text(t("full_resync"), style = MaterialTheme.typography.labelMedium)
                 }
                 StatusChip(
                     text = "${files.size}",
@@ -326,48 +333,55 @@ internal fun FilesHeader(
 
 @Composable
 internal fun FileRow(entry: SyncFileEntry) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = AppTheme.spacing.sm),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
-            modifier = Modifier
-                .size(32.dp)
-                .clip(MaterialTheme.shapes.small)
-                .background(AppTheme.colors.surfaceAlt),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                if (entry.deleted) Icons.Rounded.History else Icons.Rounded.Description,
-                contentDescription = null,
-                tint = if (entry.deleted) AppTheme.colors.textFaint else AppTheme.colors.textDim,
-                modifier = Modifier.size(16.dp)
-            )
-        }
-        Spacer(Modifier.width(AppTheme.spacing.md))
-        Column(Modifier.weight(1f)) {
-            Text(
-                entry.path,
-                style = MaterialTheme.typography.bodyMedium,
-                color = if (entry.deleted) AppTheme.colors.textDim else AppTheme.colors.textMain,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                "rev ${entry.revision} · ${formatBytes(entry.sizeBytes)}",
-                style = monoStyle(11.sp),
-                color = AppTheme.colors.textFaint,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-        Spacer(Modifier.width(AppTheme.spacing.sm))
-        StatusChip(
-            text = if (entry.deleted) t("deleted") else t("synced"),
-            tone = if (entry.deleted) Tone.Danger else Tone.Accent
+    Column {
+        ListItem(
+            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+            leadingContent = {
+                Surface(
+                    modifier = Modifier.size(36.dp),
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            if (entry.deleted) Icons.Rounded.History else Icons.Rounded.Description,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            },
+            headlineContent = {
+                Text(
+                    entry.path,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (entry.deleted) {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
+            supportingContent = {
+                Text(
+                    "rev ${entry.revision} · ${formatBytes(entry.sizeBytes)}",
+                    style = monoStyle(11.sp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
+            trailingContent = {
+                StatusChip(
+                    text = if (entry.deleted) t("deleted") else t("synced"),
+                    tone = if (entry.deleted) Tone.Danger else Tone.Accent
+                )
+            }
         )
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
     }
 }
 
@@ -379,61 +393,70 @@ internal fun TrashRow(
     onRestore: () -> Unit,
     onRenameRestore: () -> Unit
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = AppTheme.spacing.sm),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
-            modifier = Modifier
-                .size(32.dp)
-                .clip(MaterialTheme.shapes.small)
-                .background(AppTheme.colors.surfaceAlt),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                Icons.Rounded.History,
-                contentDescription = null,
-                tint = AppTheme.colors.textFaint,
-                modifier = Modifier.size(16.dp)
-            )
-        }
-        Spacer(Modifier.width(AppTheme.spacing.md))
-        Column(Modifier.weight(1f)) {
-            Text(
-                entry.path ?: t("trash_path_undecryptable"),
-                style = MaterialTheme.typography.bodyMedium,
-                color = AppTheme.colors.textDim,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                t(
-                    "trash_deleted_at",
-                    relativeTime(entry.deletedAt),
-                    formatBytes(entry.ciphertextBytes)
-                ),
-                style = monoStyle(11.sp),
-                color = AppTheme.colors.textFaint,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-        Spacer(Modifier.width(AppTheme.spacing.sm))
-        TextButton(onClick = onRenameRestore, enabled = !busy) {
-            Text(t("trash_restore_rename"), style = MaterialTheme.typography.labelMedium)
-        }
-        OutlinedButton(
-            onClick = onRestore,
-            enabled = !busy,
-            shape = MaterialTheme.shapes.small,
-            modifier = Modifier.height(40.dp)
-        ) {
-            Icon(Icons.Rounded.Restore, contentDescription = null, modifier = Modifier.size(15.dp))
-            Spacer(Modifier.width(AppTheme.spacing.xs))
-            Text(t("trash_restore"), style = MaterialTheme.typography.labelMedium)
-        }
+    Column {
+        ListItem(
+            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+            leadingContent = {
+                Surface(
+                    modifier = Modifier.size(36.dp),
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            Icons.Rounded.History,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            },
+            headlineContent = {
+                Text(
+                    entry.path ?: t("trash_path_undecryptable"),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
+            supportingContent = {
+                Text(
+                    t(
+                        "trash_deleted_at",
+                        relativeTime(entry.deletedAt),
+                        formatBytes(entry.ciphertextBytes)
+                    ),
+                    style = monoStyle(11.sp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
+            trailingContent = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(AppTheme.spacing.xs)
+                ) {
+                    TextButton(onClick = onRenameRestore, enabled = !busy) {
+                        Text(t("trash_restore_rename"), style = MaterialTheme.typography.labelMedium)
+                    }
+                    FilledTonalButton(
+                        onClick = onRestore,
+                        enabled = !busy,
+                        shape = MaterialTheme.shapes.small,
+                        contentPadding = PaddingValues(horizontal = AppTheme.spacing.md, vertical = AppTheme.spacing.xs),
+                        modifier = Modifier.height(36.dp)
+                    ) {
+                        Icon(Icons.Rounded.Restore, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(AppTheme.spacing.xs))
+                        Text(t("trash_restore"), style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
+        )
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
     }
 }
 

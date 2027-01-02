@@ -7,7 +7,7 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.background
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,7 +26,6 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
@@ -34,17 +33,20 @@ import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -60,7 +62,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rsync.app.ui.components.AppCard
 import com.rsync.app.ui.components.AppTextField
-import com.rsync.app.ui.theme.AppTheme
 import com.rsync.app.ui.components.ConfirmDialog
 import com.rsync.app.ui.components.SectionHeader
 import com.rsync.app.ui.components.StatusChip
@@ -68,6 +69,7 @@ import com.rsync.app.ui.components.Tone
 import com.rsync.app.ui.components.formatBytes
 import com.rsync.app.ui.components.monoStyle
 import com.rsync.app.ui.components.relativeTime
+import com.rsync.app.ui.theme.AppTheme
 import com.rsync.shared.app.AppState
 import com.rsync.shared.app.RsyncController
 import com.rsync.shared.crypto.PassphrasePolicy
@@ -145,19 +147,27 @@ internal fun VaultCard(
 
     AppCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(MaterialTheme.shapes.small)
-                    .background(AppTheme.colors.surfaceAlt),
-                contentAlignment = Alignment.Center
+            Surface(
+                modifier = Modifier.size(40.dp),
+                shape = MaterialTheme.shapes.small,
+                color = if (unlocked || syncing) {
+                    MaterialTheme.colorScheme.primaryContainer
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHigh
+                }
             ) {
-                Icon(
-                    if (unlocked || syncing) Icons.Rounded.LockOpen else Icons.Rounded.Lock,
-                    contentDescription = null,
-                    tint = if (unlocked || syncing) AppTheme.colors.accent else AppTheme.colors.textDim,
-                    modifier = Modifier.size(18.dp)
-                )
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        if (unlocked || syncing) Icons.Rounded.LockOpen else Icons.Rounded.Lock,
+                        contentDescription = null,
+                        tint = if (unlocked || syncing) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
             }
             Spacer(Modifier.width(AppTheme.spacing.md))
             if (renaming) {
@@ -168,7 +178,7 @@ internal fun VaultCard(
                     modifier = Modifier.weight(1f)
                 )
                 TextButton(onClick = { renaming = false; nameDraft = vault.name }) {
-                    Text(t("cancel"), style = MaterialTheme.typography.labelMedium, color = AppTheme.colors.textDim)
+                    Text(t("cancel"), style = MaterialTheme.typography.labelMedium)
                 }
                 Button(
                     onClick = {
@@ -186,14 +196,14 @@ internal fun VaultCard(
                     Text(
                         vault.name,
                         style = MaterialTheme.typography.titleMedium,
-                        color = AppTheme.colors.textMain,
+                        color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         t("vault_meta", vault.id, vault.keyVersion, vault.fileCount, vault.versionCount),
                         style = MaterialTheme.typography.labelSmall,
-                        color = AppTheme.colors.textFaint,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -207,9 +217,18 @@ internal fun VaultCard(
                     Spacer(Modifier.width(AppTheme.spacing.xs))
                 }
                 TextButton(onClick = { renaming = true; nameDraft = vault.name }) {
-                    Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(15.dp), tint = AppTheme.colors.textDim)
+                    Icon(
+                        Icons.Rounded.Edit,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     Spacer(Modifier.width(AppTheme.spacing.xs))
-                    Text(t("rename"), style = MaterialTheme.typography.labelMedium, color = AppTheme.colors.textDim)
+                    Text(
+                        t("rename"),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
         }
@@ -226,7 +245,7 @@ internal fun VaultCard(
             t("retention_line", vault.retentionDays, vault.maxVersions) + " · " +
                 (vault.lastSyncedAt?.let { t("last_synced", relativeTime(it)) } ?: t("not_synced_yet")),
             style = MaterialTheme.typography.labelSmall,
-            color = AppTheme.colors.textFaint
+            color = MaterialTheme.colorScheme.onSurfaceVariant
         )
 
         Spacer(Modifier.height(AppTheme.spacing.lg))
@@ -242,11 +261,7 @@ internal fun VaultCard(
                 },
                 enabled = !state.busy,
                 shape = MaterialTheme.shapes.small,
-                modifier = Modifier.fillMaxWidth().height(48.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = AppTheme.colors.accent,
-                    contentColor = AppTheme.colors.onAccent
-                )
+                modifier = Modifier.fillMaxWidth().height(48.dp)
             ) {
                 Text(
                     if (syncing) t("view_sync") else t("open_sync"),
@@ -281,11 +296,7 @@ internal fun VaultCard(
                     },
                     enabled = !state.busy,
                     shape = MaterialTheme.shapes.small,
-                    modifier = Modifier.height(48.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = AppTheme.colors.accent,
-                        contentColor = AppTheme.colors.onAccent
-                    )
+                    modifier = Modifier.height(48.dp)
                 ) {
                     Text(if (syncing) t("view_sync") else t("unlock_open"), style = MaterialTheme.typography.labelLarge)
                 }
@@ -295,16 +306,24 @@ internal fun VaultCard(
         if (!unlocked && !syncing) {
             Spacer(Modifier.height(AppTheme.spacing.sm))
             TextButton(onClick = { showRecover = !showRecover }) {
-                Text(t("recover_with_key"), style = MaterialTheme.typography.labelMedium, color = AppTheme.colors.accent)
+                Text(t("recover_with_key"), style = MaterialTheme.typography.labelMedium)
             }
             if (showRecover) {
                 Column(verticalArrangement = Arrangement.spacedBy(AppTheme.spacing.sm)) {
-                    AppTextField(value = recoveryInput, onValueChange = { recoveryInput = it },
-                        label = t("recovery_key_input"), modifier = Modifier.fillMaxWidth())
-                    AppTextField(value = recoverNewPass, onValueChange = { recoverNewPass = it },
-                        label = t("new_passphrase"), modifier = Modifier.fillMaxWidth(),
+                    AppTextField(
+                        value = recoveryInput,
+                        onValueChange = { recoveryInput = it },
+                        label = t("recovery_key_input"),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    AppTextField(
+                        value = recoverNewPass,
+                        onValueChange = { recoverNewPass = it },
+                        label = t("new_passphrase"),
+                        modifier = Modifier.fillMaxWidth(),
                         visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)
+                    )
                     Button(
                         onClick = {
                             val rk = recoveryInput; val np = recoverNewPass
@@ -312,7 +331,8 @@ internal fun VaultCard(
                             scope.launch { controller.recoverWithRecoveryKey(vault.id, rk, np) }
                         },
                         enabled = !state.busy && recoveryInput.isNotBlank() && recoverNewPass.isNotEmpty(),
-                        shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxWidth().height(44.dp)
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.fillMaxWidth().height(44.dp)
                     ) { Text(t("recover_with_key")) }
                 }
             }
@@ -330,12 +350,12 @@ internal fun VaultCard(
                     Text(
                         t("saf_folder_title"),
                         style = MaterialTheme.typography.labelMedium,
-                        color = AppTheme.colors.textDim
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
                         safUri,
                         style = monoStyle(11.sp),
-                        color = AppTheme.colors.textDim,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -352,7 +372,7 @@ internal fun VaultCard(
                         modifier = Modifier.weight(1f),
                         leadingIcon = Icons.Rounded.FolderOpen
                     )
-                    OutlinedButton(
+                    FilledTonalButton(
                         onClick = { scope.launch { controller.changeFolder(vault.id, folder) } },
                         enabled = !state.busy && folder.isNotBlank(),
                         shape = MaterialTheme.shapes.small,
@@ -364,7 +384,9 @@ internal fun VaultCard(
             }
         }
 
-        Spacer(Modifier.height(AppTheme.spacing.sm))
+        Spacer(Modifier.height(AppTheme.spacing.md))
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        Spacer(Modifier.height(AppTheme.spacing.xs))
         val advancedStateLabel = if (advanced) t("collapse") else t("expand")
         Row(
             modifier = Modifier
@@ -375,18 +397,23 @@ internal fun VaultCard(
                 .padding(vertical = AppTheme.spacing.sm),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(Icons.Rounded.Tune, contentDescription = null, tint = AppTheme.colors.textDim, modifier = Modifier.size(16.dp))
+            Icon(
+                Icons.Rounded.Tune,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(16.dp)
+            )
             Spacer(Modifier.width(AppTheme.spacing.sm))
             Text(
                 t("policy_section"),
                 style = MaterialTheme.typography.labelMedium,
-                color = AppTheme.colors.textDim,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.weight(1f)
             )
             Icon(
                 Icons.Rounded.ExpandMore,
                 contentDescription = if (advanced) t("collapse") else t("expand"),
-                tint = AppTheme.colors.textDim,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.size(18.dp).rotate(if (advanced) 180f else 0f)
             )
         }
@@ -396,7 +423,10 @@ internal fun VaultCard(
             enter = fadeIn(tween(AppTheme.motion.fast)) + expandVertically(tween(AppTheme.motion.normal)),
             exit = fadeOut(tween(AppTheme.motion.fast)) + shrinkVertically(tween(AppTheme.motion.normal))
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(AppTheme.spacing.md)) {
+            Column(
+                modifier = Modifier.padding(top = AppTheme.spacing.sm),
+                verticalArrangement = Arrangement.spacedBy(AppTheme.spacing.md)
+            ) {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(AppTheme.spacing.sm),
                     verticalAlignment = Alignment.CenterVertically
@@ -421,7 +451,7 @@ internal fun VaultCard(
                             imeAction = ImeAction.Done
                         )
                     )
-                    OutlinedButton(
+                    FilledTonalButton(
                         onClick = {
                             scope.launch {
                                 val r = retention.toIntOrNull() ?: return@launch
@@ -451,6 +481,10 @@ internal fun VaultCard(
                         onClick = { confirmPurge = true },
                         enabled = !state.busy,
                         shape = MaterialTheme.shapes.small,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error
+                        ),
                         modifier = Modifier.height(40.dp)
                     ) {
                         Icon(Icons.Rounded.DeleteSweep, contentDescription = null, modifier = Modifier.size(15.dp))
@@ -462,11 +496,12 @@ internal fun VaultCard(
                 // (this used to fire deleted_only purge on a bare tap).
                 TextButton(
                     onClick = { confirmEmptyTrash = true },
-                    enabled = !state.busy
+                    enabled = !state.busy,
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
                 ) {
-                    Icon(Icons.Rounded.DeleteSweep, contentDescription = null, tint = AppTheme.colors.danger, modifier = Modifier.size(15.dp))
+                    Icon(Icons.Rounded.DeleteSweep, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(AppTheme.spacing.xs))
-                    Text(t("purge_deleted_only"), style = MaterialTheme.typography.labelMedium, color = AppTheme.colors.danger)
+                    Text(t("purge_deleted_only"), style = MaterialTheme.typography.labelMedium)
                 }
                 if (state.trashStepUpRetryVaultId == vault.id) {
                     Text(
@@ -478,43 +513,62 @@ internal fun VaultCard(
                         onClick = { scope.launch { controller.emptyTrash(vault.id) } },
                         enabled = !state.busy
                     ) {
-                        Text(
-                            t("trash_step_up_retry"),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = AppTheme.colors.accent
-                        )
+                        Text(t("trash_step_up_retry"), style = MaterialTheme.typography.labelMedium)
                     }
                 }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 SectionHeader(title = t("key_section"))
                 Text(
                     if (state.vaultKeyInfo[vault.id]?.hasRecoveryEnvelope == true) t("has_recovery") else t("no_recovery"),
-                    style = MaterialTheme.typography.bodySmall, color = AppTheme.colors.textDim
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                OutlinedButton(
+                FilledTonalButton(
                     onClick = { scope.launch { controller.enrollRecoveryKey(vault.id, passphrase.ifBlank { null }) } },
-                    enabled = !state.busy, shape = MaterialTheme.shapes.small, modifier = Modifier.height(40.dp)
+                    enabled = !state.busy,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.height(40.dp)
                 ) { Text(t("enroll_recovery"), style = MaterialTheme.typography.labelMedium) }
-                AppTextField(value = oldPass, onValueChange = { oldPass = it }, label = t("old_passphrase"),
-                    modifier = Modifier.fillMaxWidth(), visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
-                AppTextField(value = newPass, onValueChange = { newPass = it }, label = t("new_passphrase"),
-                    modifier = Modifier.fillMaxWidth(), visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+                AppTextField(
+                    value = oldPass,
+                    onValueChange = { oldPass = it },
+                    label = t("old_passphrase"),
+                    modifier = Modifier.fillMaxWidth(),
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)
+                )
+                AppTextField(
+                    value = newPass,
+                    onValueChange = { newPass = it },
+                    label = t("new_passphrase"),
+                    modifier = Modifier.fillMaxWidth(),
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)
+                )
                 if (newPass.isNotEmpty() && !PassphrasePolicy.assess(newPass).acceptableForNew) {
-                    Text(t("passphrase_weak_hint"), style = MaterialTheme.typography.bodySmall, color = AppTheme.colors.danger)
+                    Text(
+                        t("passphrase_weak_hint"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
                 }
-                OutlinedButton(
+                FilledTonalButton(
                     onClick = {
                         val o = oldPass; val n = newPass; oldPass = ""; newPass = ""
                         scope.launch { controller.changePassphrase(vault.id, o, n) }
                     },
                     enabled = !state.busy && oldPass.isNotEmpty() && newPass.isNotEmpty(),
-                    shape = MaterialTheme.shapes.small, modifier = Modifier.height(40.dp)
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.height(40.dp)
                 ) { Text(t("change_passphrase"), style = MaterialTheme.typography.labelMedium) }
-                TextButton(onClick = { confirmDelete = true }, enabled = !state.busy) {
-                    Icon(Icons.Rounded.Delete, contentDescription = null, tint = AppTheme.colors.danger, modifier = Modifier.size(16.dp))
+                TextButton(
+                    onClick = { confirmDelete = true },
+                    enabled = !state.busy,
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Icon(Icons.Rounded.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(AppTheme.spacing.xs))
-                    Text(t("delete_space"), style = MaterialTheme.typography.labelMedium, color = AppTheme.colors.danger)
+                    Text(t("delete_space"), style = MaterialTheme.typography.labelMedium)
                 }
             }
         }
@@ -524,11 +578,15 @@ internal fun VaultCard(
 @Composable
 private fun StatCell(label: String, value: String, emphasised: Boolean = false) {
     Column {
-        Text(label, style = MaterialTheme.typography.labelSmall, color = AppTheme.colors.textFaint)
+        Text(
+            label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
         Text(
             value,
             style = MaterialTheme.typography.titleSmall,
-            color = if (emphasised) AppTheme.colors.textMain else AppTheme.colors.textDim
+            color = if (emphasised) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
         )
     }
 }

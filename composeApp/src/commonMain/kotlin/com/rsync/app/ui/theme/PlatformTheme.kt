@@ -9,3 +9,11 @@ import androidx.compose.runtime.Composable
  */
 @Composable
 expect fun platformDynamicColorScheme(darkTheme: Boolean): ColorScheme?
+
+/**
+ * Remembers and persists the user's [ThemeMode] preference using each
+ * platform's lightweight UI preferences store (Android SharedPreferences /
+ * Desktop java.util.prefs.Preferences).
+ */
+@Composable
+expect fun rememberPlatformThemeMode(): Pair<ThemeMode, (ThemeMode) -> Unit>

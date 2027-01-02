@@ -73,7 +73,10 @@ import com.rsync.app.ui.screens.settings.SettingsScreen
 import com.rsync.app.ui.screens.sync.SyncScreen
 import com.rsync.app.ui.screens.vaults.VaultsScreen
 import com.rsync.app.ui.theme.AppTheme
+import com.rsync.app.ui.theme.LocalThemeMode
 import com.rsync.app.ui.theme.RsyncTheme
+import com.rsync.app.ui.theme.ThemeModeState
+import com.rsync.app.ui.theme.rememberPlatformThemeMode
 import com.rsync.shared.app.AppPhase
 import com.rsync.shared.app.AppState
 import com.rsync.shared.app.MainTab
@@ -102,13 +105,17 @@ fun App(externalController: RsyncController? = null) {
     }
     LaunchedEffect(controller) { controller.initialize() }
     val state by controller.state.collectAsState()
+    val (themeMode, setThemeMode) = rememberPlatformThemeMode()
 
-    RsyncTheme {
+    RsyncTheme(themeMode = themeMode) {
         Surface(
             modifier = Modifier.fillMaxSize(),
             color = MaterialTheme.colorScheme.background
         ) {
-            CompositionLocalProvider(LocalLang provides state.language) {
+            CompositionLocalProvider(
+                LocalLang provides state.language,
+                LocalThemeMode provides ThemeModeState(themeMode, setThemeMode)
+            ) {
                 AnimatedContent(
                     targetState = state.phase,
                     transitionSpec = {

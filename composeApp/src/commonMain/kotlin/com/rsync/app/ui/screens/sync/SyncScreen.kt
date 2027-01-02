@@ -17,42 +17,43 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.CloudSync
-import androidx.compose.material.icons.rounded.Description
-import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Restore
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rsync.app.ui.components.AppCard
 import com.rsync.app.ui.components.AppTextField
 import com.rsync.app.ui.components.ConfirmDialog
-import com.rsync.app.ui.theme.AppTheme
 import com.rsync.app.ui.components.EmptyStateView
 import com.rsync.app.ui.components.SectionHeader
 import com.rsync.app.ui.components.UsageMeter
 import com.rsync.app.ui.components.monoStyle
+import com.rsync.app.ui.theme.AppTheme
 import com.rsync.shared.app.AppState
 import com.rsync.shared.app.MainTab
 import com.rsync.shared.app.RsyncController
@@ -106,7 +107,7 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
                     Text(
                         t("trash_restore_rename_note"),
                         style = MaterialTheme.typography.bodyMedium,
-                        color = AppTheme.colors.textDim
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     AppTextField(
                         value = renameDraft,
@@ -158,17 +159,25 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
         verticalArrangement = Arrangement.spacedBy(AppTheme.spacing.lg)
     ) {
         item(key = "quota") {
-            AppCard {
-                SectionHeader(title = t("total_capacity"))
-                Spacer(Modifier.height(AppTheme.spacing.md))
-                UsageMeter(
-                    usedBytes = state.totalUsedBytes,
-                    quotaBytes = state.quotaBytes,
-                    currentBytes = usage.first,
-                    historyBytes = usage.second,
-                    reclaimingBytes = usage.third,
-                    labels = Triple(t("current"), t("history"), t("reclaiming"))
+            ElevatedCard(
+                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.medium,
+                colors = CardDefaults.elevatedCardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
                 )
+            ) {
+                Column(Modifier.padding(AppTheme.spacing.lg)) {
+                    SectionHeader(title = t("total_capacity"))
+                    Spacer(Modifier.height(AppTheme.spacing.md))
+                    UsageMeter(
+                        usedBytes = state.totalUsedBytes,
+                        quotaBytes = state.quotaBytes,
+                        currentBytes = usage.first,
+                        historyBytes = usage.second,
+                        reclaimingBytes = usage.third,
+                        labels = Triple(t("current"), t("history"), t("reclaiming"))
+                    )
+                }
             }
         }
 
@@ -199,7 +208,7 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
                     horizontalArrangement = Arrangement.spacedBy(AppTheme.spacing.sm),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    OutlinedButton(
+                    FilledTonalButton(
                         onClick = { controller.setSyncPaused(!state.syncPaused) },
                         shape = MaterialTheme.shapes.small,
                         modifier = Modifier.weight(1f).height(44.dp)
@@ -298,11 +307,7 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
                                 },
                                 enabled = !state.busy && !state.syncPaused
                             ) {
-                                Text(
-                                    t("full_resync"),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = AppTheme.colors.accent
-                                )
+                                Text(t("full_resync"), style = MaterialTheme.typography.labelMedium)
                             }
                         }
                     }
@@ -337,33 +342,26 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
                                 Icon(
                                     Icons.Rounded.Refresh,
                                     contentDescription = null,
-                                    modifier = Modifier.size(15.dp),
-                                    tint = AppTheme.colors.accent
+                                    modifier = Modifier.size(15.dp)
                                 )
                                 Spacer(Modifier.width(AppTheme.spacing.xs))
-                                Text(
-                                    t("trash_refresh"),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = AppTheme.colors.accent
-                                )
+                                Text(t("trash_refresh"), style = MaterialTheme.typography.labelMedium)
                             }
                             TextButton(
                                 onClick = { confirmEmptyTrash = true },
                                 enabled = !state.busy && state.trashVaultId == vault.id &&
-                                    state.trashItems.isNotEmpty()
+                                    state.trashItems.isNotEmpty(),
+                                colors = ButtonDefaults.textButtonColors(
+                                    contentColor = MaterialTheme.colorScheme.error
+                                )
                             ) {
                                 Icon(
                                     Icons.Rounded.DeleteSweep,
                                     contentDescription = null,
-                                    modifier = Modifier.size(15.dp),
-                                    tint = AppTheme.colors.danger
+                                    modifier = Modifier.size(15.dp)
                                 )
                                 Spacer(Modifier.width(AppTheme.spacing.xs))
-                                Text(
-                                    t("purge_deleted_only"),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = AppTheme.colors.danger
-                                )
+                                Text(t("purge_deleted_only"), style = MaterialTheme.typography.labelMedium)
                             }
                         }
                     }
@@ -381,11 +379,7 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
                             onClick = { scope.launch { controller.emptyTrash(vault.id) } },
                             enabled = !state.busy
                         ) {
-                            Text(
-                                t("trash_step_up_retry"),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = AppTheme.colors.accent
-                            )
+                            Text(t("trash_step_up_retry"), style = MaterialTheme.typography.labelMedium)
                         }
                     }
                 }
@@ -448,7 +442,7 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
                     Text(
                         eventLabel(event),
                         style = monoStyle(11.sp),
-                        color = AppTheme.colors.textDim,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
@@ -458,4 +452,3 @@ fun SyncScreen(controller: RsyncController, state: AppState) {
         }
     }
 }
-

@@ -288,6 +288,10 @@ object L10n {
         , "err_warn_saf_unavailable" to "「{0}」SAF 目录不可达（可能未挂载或已被移除），本轮未同步，未删除任何文件"
         , "err_warn_saf_mass_delete_guard" to "「{0}」SAF 目录文件大量消失，已暂停该目录同步以防误删，请确认目录无误后重试"
         , "err_warn_saf_conflict" to "「{0}」SAF 目录与同步版本冲突，已保留冲突副本，详见实时事件"
+        , "theme_mode" to "外观主题"
+        , "theme_system" to "跟随系统"
+        , "theme_light" to "浅色"
+        , "theme_dark" to "深色"
 
     )
 
@@ -568,6 +572,10 @@ object L10n {
         , "err_warn_saf_unavailable" to "\"{0}\" SAF folder is unreachable (unmounted or removed); this round was skipped and nothing was deleted."
         , "err_warn_saf_mass_delete_guard" to "\"{0}\" SAF folder lost most of its files; folder sync is paused to prevent accidental deletion. Verify the folder, then retry."
         , "err_warn_saf_conflict" to "\"{0}\" SAF folder conflicted with the synced version; a conflict copy was kept. See realtime events."
+        , "theme_mode" to "Appearance"
+        , "theme_system" to "System"
+        , "theme_light" to "Light"
+        , "theme_dark" to "Dark"
 
     )
 
