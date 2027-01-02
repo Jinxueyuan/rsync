@@ -11,6 +11,7 @@ import java.nio.file.Path
 import java.nio.file.StandardWatchEventKinds
 import java.nio.file.WatchKey
 import java.nio.file.WatchService
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -57,6 +58,15 @@ class FolderWatcher(
     @Volatile
     private var running = false
     private var thread: Thread? = null
+
+    // Counted down once the watch is registered and the reconcile
+    // baseline snapshot is taken. start() waits for it: a change made
+    // after start() returns but before registration would otherwise be
+    // lost for good, because the baseline snapshot (taken after the
+    // change) already contains the new state and no later reconcile
+    // diff would ever surface it.
+    @Volatile
+    private var armed = CountDownLatch(1)
     private val pending = linkedSetOf<String>()
     private var firstEventAt = 0L
     private var lastEventAt = 0L
@@ -79,14 +89,24 @@ class FolderWatcher(
         running = true
         if (emitExecutor.isShutdown) emitExecutor = newEmitExecutor()
         rootDir.mkdirs()
+        armed = CountDownLatch(1)
         thread = Thread({ runLoop() }, "rsync-folder-watcher").apply {
             isDaemon = true
             start()
+        }
+        // Wait until the watch is armed (see [armed]). Bounded so a
+        // pathological tree cannot wedge engine startup; on timeout
+        // the watcher still comes up, just with the old race window.
+        try {
+            armed.await(ARM_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
         }
     }
 
     fun stop() {
         running = false
+        armed.countDown()
         try {
             watchService?.close()
         } catch (_: Throwable) {
@@ -109,6 +129,7 @@ class FolderWatcher(
         }
         val reconcileSnapshot = mutableMapOf<String, Pair<Long, Long>>()
         collectSnapshot(reconcileSnapshot)
+        armed.countDown()
         var lastReconcile = nowMillis()
         var reconcileNow = false
         try {
@@ -241,6 +262,7 @@ class FolderWatcher(
         try {
             pollSnapshot.clear()
             collectSnapshot(pollSnapshot)
+            armed.countDown()
             while (running) {
                 Thread.sleep(pollIntervalMs)
                 val next = mutableMapOf<String, Pair<Long, Long>>()
@@ -321,5 +343,6 @@ class FolderWatcher(
 
     private companion object {
         const val MAX_DEBOUNCE_WAIT_MS = 5_000L
+        const val ARM_TIMEOUT_MS = 10_000L
     }
 }
